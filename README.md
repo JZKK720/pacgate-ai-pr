@@ -140,6 +140,7 @@ Both AIPC machines run the full stack identically. Each machine is independently
 | `deploy/qm-pacgate/` | qm deployment directory (config, sandbox, bridge tool) |
 | `deploy/AIPC-DEPLOYMENT-HANDBOOK.md` | Two-AIPC step-by-step install guide |
 | `deploy/SETUP-AND-OPERATIONS.md` | Full 3-day on-site installation guide |
+| `deploy/LAYA-USAGE.md` | How to use the laya decision engine: when, how much weight, abstention rules |
 | `deploy/DEPLOYMENT-GUIDE.md` | Engineer-level deployment details |
 | `docs/PACGATE-LAW-STAFF-HANDBOOK.md` | Non-technical staff user guide (EN; ZH + PDF alongside) |
 | `docs/LOCAL-FIRST-LEGAL-AI-STACK-REFERENCE.md` | Bilingual (EN/ZH) technical reference for the legal-agent chain, figures included; DOCX + PDF rendered by `scripts/render_legal_ai_reference.py` |
