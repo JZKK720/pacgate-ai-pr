@@ -206,7 +206,7 @@ pub struct ExecuteStepResult {
     /// Surfaced to the caller so a client can say "the document was created but the
     /// summary was truncated" instead of showing a bare success, and so this is
     /// never again mistaken for a failed generation. See
-    /// deploy/defects/DEFECT-agent-loop-max-rounds.md.
+    /// deploy/DEFECT-agent-loop-max-rounds.md.
     pub max_rounds_reached: bool,
 }
 

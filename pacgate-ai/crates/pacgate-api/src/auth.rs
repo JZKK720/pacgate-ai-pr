@@ -234,7 +234,7 @@ pub async fn login(
 /// publishes nginx on 0.0.0.0:8089 and the user manual tells attorneys to browse to
 /// the machine's LAN IP, so "reachable" meant "anyone on the client's network",
 /// against client-identifying matter data. Found 2026-10-01; see
-/// deploy/defects/DEFECT-pacgate-api-open-registration.md.
+/// deploy/DEFECT-pacgate-api-open-registration.md.
 ///
 /// WHY FIRST-USER-ONLY RATHER THAN A CONFIG FLAG. The install path genuinely needs
 /// this route: `install.ps1` step 6a creates the first admin with it, and without
