@@ -103,15 +103,27 @@ Read `deploy/AIPC-DEPLOYMENT-HANDBOOK.md` for the full step-by-step install guid
 ## Architecture
 
 ```
-nginx :8081
-├── /          -> pacgate-api :8080 (Rust, Axum)
-├── /api/      -> pacgate-api :8080
-├── /research/ -> deer-flow :8001 (Python, LangGraph)
-└── qm :8182   -> (separate, via qm up)
+nginx :8089
+├── /          -> deer-flow-frontend :3000 (Next.js research UI)
+├── /research/ -> deer-flow-frontend :3000 (documented alias)
+├── /pacgate/  -> pacgate-api :8080 (Rust, Axum; metadata + documents)
+├── /version   -> pacgate-api :8080/build-info (staleness marker)
+└── /api/memory-> deer-flow :8001 (gateway)
 
-Postgres :5432 (metadata DB)
+Sibling surfaces on the same host:
+  qm        :8182  single front door (core); separate `qm` lifecycle
+  openviking:1933  memory, shared by deer-flow and qm
+  laya      :8000  OPTIONAL decision engine, profile `laya`, no host port
+  deer-flow :8090  frontend published directly for asset loading
+
+Postgres :5432 (metadata DB, pacgate-db)
 Ollama :11434 (native, GPU/NPU)
 ```
+
+`laya` is not in the default stack: it carries a 1.2 GB checkpoint, so it is
+profile-gated and `install.ps1` only includes the profile when laya is already
+present. Without it, `pacgate_clause_risk` / `pacgate_clause_flags` return
+`available: false` with the exact enable command, and nothing else degrades.
 
 Both AIPC machines run the full stack identically. Each machine is independently operational.
 
@@ -119,7 +131,7 @@ Both AIPC machines run the full stack identically. Each machine is independently
 
 | Path | Purpose |
 |------|---------|
-| `pacgate-ai/crates/` | Rust workspace (12 crates) |
+| `pacgate-ai/crates/` | Rust workspace (13 crates) + 4 wasm crates under `pacgate-ai/wasm-crates/` |
 | `pacgate-adapters/python/` | deer-flow adapter (176 lines) |
 | `pacgate-adapters/typescript/` | qm contract library (8 tests) |
 | `deploy/client-bundle/` | Client deployment bundle (compose, install.ps1, nginx, qm bootstrap) |
