@@ -201,6 +201,31 @@ if ($sandboxLocal) {
         $hasCtx = Test-Path 'deploy/qm-pacgate/sandbox-local/Dockerfile'
         Assert-True $hasCtx "the sandbox image ($imgTag) has a build context in this repo" `
             'deploy/qm-pacgate/sandbox-local/Dockerfile is missing, so the image cannot be rebuilt'
+
+        # THE IMAGE MUST ALSO EXIST. A build context proves the image CAN be built;
+        # it says nothing about whether it IS. Measured 2026-11-29: the context was
+        # present, the image had been removed (docker prune, or an earlier session
+        # that deleted it), and nothing noticed. Core logged the failure only when a
+        # turn happened to ask for a sandbox:
+        #
+        #   [sandbox] resource <uuid> failed: local sandbox image
+        #   qm-pacgate-sandbox-local:latest not found - run `npm run sandbox:local:build`
+        #
+        # Because provisioning is lazy, a stack with no sandbox image looks perfectly
+        # healthy until the first exec tool is used, and then every qm agent turn that
+        # touches Pacgate fails. This is the same "silently unavailable capability"
+        # shape as 3b, one layer further out: 3b asks whether the sandbox MAY start,
+        # this asks whether it still CAN.
+        #
+        # Docker's own `image inspect` is the authority, so this works whichever
+        # engine the host uses.
+        $imgState = & docker image inspect --format '{{.Id}}' $imgTag 2>&1
+        $imgExists = ($LASTEXITCODE -eq 0) -and ($imgState -match '^sha256:')
+        Assert-True $imgExists "the sandbox image ($imgTag) is present on this machine" `
+            ("'$imgTag' is not in the local image store. SANDBOX_BACKEND=local hard-fails " +
+             'preflight without it, so every qm tool that runs inside a sandbox will fail. ' +
+             'Rebuild it: cd deploy/client-bundle/qm-pacgate; docker buildx build ' +
+             "--platform linux/amd64 --provenance=false --load -t $imgTag sandbox-local")
     }
 }
 else {
