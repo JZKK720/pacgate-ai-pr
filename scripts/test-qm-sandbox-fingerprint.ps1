@@ -66,7 +66,7 @@ function Invoke-Captured {
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     # Branch on runtime capability: ArgumentList does not exist on Windows PowerShell 5.1
-    # (.NET Framework), where `.Add()` throws. See deploy/DEFECT-ps51-argumentlist-null.md.
+    # (.NET Framework), where `.Add()` throws. See deploy/defects/DEFECT-ps51-argumentlist-null.md.
     if ($psi.PSObject.Properties.Match('ArgumentList').Count -gt 0) {
         foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
     } else {

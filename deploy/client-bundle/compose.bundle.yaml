@@ -69,7 +69,7 @@ services:
       # Self-registration gate. CLOSED on the client stack. Mirrors
       # compose.prod.yaml - both files define this service, so both need it, or
       # the file that is not running will silently diverge.
-      # See deploy/DEFECT-pacgate-api-open-registration.md.
+      # See deploy/defects/DEFECT-pacgate-api-open-registration.md.
       PACGATE_ALLOW_REGISTRATION: "false"
       PACGATE_JWT_SECRET: ${PACGATE_JWT_SECRET}
       PACGATE_DEFAULT_TENANT: ${PACGATE_TENANT_ID:-default-firm}
@@ -96,7 +96,7 @@ services:
       # only its 10 built-in Rust definitions: workflows.rs takes the
       # `unwrap_or_else(list_workflows)` branch when workflows_dir is None.
       # Measured 10 -> 222 with it set. Mirrors compose.prod.yaml.
-      # See deploy/DEFECT-workflow-mount-wrong-service.md.
+      # See deploy/defects/DEFECT-workflow-mount-wrong-service.md.
       WORKFLOWS_DIR: /app/workflows
       # Workflow tier model tags. These live here, not in the Rust source, because
       # the roster is a property of the machine and the repo cannot observe it.
@@ -322,7 +322,7 @@ services:
       # index of tool names, paths/urls and section headings to the summary.
       # It stores NO message bodies on purpose: a second unscoped copy of matter
       # conversation is what this repo refuses elsewhere.
-      # See deploy/DEFECT-summarization-recovery.md and
+      # See deploy/defects/DEFECT-summarization-recovery.md and
       # scripts/test-summarization-recovery.ps1.
       - ./patches/deer-flow-summarization-recovery.py:/app/backend/packages/harness/deerflow/agents/middlewares/summarization_middleware.py:ro
       # Pacgate (401 fix 2026-10-09): re-login on 401 in the pacgate adapter.

@@ -2249,7 +2249,7 @@ if ($LASTEXITCODE -eq 0) {
 # reads that file only at process boot. Its config carries
 # experimental.proxyTimeout, without which Next.js tears down every proxied
 # gateway call longer than its 30s default - the caller sees the failure while
-# the run keeps executing (deploy/DEFECT-frontend-proxy-timeout.md). A repo
+# the run keeps executing (deploy/defects/DEFECT-frontend-proxy-timeout.md). A repo
 # update that changes that file is inert until the process restarts, so omitting
 # this restart would leave an updated machine still broken.
 #
@@ -2271,7 +2271,7 @@ if ($Update) {
     # Frontend: next.config.js is bind-mounted (deploy/frontend-patches/files/) and
     # `next start` reads it only at boot. Its experimental.proxyTimeout is what
     # stops Next.js tearing down proxied gateway calls longer than its 30s default
-    # (deploy/DEFECT-frontend-proxy-timeout.md). Without this restart a repo update
+    # (deploy/defects/DEFECT-frontend-proxy-timeout.md). Without this restart a repo update
     # leaves the OLD config in force and an updated machine stays broken - the fix
     # would look shipped and be inert.
     $feRunning = docker compose -f compose.prod.yaml ps -q deer-flow-frontend

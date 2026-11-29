@@ -32,7 +32,7 @@ product defect. That ratio is itself the finding.
 **a. `test-install-repo-pull.ps1` hung the entire suite.** `$psi.ArgumentList.Add()`
 throws on Windows PowerShell 5.1, and `run-all-checks.ps1` launches gates with
 `powershell.exe`. Measured: the suite sat **~40 minutes having completed two gates**,
-with 1.5 CPU-seconds consumed. `deploy/DEFECT-ps51-argumentlist-null.md` has documented
+with 1.5 CPU-seconds consumed. `deploy/defects/DEFECT-ps51-argumentlist-null.md` has documented
 this since 2026-10-14 and prescribes a runtime branch, but **only one of four call
 sites had ever been changed**. Fixed all four:
 

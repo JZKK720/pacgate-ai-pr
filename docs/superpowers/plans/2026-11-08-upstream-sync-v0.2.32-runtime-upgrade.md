@@ -8,7 +8,7 @@
 
 **Tech Stack:** Docker Compose (client bundle lane, plus the gitignored `compose.local-model-override.yaml`), GHCR-published images, Ollama, PostgreSQL 16 + pgvector, PowerShell 7, Rust workspace at `pacgate-ai/`.
 
-**Spec:** `docs/superpowers/plans/2026-11-05-local-runtime-sync-v0.2.30.md` (the predecessor plan for the 0.1.33 -> 0.2.30 migration; its Global Constraints still bind and are restated below) plus `deploy/DEFECT-recursion-budget-floor.md` (the defect this release fixes).
+**Spec:** `docs/superpowers/plans/2026-11-05-local-runtime-sync-v0.2.30.md` (the predecessor plan for the 0.1.33 -> 0.2.30 migration; its Global Constraints still bind and are restated below) plus `deploy/defects/DEFECT-recursion-budget-floor.md` (the defect this release fixes).
 
 ## Global Constraints
 
@@ -606,7 +606,7 @@ E3 matched against bare names derived from `server.py`. The tool loop was workin
 deer-flow's log showed the tool auto-promoting and pacgate-mcp answering 200 - and the gate's FAIL
 message asserted the opposite in the same words a real regression would use. Fixed and
 red-checked both ways: `8 passed, 1 failed` with the qualified names excluded, `9 passed, 0 failed`
-when restored. Recorded in `deploy/DEFECT-agent-mcp-gate-name-qualification.md`.
+when restored. Recorded in `deploy/defects/DEFECT-agent-mcp-gate-name-qualification.md`.
 
 **2. The running qm container still had the pre-fix Firecrawl bug.** `test-qm-currentness.ps1`
 went red because the merge changed three `deploy/qm-pacgate` files that `-Update` never re-stages.

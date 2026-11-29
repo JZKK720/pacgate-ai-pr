@@ -67,7 +67,7 @@ function Check($name, $cond, $detail = '') {
 # not answering" and every probe returned $null, so the gate exited 2 having verified
 # NOTHING. It was fail-safe (never a false PASS) but useless on the client's own shell.
 # Same class as the defect fixed in deploy/client-bundle/install.ps1 - see
-# deploy/DEFECT-ps51-native-stderr.md.
+# deploy/defects/DEFECT-ps51-native-stderr.md.
 #
 # The body of a non-2xx reply is read from $_.ErrorDetails.Message. Measured on both
 # shells: PS 5.1's HttpWebResponse stream reads EMPTY (PowerShell has already consumed

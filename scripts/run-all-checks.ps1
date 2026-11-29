@@ -623,7 +623,7 @@ $liveStackGates = @(
     # asserts the timeout chain stays configured (the defect WAS a missing config
     # value) and that the picker roster cannot drift from ollama-models.txt; the
     # live half drives a REAL generation through nginx and requires an actual
-    # assistant reply, not just HTTP 200. See deploy/DEFECT-frontend-proxy-timeout.md.
+    # assistant reply, not just HTTP 200. See deploy/defects/DEFECT-frontend-proxy-timeout.md.
     'scripts/test-model-picker-e2e.ps1'
     # The DOCUMENT GENERATION lane, registered 2026-10-13. The picker gate above
     # proves a generation is DELIVERED; this one proves a workflow actually
@@ -656,7 +656,7 @@ $liveStackGates = @(
     # made: after a `verdict=pass` sanitization, download still served the ORIGINAL file
     # with the raw identifiers, for all seven formats, because the sanitizer persists a
     # state flag rather than a sanitized artifact. See
-    # deploy/DEFECT-sanitized-content-not-served.md.
+    # deploy/defects/DEFECT-sanitized-content-not-served.md.
     #
     # Two PDF kinds are covered deliberately: an image-only scan (which must go through
     # OCR) and a PDF with a real text layer (which the converter can read). They behave
@@ -668,7 +668,7 @@ $liveStackGates = @(
     # composer, the AgentLoop, the LLM gateway, the docx tools, the matter store, or
     # the tenant storage root - and every one of those layers had a separate defect
     # this month. See the header of that script for the full assertion list, and
-    # deploy/DEFECT-agent-loop-max-rounds.md for the round-cap behaviour it pins.
+    # deploy/defects/DEFECT-agent-loop-max-rounds.md for the round-cap behaviour it pins.
     'scripts/test-document-generation-e2e.ps1'
     # officecli, registered 2026-10-14. It is enabled in deer-flow's extension config
     # and smoke counted it as one of "3 MCP servers enabled" - which was its ENTIRE
@@ -998,7 +998,7 @@ $measurements = @(
     # names the affected documents. A MEASUREMENT rather than a gate because the
     # code fix is forward-only: an affected row needs a human to re-sanitize or
     # delete it, and no commit can turn this green. See
-    # deploy/DEFECT-sanitized-content-not-served.md.
+    # deploy/defects/DEFECT-sanitized-content-not-served.md.
     'scripts/audit-sanitized-chunk-egress.ps1'
 
     # Is our deer-flow patch stack still coherent against upstream? The ONLY gate

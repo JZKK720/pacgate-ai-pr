@@ -41,7 +41,7 @@
 # Usage:  pwsh -File scripts/test-workflow-compose-wiring.ps1
 # Exit:   0 = wiring complete and consistent, 1 = defect, 2 = could not check.
 #
-# See deploy/DEFECT-workflow-mount-wrong-service.md.
+# See deploy/defects/DEFECT-workflow-mount-wrong-service.md.
 
 [CmdletBinding()]
 param(

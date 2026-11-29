@@ -23,7 +23,7 @@ coding agent**, not a library a server-side application calls.
 
 ### 1. The summarization treadmill — no, and it would not help
 
-`deploy/DEFECT-summarization-treadmill.md` is a **threshold bug, already fixed and gated**:
+`deploy/defects/DEFECT-summarization-treadmill.md` is a **threshold bug, already fixed and gated**:
 `trigger` was 12000, *below* our unremovable per-call floor of **14,728 tokens** (3,220 system
 prompt + 11,508 for 45 tool schemas). Summarization could remove messages but not the floor, so it
 fired on every call — 6 recorded passes, each a full extra LLM call on the same single Ollama runner
@@ -39,7 +39,7 @@ a new ungated failure mode in the place we already paid for.
 
 ### 2. The recursion wall — no, different mechanism
 
-`deploy/DEFECT-recursion-budget-floor.md`: 22 runs died at exactly 1000 super-steps with
+`deploy/defects/DEFECT-recursion-budget-floor.md`: 22 runs died at exactly 1000 super-steps with
 **114-136 LLM calls**, only **15 distinct tool-call payloads**, and a stable **~9.0 super-steps per
 model call**. The cost is structural, not pathological: nine middleware `before_model`/`after_model`
 hooks are each their own graph node. Compression reduces **tokens per call**, not **super-steps per

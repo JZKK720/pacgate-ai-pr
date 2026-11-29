@@ -59,7 +59,7 @@
   // `qm sandbox publish` no longer exists. Sandboxes now boot the platform's stock
   // sandbox-base image and our layer is a BIND MOUNT instead of a published image.
   //
-  // That retires deploy/DEFECT-qm-sandbox-image-unobtainable.md: the whole
+  // That retires deploy/defects/DEFECT-qm-sandbox-image-unobtainable.md: the whole
   // GHCR-visibility workaround existed only to keep that published image resolvable.
   //
   // The two URLs the sandbox tools need move into a layer-provided env; they are kept

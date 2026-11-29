@@ -21,7 +21,7 @@ $ErrorActionPreference = 'Stop'
 # WHY: `-SkipHttpErrorCheck` is PowerShell 7-only. Under the built-in Windows
 # PowerShell 5.1 it raises ParameterBindingException BEFORE the request is sent, so
 # on a client AIPC the scope probe below cannot run at all. Same class as the defect
-# fixed in deploy/client-bundle/install.ps1 (see deploy/DEFECT-ps51-native-stderr.md).
+# fixed in deploy/client-bundle/install.ps1 (see deploy/defects/DEFECT-ps51-native-stderr.md).
 #
 # The body of a non-2xx reply is read from $_.ErrorDetails.Message. Measured on both
 # shells: PS 5.1's HttpWebResponse stream reads EMPTY (PowerShell has already

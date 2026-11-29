@@ -23,7 +23,7 @@ the volume lacks is fetched from bcebos again - the dependency the bake removes.
 Measured: with a volume mounted and one baked directory missing from it, a
 recreated container could not see the baked weights at all. Port the **bake**
 instead (the `warm_up.py` + Dockerfile `RUN` in `deploy/ocr-service/`), and mount
-**nothing** over `/root/.paddleocr`. See `deploy/DEFECT-ocr-weights-not-baked.md`.
+**nothing** over `/root/.paddleocr`. See `deploy/archive/DEFECT-ocr-weights-not-baked.md`.
 
 ## Then release (a push to main builds NOTHING — trigger is tags/dispatch only)
 

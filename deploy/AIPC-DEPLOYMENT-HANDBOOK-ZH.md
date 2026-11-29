@@ -109,7 +109,7 @@ AIPC #2 必须拉取**更新后**的代码（见 Stage 1），以获得这些修
   就拒绝它，于是每一次 API 调用都静默失败。现在 `install.ps1`、`setup-qm.ps1` 和
   `smoke-deer-flow-outputs.ps1` 中所有写 stderr 的调用都经由
   `Invoke-WithNativeStderr`，所有 API 调用都经由 `Invoke-ApiRequest`。详见
-  `deploy/DEFECT-ps51-native-stderr.md`。）
+  `deploy/defects/DEFECT-ps51-native-stderr.md`。）
 - **无需 `docker login ghcr.io`**——Pacgate 运行时镜像以**公开** GHCR 包发布
   （见 Stage 0）。
 

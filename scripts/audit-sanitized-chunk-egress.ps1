@@ -7,7 +7,7 @@
 # Until 2026-10-14 the promote step set `kb_chunks.sanitization_state =
 # 'sanitized'` WITHOUT rewriting `content`, so raw PII stayed in the text and the
 # RAG gate - `sanitization_state IN ('sanitized','never')` - served it to chat.
-# See deploy/DEFECT-sanitized-content-not-served.md.
+# See deploy/defects/DEFECT-sanitized-content-not-served.md.
 #
 # The code fix is forward-only. Rows mislabeled on 0.1.28..0.1.30 keep their raw
 # text and no image upgrade rewrites them, so an operator needs to know WHICH

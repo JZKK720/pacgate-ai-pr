@@ -289,7 +289,7 @@ PUT /admin/api/scopes/org:pacgate/base-model   body: {"modelId":"glm-5.3-flash:c
 ### 7.5 沙箱镜像不存在
 
 **症状**：`local sandbox image ... not found`。
-**根因**：旧配置固定在 `localhost:5000` registry，该地址不可达（已废弃，见 `deploy/DEFECT-qm-sandbox-image-unobtainable.md`）。
+**根因**：旧配置固定在 `localhost:5000` registry，该地址不可达（已废弃，见 `deploy/defects/DEFECT-qm-sandbox-image-unobtainable.md`）。
 **修复**（已完成）：`qm.config.jsonc` 的 sandbox 镜像现固定为 `ghcr.io/jzkk720/pacgate-sandboxes@sha256:52e867fc…`（公开可拉取）。如需重建，仍可运行 `npm exec qm -- sandbox build && npm exec qm -- sandbox publish`。
 
 ---

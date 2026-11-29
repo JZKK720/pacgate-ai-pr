@@ -6,7 +6,7 @@
 # result. Next.js `experimental.proxyTimeout` defaults to 30000 ms, so every
 # gateway call the frontend proxied had its socket torn down mid-flight while the
 # run kept executing server-side. It read as "the model cannot generate".
-# See deploy/DEFECT-frontend-proxy-timeout.md.
+# See deploy/defects/DEFECT-frontend-proxy-timeout.md.
 #
 # So this gate asserts BOTH halves:
 #   STATIC - the long-run timeout chain is actually configured, and the picker
@@ -224,7 +224,7 @@ if ($loginOk) {
         }
         catch {
             $code = if ($_.Exception.Response) { $_.Exception.Response.StatusCode.value__ } else { 'no-response' }
-            Check 'a generation is DELIVERED through nginx (HTTP 200)' $false "HTTP $code - if this is 500/504 the proxy timeout chain regressed (see deploy/DEFECT-frontend-proxy-timeout.md)"
+            Check 'a generation is DELIVERED through nginx (HTTP 200)' $false "HTTP $code - if this is 500/504 the proxy timeout chain regressed (see deploy/defects/DEFECT-frontend-proxy-timeout.md)"
             Check 'the delivered run carries an assistant reply' $false 'no reply could be read'
         }
     }

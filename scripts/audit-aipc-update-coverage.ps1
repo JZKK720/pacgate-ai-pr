@@ -69,7 +69,7 @@ $checks = @(
     # is bind-mounted over the image's copy and `next start` reads it only at boot,
     # so it needs the same restart treatment as deer-flow-config.yaml above. Its
     # experimental.proxyTimeout is what stops Next.js killing proxied gateway calls
-    # longer than its 30s default - see deploy/DEFECT-frontend-proxy-timeout.md.
+    # longer than its 30s default - see deploy/defects/DEFECT-frontend-proxy-timeout.md.
     [pscustomobject]@{ Component = 'frontend next.config.js';   Needs = 'container restart';                   Any = @('restart deer-flow-frontend') }
     # Added 2026-10-22. deploy/pacgate-mcp/server.py is bind-mounted over the
     # image's copy (the SANITIZE_TIMEOUT_S override) and Python imports modules

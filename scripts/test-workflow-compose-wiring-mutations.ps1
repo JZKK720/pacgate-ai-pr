@@ -27,7 +27,7 @@
 # Usage:  pwsh -File scripts/test-workflow-compose-wiring-mutations.ps1
 # Exit:   0 = every fault class proven caught, 1 = a fault went undetected.
 #
-# See deploy/DEFECT-workflow-mount-wrong-service.md.
+# See deploy/defects/DEFECT-workflow-mount-wrong-service.md.
 
 [CmdletBinding()]
 param(

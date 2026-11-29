@@ -20,7 +20,7 @@
 # ASCII-ONLY by design: the client AIPC has only Windows PowerShell 5.1, which
 # cannot parse a BOM-less script holding non-ASCII literals. The CJK rules below
 # are written as \uXXXX escapes for exactly this reason - see
-# deploy/DEFECT-ps51-cjk-literal-parse-failure.md.
+# deploy/defects/DEFECT-ps51-cjk-literal-parse-failure.md.
 param(
     [string[]]$Paths,
 
@@ -41,7 +41,7 @@ $textExt = @('.md', '.txt', '.json', '.jsonc', '.yaml', '.yml', '.ps1', '.sh', '
 
 # Values that are clearly NOT secrets - if the whole value matches, skip.
 #
-# `supersecret\w*` is deliberate: deploy/DEFECT-ps51-cjk-literal-parse-failure.md
+# `supersecret\w*` is deliberate: deploy/defects/DEFECT-ps51-cjk-literal-parse-failure.md
 # documents the parse failure with the literal example `密码：SuperSecret123`, and
 # without this the scan reports a permanent false positive on that file. The trade-off
 # is that a REAL credential beginning "supersecret" would be skipped - acceptable

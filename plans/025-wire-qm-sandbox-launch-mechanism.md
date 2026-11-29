@@ -4,7 +4,7 @@
 > sandbox lane was never wired (`SANDBOX_BACKEND=local` shells the `docker`
 > CLI inside the qm core container, which had no CLI and no socket). Root
 > cause, evidence, and the exact wiring are recorded here. Companion to
-> plan 024 (verification) and `deploy/DEFECT-qm-sandbox-image-unobtainable.md`
+> plan 024 (verification) and `deploy/defects/DEFECT-qm-sandbox-image-unobtainable.md`
 > (whose "wire the backend" requirement this plan executes).
 
 ## Status
@@ -156,7 +156,7 @@ successfully (same digest, `52e867fc` chain re-verified on GHCR).
 
 ## Related
 
-- `deploy/DEFECT-qm-sandbox-image-unobtainable.md` — the three wiring
+- `deploy/defects/DEFECT-qm-sandbox-image-unobtainable.md` — the three wiring
   requirements (image public/repinned ✔, socket+CLI ✔ this plan, E2E that
   starts a sandbox ✔ V6/V7).
 - `deploy/handbooks/qm-openviking-pacgate-handbook.zh.md` §7.4 — the §7.4

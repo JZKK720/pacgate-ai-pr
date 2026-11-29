@@ -10,7 +10,7 @@
 //! `"Block any output with unverified citations"` — degraded to a sentence in a
 //! system prompt, which is `AgentPrompt` behaviour wearing a `WorkflowGate` label.
 //!
-//! That is the same failure shape as `deploy/DEFECT-summarization-recovery.md`: a
+//! That is the same failure shape as `deploy/defects/DEFECT-summarization-recovery.md`: a
 //! control that *looks* present from the outside while the runtime never consults
 //! it. The difference is that this one sits in the governance layer, where the
 //! 百宸 white paper's §34 condition 2 (a clear review/sign-off/correction chain)

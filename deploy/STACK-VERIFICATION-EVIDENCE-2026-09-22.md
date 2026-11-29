@@ -62,7 +62,7 @@ functional on the shipped release.
 
 **The legal workflow library was mounted into the wrong service.** The product was
 serving 10 built-in English workflows instead of the firm's 222-template Chinese
-library. Full record: `deploy/DEFECT-workflow-mount-wrong-service.md`.
+library. Full record: `deploy/defects/DEFECT-workflow-mount-wrong-service.md`.
 
 | | before | after |
 | --- | --- | --- |

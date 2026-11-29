@@ -192,7 +192,7 @@ and `doctor.js:130` reports `sandbox: sprites boot the platform's stock image`.
 
 Our `qm.config.jsonc` pins
 `sandbox.image = ghcr.io/jzkk720/pacgate-sandboxes@sha256:…`, and
-`deploy/DEFECT-qm-sandbox-image-unobtainable.md` plus the REPINNED 2026-10-04
+`deploy/defects/DEFECT-qm-sandbox-image-unobtainable.md` plus the REPINNED 2026-10-04
 comment in the config exist purely to keep that image resolvable for clients.
 
 **Upgrading deletes the reason that entire defect and its pin exist.** The

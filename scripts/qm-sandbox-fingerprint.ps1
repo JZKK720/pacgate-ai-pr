@@ -112,7 +112,7 @@ function Get-SandboxFiles {
     $psi.UseShellExecute = $false
     # Capture paths as-is; git quotes unusual names, which these are not.
     # Branch on runtime capability: ArgumentList does not exist on Windows PowerShell 5.1
-    # (.NET Framework), where `.Add()` throws. See deploy/DEFECT-ps51-argumentlist-null.md.
+    # (.NET Framework), where `.Add()` throws. See deploy/defects/DEFECT-ps51-argumentlist-null.md.
     $gitArgs = @('ls-files', '--', 'sandbox')
     if ($psi.PSObject.Properties.Match('ArgumentList').Count -gt 0) {
         foreach ($a in $gitArgs) { $psi.ArgumentList.Add($a) }

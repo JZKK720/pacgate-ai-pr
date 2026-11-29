@@ -23,7 +23,6 @@
 # WHY THIS FILE CHANGED SHAPE (2026-11-23)
 #
 # 0.1.18 was a re-architecture, not a version bump: the topology collapsed 5 services to 2.
-# 0.1.18 was a re-architecture, not a version bump: the topology collapsed 5 services to 2.
 # "web-ui", "portal" and "admin" are no longer services - core now serves the public sign-in
 # front door, the browser UI and the operator settings at /settings. "auth" survives as the
 # in-core sign-in broker. The digests below are the ones the pinned CLI's manifest.json

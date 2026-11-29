@@ -85,7 +85,10 @@ rediscovered:
 
 - `DEFECT-workflow-mount-wrong-service.md` — still referenced by three gates
   (`test-workflow-compose-wiring.ps1`, `test-workflow-compose-wiring-mutations.ps1`,
-  `test-workflow-library-served.ps1`). Removing it would break them.
+  `test-workflow-library-served.ps1`). The 2026-11-29 restructure moved it to
+  `deploy/defects/` and rewrote those references; nothing reads it through a path,
+  so the move is safe, but the citations are live and would go stale if it were
+  archived.
 - `AIPC-UPDATE-GAP-ANALYSIS.md` — referenced by the active plan
   `plans/014-unattended-aipc-updates.md` as evidence.
 - `safe_markdown_to_pdf.py`, `safe_clarification_html_to_pdf.py`,
@@ -103,10 +106,12 @@ rediscovered:
   `docs/superpowers/` documents and cited by `scripts/regen-local-model-override.py`
   as the justification for the local-model override it generates.
 - `DEFECT-summarization-treadmill.md` — kept: the 74B threshold reasoning is cited
-  by `docs/superpowers/decisions/2026-11-08-billion-context-evaluation.md`.
+  by `docs/superpowers/decisions/2026-11-08-billion-context-evaluation.md`. Now at
+  `deploy/defects/`.
 - `DEFECT-ps51-cjk-literal-parse-failure.md` — kept: the ASCII-only rule it explains
   is cited by three comment blocks in `scripts/detect-literal-credentials.ps1`, and
-  the rule is live in that script's regexes.
+  the rule is live in that script's regexes. Now at `deploy/defects/`.
+
 - `AUTH-ASSIGNED-USERS-DESIGN.md`, `MULTI-USER-ARCHITECTURE-PLAN.md`,
   `QM-BRINGUP-RUNBOOK.md`, `QM-BRINGUP-AUDIT-2026-09-21.md` — **retired by the
   2026-11-27 sweep above.** They were kept by the 2026-09-27 sweep on the grounds

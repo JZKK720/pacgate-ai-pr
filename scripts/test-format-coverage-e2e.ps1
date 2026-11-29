@@ -378,7 +378,7 @@ foreach ($c in $cases) {
     #
     # The sanitizer did its job on the TEXT. The file a downstream consumer reads -
     # and the file `pacgate_convert_document` feeds to markitdown - still carries the
-    # raw identifiers. See deploy/DEFECT-sanitized-content-not-served.md.
+    # raw identifiers. See deploy/defects/DEFECT-sanitized-content-not-served.md.
     #
     # Asserted with a WARN, not a FAIL, because whether `download` should return the
     # sanitized rendering or the original is a product decision that is not mine to
@@ -469,7 +469,7 @@ if ($rawFormats.Count -gt 0) {
     Write-Host '          The sanitizer redacts the extracted TEXT and flags the document sanitized,' -ForegroundColor Yellow
     Write-Host '          but no sanitized artifact is persisted, so get/download and the markitdown' -ForegroundColor Yellow
     Write-Host '          converter both return the original file. Recorded, not silently fixed:' -ForegroundColor Yellow
-    Write-Host '          see deploy/DEFECT-sanitized-content-not-served.md' -ForegroundColor Yellow
+    Write-Host '          see deploy/defects/DEFECT-sanitized-content-not-served.md' -ForegroundColor Yellow
 }
 
 if ($fail -gt 0) { Write-Host "RESULT: FAILED - a format is broken somewhere in the chain" -ForegroundColor Red; exit 1 }

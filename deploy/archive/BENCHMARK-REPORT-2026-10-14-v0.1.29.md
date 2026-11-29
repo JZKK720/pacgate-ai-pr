@@ -68,4 +68,4 @@ regression.
 **The regression that actually mattered in this range is not in this table.** The
 0.1.28 defect returned HTTP 500 on 1 run in 3 for a document that had already been
 written; it is measured as a failure rate (3/8 -> 0/14), which a latency report
-cannot show. See `deploy/DEFECT-agent-loop-max-rounds.md`.
+cannot show. See `deploy/defects/DEFECT-agent-loop-max-rounds.md`.

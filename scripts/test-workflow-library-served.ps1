@@ -8,7 +8,7 @@
 # served a different, smaller, generic set. Nothing errored. A client opening the
 # workflow list saw the wrong data.
 #
-# See deploy/DEFECT-workflow-mount-wrong-service.md.
+# See deploy/defects/DEFECT-workflow-mount-wrong-service.md.
 #
 # The reason a guard is REQUIRED rather than optional: the failure is invisible
 # from the outside. A missing mount and a missing env var both produce a
@@ -102,7 +102,7 @@ if ($count -le 10) {
     Write-Host '  This means one of:' -ForegroundColor Yellow
     Write-Host '    - WORKFLOWS_DIR is not set on pacgate-api, or' -ForegroundColor Yellow
     Write-Host '    - ./workflows is not mounted into pacgate-api.' -ForegroundColor Yellow
-    Write-Host '  See deploy/DEFECT-workflow-mount-wrong-service.md.' -ForegroundColor Yellow
+    Write-Host '  See deploy/defects/DEFECT-workflow-mount-wrong-service.md.' -ForegroundColor Yellow
     Write-Host 'RESULT: FAIL - the legal workflow library is NOT being served.' -ForegroundColor Red
     exit 1
 }

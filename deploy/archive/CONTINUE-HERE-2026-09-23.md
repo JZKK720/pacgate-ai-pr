@@ -35,7 +35,7 @@ It was then **fixed only half way**. `b7fc540` corrected `compose.prod.yaml`;
 `install.ps1` uses `compose.prod.yaml` exclusively. `039afdc` completed it and
 removed a dead mount still sitting on `deer-flow`.
 
-Full record: `deploy/DEFECT-workflow-mount-wrong-service.md`.
+Full record: `deploy/defects/DEFECT-workflow-mount-wrong-service.md`.
 
 **The transferable lesson:** a green runtime check certifies only the file that is
 *running*. It says nothing about the parallel file beside it. When the same wiring

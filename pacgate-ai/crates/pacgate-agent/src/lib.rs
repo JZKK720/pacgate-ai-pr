@@ -649,7 +649,7 @@ pub struct AgentTurnResult {
     /// `{"error":{"code":"internal_error", ...}}` - the caller saw a 500 even
     /// though the document it asked for had been created. Measured 2026-10-13:
     /// 1 run in 3 hit the cap with `has_output=true` and a 3KB .docx already on
-    /// disk. See deploy/DEFECT-agent-loop-max-rounds.md.
+    /// disk. See deploy/defects/DEFECT-agent-loop-max-rounds.md.
     #[serde(default)]
     pub max_rounds_reached: bool,
 }
@@ -1195,7 +1195,7 @@ mod tests {
     //   {"error":{"code":"internal_error","message":"LLM error: agent loop
     //   exceeded max_rounds=10"}}
     // while the log for the same request said `has_output=true`, and the requested
-    // .docx was already on disk. See deploy/DEFECT-agent-loop-max-rounds.md.
+    // .docx was already on disk. See deploy/defects/DEFECT-agent-loop-max-rounds.md.
     //
     // The test drives a REAL AgentLoop against a REAL local HTTP server that always
     // asks for one more tool call, so it exercises the actual loop, the actual

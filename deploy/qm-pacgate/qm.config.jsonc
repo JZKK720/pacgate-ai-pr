@@ -80,7 +80,7 @@
   //
   // Sandboxes now boot the platform's stock sandbox-base image and our layer is a BIND
   // MOUNT (the `sandbox/` directory). That retires
-  // deploy/DEFECT-qm-sandbox-image-unobtainable.md: the entire GHCR-visibility workaround
+  // deploy/defects/DEFECT-qm-sandbox-image-unobtainable.md: the entire GHCR-visibility workaround
   // existed only to keep a published sandbox image resolvable.
   //
   // The two URLs the sandbox tools use (PACGATE_API_URL=http://host.docker.internal:8089/pacgate,

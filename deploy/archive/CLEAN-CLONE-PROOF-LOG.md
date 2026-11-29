@@ -145,7 +145,7 @@ runbook section 5), and the qm / OpenViking recall lanes.
 
 ### TWO defects found, both PowerShell 5.1, both fixed
 
-Both are recorded in full in `deploy/DEFECT-ps51-native-stderr.md`.
+Both are recorded in full in `deploy/defects/DEFECT-ps51-native-stderr.md`.
 
 1. **The installer aborted before bootstrapping** (defect 1, fixed `50f39bc`). PS 5.1 turns
    ANY native command that writes to stderr into a terminating error when a redirection is

@@ -78,5 +78,5 @@ The lanes that DO have a 0.1.28-specific explanation, and are worth trusting:
 Not measured here, and stated so the report is not read as broader than it is:
 per-page OCR throughput on a real scan, concurrent-user behaviour (one runner
 slot makes that meaningless on this box), and anything on client AIPC hardware.
-See `deploy/DEFECT-ocr-weights-not-baked.md` for the OCR cold/warm measurements
+See `deploy/archive/DEFECT-ocr-weights-not-baked.md` for the OCR cold/warm measurements
 (269.9 s cold vs 3.4 s warm) which this HTTP-latency table does not capture.

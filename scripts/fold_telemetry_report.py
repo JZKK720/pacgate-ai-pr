@@ -1,6 +1,6 @@
 """Read fold telemetry and compute the re-read ratio - the hint's outcome metric.
 
-WHY THIS EXISTS. `deploy/DEFECT-summarization-recovery.md` lists as a known limit
+WHY THIS EXISTS. `deploy/defects/DEFECT-summarization-recovery.md` lists as a known limit
 that the context-pressure hint is advisory text and "a model may ignore it", and
 says it should be judged by whether long runs stop re-reading. MEASURED
 2026-11-08: that judgement had NO SENSOR. `runs.total_input_tokens` is

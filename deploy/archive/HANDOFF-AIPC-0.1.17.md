@@ -263,5 +263,5 @@ toolset — read the binding log (`Initializing MCP client with N server(s)`,
 ## Related
 
 - `deploy/CONTINUE-HERE-2026-09-23.md` — current state, open work, traps
-- `deploy/DEFECT-workflow-mount-wrong-service.md` — the workflow defect in full
+- `deploy/defects/DEFECT-workflow-mount-wrong-service.md` — the workflow defect in full
 - `deploy/DEPLOYMENT-GUIDE.md`, `deploy/SETUP-AND-OPERATIONS.md`
