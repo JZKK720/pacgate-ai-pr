@@ -207,6 +207,34 @@ try {
     Check 'named the dirty file' ($out3 -match 'VERSION.txt')
     Write-Host ''
 
+    # ── CASE 5: untracked file -> must NOT block the repo refresh ───────────
+    #
+    # WHY THIS EXISTS. The dirty guard used a bare `git status --porcelain`, which
+    # lists UNTRACKED files. A clean install leaves several - deer-flow's rendered
+    # extensions config, qm's staged .env, log and data directories - so every
+    # `-Update` on a real AIPC saw a "dirty tree", refused to refresh the repo, and
+    # said nothing was wrong. Fixed by `--untracked-files=no` (commit c4f87e1).
+    #
+    # That flag was then removed by an unrelated commit (7fb5cd5, 2026-11-29) while
+    # its own comment still claimed it was there, and NO assertion failed - every
+    # existing case uses a TRACKED edit, so nothing exercised the difference. This
+    # case is the one that fails when the flag is missing.
+    Write-Host 'CASE 5: untracked file present -> update still proceeds'
+    $c5 = New-Clone 'untracked'
+    Publish-Change $c5.Upstream 'v2'
+    'scratch output, never committed' | Set-Content "$($c5.Clone)\scratch-untracked.txt"
+    $untrackedBefore = (Git $c5.Clone @('status','--porcelain','--untracked-files=normal')) -match 'scratch-untracked'
+    Check 'fixture: the file really is untracked' $untrackedBefore
+    $out5 = Run-Installer $c5.Clone
+    $ver5 = (Get-Content "$($c5.Clone)\VERSION.txt" -Raw).Trim()
+    # The assertion that matters: with --untracked-files=no the tree reads clean and
+    # the refresh happens. Without it, this is 'v1' and the warning fires instead.
+    Check 'untracked file did NOT block the refresh' ($out5 -match 'Repo updated') "output did not contain 'Repo updated' - the dirty guard is treating untracked files as local changes"
+    Check 'worktree actually advanced' ($ver5 -eq 'v2') "VERSION=$ver5"
+    Check 'did NOT warn about local changes' (-not ($out5 -match 'local changes'))
+    Check 'the untracked file SURVIVED' (Test-Path "$($c5.Clone)\scratch-untracked.txt")
+    Write-Host ''
+
     # ── CASE 4: diverged -> refuse to merge ─────────────────────────────────
     Write-Host 'CASE 4: local commit exists -> REFUSES to merge, keeps the commit'
     $c4 = New-Clone 'diverged'
