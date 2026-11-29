@@ -313,7 +313,52 @@ if ($SkipLive) {
 # passes. Every qm ov-* sandbox tool fails at call time instead.
 # ---------------------------------------------------------------------------
 Write-Host ''
-Write-Host 'C3  OpenViking data-API key is the right KIND for the running service' -ForegroundColor Cyan  # 2026-11-25 (OpenViking 0.5.x). This check used to require #   OPENVIKING_API_KEY == OPENVIKING_ROOT_API_KEY # because on 0.4.16 the root key was the only key that opened /mcp. 0.5.x INVERTS # that: the root key is refused on every tenant-scoped data API with #   -32001 "ROOT API keys cannot access tenant-scoped data APIs in api_key mode." # and only an account-scoped USER key works. Asserting equality therefore demands # precisely the value guaranteed to fail. What must hold instead: the client key is # NOT the root key, it equals the dedicated SERVICE key (one principal per lane), # and it actually authenticates - which C4 proves behaviourally. $ovChecked = 0 foreach ($pair in @(@{ label = 'pacgate'; map = $pac }, @{ label = 'qm     '; map = $qm })) {     $m = $pair.map     if (-not $m.Contains('OPENVIKING_ROOT_API_KEY') -or -not $m.Contains('OPENVIKING_API_KEY')) {         Write-Warn "$($pair.label) : one or both OPENVIKING_*_API_KEY keys absent - cannot compare"         continue     }     $ovChecked++     $rootTag = Get-SecretTag $m['OPENVIKING_ROOT_API_KEY']     $apiTag  = Get-SecretTag $m['OPENVIKING_API_KEY']     if ($rootTag -ceq $apiTag) {         Write-Fail "$($pair.label) : OPENVIKING_API_KEY IS the root key (tag $apiTag). OpenViking 0.5.x refuses root keys on /mcp, so every ov-* call fails with -32001. Issue an account-scoped key: scripts/ov-issue-service-key.ps1"     } else {         Write-Pass "$($pair.label) : OPENVIKING_API_KEY (tag $apiTag) is an account-scoped key, not the root key"     }     if ($m.Contains('OPENVIKING_SERVICE_KEY') -and $m['OPENVIKING_SERVICE_KEY']) {         if ((Get-SecretTag $m['OPENVIKING_SERVICE_KEY']) -ceq $apiTag) {             Write-Pass "$($pair.label) : OPENVIKING_API_KEY matches OPENVIKING_SERVICE_KEY (one principal per lane)"         } else {             Write-Fail "$($pair.label) : OPENVIKING_API_KEY (tag $apiTag) differs from OPENVIKING_SERVICE_KEY - deer-flow and the sandbox would authenticate as different principals"         }     } }
+Write-Host 'C3  OpenViking data-API key is the right KIND for the running service' -ForegroundColor Cyan
+# 2026-11-25 (OpenViking 0.5.x). This check used to require
+#   OPENVIKING_API_KEY == OPENVIKING_ROOT_API_KEY
+# because on 0.4.16 the root key was the only key that opened /mcp. 0.5.x INVERTS
+# that: the root key is refused on every tenant-scoped data API with
+#   -32001 "ROOT API keys cannot access tenant-scoped data APIs in api_key mode."
+# and only an account-scoped USER/SERVICE key works. Asserting equality therefore
+# demands precisely the value guaranteed to fail.
+#
+# WHAT MUST HOLD INSTEAD: the client key is NOT the root key, it equals the
+# dedicated SERVICE key (one principal per lane), and it actually authenticates -
+# which C4 proves behaviourally.
+#
+# WHY THIS BODY WAS REWRITTEN (2026-11-29): the whole assertion used to sit AFTER a
+# trailing comment on the single Write-Host line above, so it never executed. The
+# section printed its header and nothing else - not a pass, not a fail, not a skip -
+# and the guard reported green while a deployment holding only the ROOT key passed.
+# Found by noticing C3 emitted no output at all between its header and C4.
+$ovChecked = 0
+foreach ($pair in @(@{ label = 'pacgate'; map = $pac }, @{ label = 'qm'; map = $qm })) {
+    $m = $pair.map
+    if (-not $m.Contains('OPENVIKING_ROOT_API_KEY') -or -not $m.Contains('OPENVIKING_API_KEY')) {
+        Write-Warn "$($pair.label) : one or both OPENVIKING_*_API_KEY keys absent - cannot compare"
+        continue
+    }
+    $ovChecked++
+    $rootTag = Get-SecretTag $m['OPENVIKING_ROOT_API_KEY']
+    $apiTag  = Get-SecretTag $m['OPENVIKING_API_KEY']
+    if ($rootTag -ceq $apiTag) {
+        Write-Fail "$($pair.label) : OPENVIKING_API_KEY IS the root key (tag $apiTag). OpenViking 0.5.x refuses root keys on /mcp, so every ov-* call fails with -32001. Issue an account-scoped key: scripts/ov-issue-service-key.ps1"
+    }
+    else {
+        Write-Pass "$($pair.label) : OPENVIKING_API_KEY (tag $apiTag) is an account-scoped key, not the root key"
+    }
+    if ($m.Contains('OPENVIKING_SERVICE_KEY') -and $m['OPENVIKING_SERVICE_KEY']) {
+        if ((Get-SecretTag $m['OPENVIKING_SERVICE_KEY']) -ceq $apiTag) {
+            Write-Pass "$($pair.label) : OPENVIKING_API_KEY matches OPENVIKING_SERVICE_KEY (one principal per lane)"
+        }
+        else {
+            Write-Fail "$($pair.label) : OPENVIKING_API_KEY (tag $apiTag) differs from OPENVIKING_SERVICE_KEY - deer-flow and the sandbox would authenticate as different principals"
+        }
+    }
+    else {
+        Write-Warn "$($pair.label) : OPENVIKING_SERVICE_KEY absent - cannot confirm one principal per lane"
+    }
+}
 
 # ---------------------------------------------------------------------------
 # C4. Live proof: the client key actually authenticates to /mcp.
@@ -445,8 +490,8 @@ if ($script:failures -gt 0) {
     Write-Host '  <pacgate-api>/api/auth/login as JSON { email, password }.' -ForegroundColor DarkGray
     Write-Host '  200 + a token = that value is the live one. 401 = it is the stale one.' -ForegroundColor DarkGray
     Write-Host ''
-    Write-Host '  For C3: set OPENVIKING_API_KEY equal to OPENVIKING_ROOT_API_KEY in BOTH files' -ForegroundColor DarkGray
-    Write-Host '  (the documented pilot contract - no per-client key exists in the service).' -ForegroundColor DarkGray
+    Write-Host '  For C3: OPENVIKING_API_KEY must be the account-scoped SERVICE key in BOTH files,' -ForegroundColor DarkGray
+    Write-Host '         never the ROOT key. Mint one with scripts/ov-issue-service-key.ps1.' -ForegroundColor DarkGray
     Write-Host ''
     Write-Host '  Then RECREATE the affected containers - `restart` keeps the old environment.' -ForegroundColor DarkGray
     Write-Host '    cd deploy/client-bundle/qm-pacgate' -ForegroundColor DarkGray
