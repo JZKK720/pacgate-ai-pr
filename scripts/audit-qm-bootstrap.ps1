@@ -153,6 +153,60 @@ if ($resolvesSource -and $doesCopy -and $excludesEnv -and $refusesMissing) {
 }
 Write-Output ''
 
+# ---------------------------------------------------------------------------
+# 3b. Can the qm sandbox actually provision?
+#
+# This section exists because the sandbox was dead for MONTHS and nothing said
+# so. The failure mode is invisible from outside: core logs one swallowed line
+# and carries on serving, so the qm stack looks healthy with `core` and `pg` up
+# while every exec tool behind it is unavailable. `docker ps -a` showed a single
+# `qm-sbx-sandbox-*` container that had exited 255 four days earlier.
+#
+# The launcher's preflight (local-sandbox.ts) requires THREE things before it
+# will provision, and all three are cheap to assert statically:
+#   a) SANDBOX_BACKEND=local, or qm is pointed at a hosted backend and none of
+#      this applies;
+#   b) net.ipv4.ip_forward=0 in core. With the local backend, core JOINS the
+#      sandbox's private network, putting it on two networks at once. Forwarding
+#      would make core a router between the sandbox and `qm-pacgate`, so
+#      untrusted sandbox code could reach pg;
+#   c) the sandbox image the config pins exists.
+#
+# (b) is the one that was missing, and it must live in compose: /proc/sys is
+# read-only inside the container and `docker exec sysctl -w` does not survive a
+# recreate. Asserting it here means a future edit that drops the `sysctls:` block
+# fails this gate instead of silently disabling every sandbox tool.
+Write-Output '=== 3b. Can the qm sandbox provision? ==='
+$qmComposeText = Get-Content 'deploy/qm-pacgate/compose.qm.yaml' -Raw
+$coreSysctlBlock = [regex]::Match($qmComposeText, '(?ms)^  core:\s*$(.*?)(?=^  [a-z][a-z0-9-]*:\s*$)')
+$coreText = if ($coreSysctlBlock.Success) { $coreSysctlBlock.Groups[1].Value } else { '' }
+
+$sandboxLocal = $coreText -match 'SANDBOX_BACKEND:\s*local'
+Assert-True ($coreText -ne '') 'compose.qm.yaml declares a core service this check can read'
+
+if ($sandboxLocal) {
+    $setsForwarding = ($coreText -match 'sysctls:') -and
+        ($coreText -match '(?m)^\s+net\.ipv4\.ip_forward:\s*["'']?0["'']?\s*$')
+    Assert-True $setsForwarding 'core pins net.ipv4.ip_forward=0 so the sandbox may provision' `
+        ('SANDBOX_BACKEND is local, but the core service has no net.ipv4.ip_forward=0 sysctl. The sandbox ' +
+         'launcher refuses to provision without it and the error is swallowed, so the qm stack looks ' +
+         'healthy while every exec tool is unavailable. /proc/sys is read-only in the container, so this ' +
+         'MUST be a compose sysctl.')
+
+    # The image the launcher boots. Machine-local tag, built from sandbox-local/.
+    $sandboxImage = [regex]::Match($coreText, 'LOCAL_SANDBOX_IMAGE:\s*\$\{[^}]*:-([^}]+)\}')
+    if ($sandboxImage.Success) {
+        $imgTag = $sandboxImage.Groups[1].Value.Trim()
+        $hasCtx = Test-Path 'deploy/qm-pacgate/sandbox-local/Dockerfile'
+        Assert-True $hasCtx "the sandbox image ($imgTag) has a build context in this repo" `
+            'deploy/qm-pacgate/sandbox-local/Dockerfile is missing, so the image cannot be rebuilt'
+    }
+}
+else {
+    Write-Host '  [skip] SANDBOX_BACKEND is not local - the ip_forward rule does not apply' -ForegroundColor DarkGray
+}
+Write-Output ''
+
 # 4. Host-port coupling: does the main stack still publish what qm expects?
 #
 # R1 in deploy/qm-pacgate/INTEGRATION-MAP.md. qm does NOT join the client-bundle
