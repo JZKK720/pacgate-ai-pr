@@ -40,13 +40,39 @@
 [CmdletBinding()]
 param(
     [string]$Container = 'deer-flow',
-    [string]$Image = 'ghcr.io/jzkk720/deer-flow-pacgate:0.3.0',
+    # DERIVED, NOT HARDCODED. This default used to be the literal
+    # 'ghcr.io/jzkk720/deer-flow-pacgate:0.3.0', which went stale the moment the next
+    # release cut a new tag - and the failure is silent, because the script pulls this
+    # image to mount the sqlite file it is about to repair. A stale tag fails the pull
+    # and the run reports a checkpoint fault that is really a missing image. Left empty
+    # on purpose; resolved from the bundle pin below. See test-stale-literal-guard.ps1
+    # (assertion A2), which rejects a released tag literal here.
+    [string]$Image = '',
     [string]$BackupDir = (Join-Path $env:USERPROFILE ("pacgate-backup\deerflow-checkpoints-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
     # Skip the container stop/start. Only correct if you know the app is already down.
     [switch]$AlreadyStopped
 )
 
 $ErrorActionPreference = 'Continue'
+
+# Resolve the image from the compose pin, exactly as preflight-docker-egress.ps1 does.
+# Announced when it falls back, never silently - a wrong image would run the repair
+# against layers that do not match the running stack.
+if (-not $Image) {
+    $bundleCompose = Join-Path $PSScriptRoot '..\deploy\client-bundle\compose.bundle.yaml'
+    if (Test-Path $bundleCompose) {
+        $pin = Select-String -Path $bundleCompose -Pattern 'image:\s*\S*deer-flow-pacgate:(?<v>\d+\.\d+\.\d+)' |
+            Select-Object -First 1
+        if ($pin) {
+            $Image = "ghcr.io/jzkk720/deer-flow-pacgate:$($pin.Matches[0].Groups['v'].Value)"
+        }
+    }
+    if (-not $Image) {
+        Write-Host '  [FAIL] could not derive the deer-flow image from deploy/client-bundle/compose.bundle.yaml' -ForegroundColor Red
+        Write-Host '         Pass -Image explicitly if you are repairing a stack pinned elsewhere.' -ForegroundColor Yellow
+        exit 2
+    }
+}
 
 function Step($m) { Write-Host ''; Write-Host "== $m" -ForegroundColor Cyan }
 function Ok($m)   { Write-Host "  [OK] $m" -ForegroundColor Green }
