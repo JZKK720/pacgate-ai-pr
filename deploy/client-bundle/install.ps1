@@ -21,7 +21,19 @@ param(
     # an under-capacity host STOPS, with the fix printed.
     #
     # See deploy/AIPC-0.2.37-E2E-VERIFICATION.md 7.1 (options A/B/C).
-    [switch]$AllowCloudDefault
+    [switch]$AllowCloudDefault,
+    # Install the optional local decision engine (laya) as well. Off by default:
+    # the image carries a 1.2 GB checkpoint and loads both English and Chinese
+    # checkpoints at runtime, so it is a deliberate machine-sizing choice.
+    #
+    # ADDED 2026-11-29 because there was NO way to opt in. The logic below only
+    # passed `--profile laya` when a laya container ALREADY existed, which on a
+    # fresh machine it never does - so the flag was reachable only on a machine
+    # that had already been given the flag. `pacgate_clause_risk` and
+    # `pacgate_clause_flags` were permanently `available: false` on every clean
+    # install, and the printed repair hint ("docker compose --profile laya up -d
+    # laya") is the only path that worked.
+    [switch]$WithLaya
 )
 
 $ErrorActionPreference = "Stop"
@@ -1780,14 +1792,18 @@ Write-Host "`nPulling Docker images..." -ForegroundColor Cyan
 # laya-serve:0.2.20 while the rest of the stack was on 0.2.22 on 2026-11-04):
 # the update path never pulled it and never recreated it.
 #
-# The profile is only passed when laya is ALREADY present. A machine that never
-# opted in must not start pulling a 1.2 GB checkpoint it does not run, and
-# `up -d` without the flag still leaves that service stopped - which is the
-# documented supported state.
+# The profile is passed when laya is ALREADY present, or when -WithLaya asks for
+# it. A machine that never opted in must not start pulling a 1.2 GB checkpoint
+# it does not run, and `up -d` without the flag still leaves that service
+# stopped - which is the documented supported state.
 $layaPresent = (Invoke-WithNativeStderr { (docker compose -f compose.prod.yaml ps -a --format '{{.Service}}' 2>$null | Out-String) }) -split "`n" |
     Where-Object { $_.Trim() -eq 'laya' }
-$composeProfileArgs = if ($layaPresent) {
-    Write-Host "  laya profile detected - including it in pull/recreate so it does not stay stale." -ForegroundColor Gray
+$composeProfileArgs = if ($layaPresent -or $WithLaya) {
+    if ($WithLaya -and -not $layaPresent) {
+        Write-Host "  -WithLaya: installing the optional decision engine (laya)." -ForegroundColor Gray
+    } else {
+        Write-Host "  laya profile detected - including it in pull/recreate so it does not stay stale." -ForegroundColor Gray
+    }
     @('--profile', 'laya')
 } else {
     @()
@@ -2752,7 +2768,28 @@ if (-not $Update) {
     #     also matches `qm-mailpit`, so a lone mailpit container reported "qm is
     #     already running" and skipped everything.
     # Ask the actual question: has qm been bootstrapped AND is it up?
-    $qmRunning = @(Invoke-WithNativeStderr { docker ps --filter 'name=qm-pacgate-' --format '{{.Names}}' 2>$null }).Count -ge 6
+    #
+    # The threshold is DERIVED from compose.qm.yaml, not written as a number.
+    # It was `-ge 6` for the 0.1.4 six-service topology; 0.1.18 collapsed that to
+    # core + pg, so a healthy qm reported "NOT running (2 of 6 containers up)" and
+    # "[OK] qm is already running" could never print. Replacing 6 with 2 would
+    # reproduce the same defect at the next topology change, so read the count.
+    #
+    # Counts the `services:` block only - a bare `^  name:$` match also catches the
+    # top-level `volumes:`/`networks:` entries (qm-pacgate-coredata, default, ...)
+    # and reported 5 for a two-service file when this was first written.
+    $qmComposeForCount = Join-Path $qmDir 'compose.qm.yaml'
+    $qmExpected = if (Test-Path $qmComposeForCount) {
+        $inServices = $false; $n = 0
+        foreach ($line in (Get-Content $qmComposeForCount)) {
+            if ($line -match '^services:\s*$') { $inServices = $true; continue }
+            if ($line -match '^[a-zA-Z0-9_-]+:\s*$') { $inServices = $false }
+            elseif ($inServices -and $line -match '^  [a-zA-Z0-9_-]+:\s*$') { $n++ }
+        }
+        $n
+    } else { 0 }
+    if ($qmExpected -le 0) { $qmExpected = 2 }
+    $qmRunning = @(Invoke-WithNativeStderr { docker ps --filter 'name=qm-pacgate-' --format '{{.Names}}' 2>$null }).Count -ge $qmExpected
     if ($qmRunning) {
         Write-Host "[OK] qm is already running - left untouched" -ForegroundColor Green
     }
@@ -2922,16 +2959,17 @@ if (-not $Update) {
                 docker compose -f compose.qm.yaml up -d
                 if ($LASTEXITCODE -eq 0) {
                     Start-Sleep -Seconds 15
-                    # Same container filter as the guard above: `qm-pacgate-` counts
-                    # the six stack services and excludes qm-mailpit.
+                    # Same derived threshold as the guard above; see the note there
+                    # for why this is read from compose instead of hardcoded (it was
+                    # 6, matching the retired 0.1.4 six-service topology).
                     $qmUp = @(Invoke-WithNativeStderr { docker ps --filter 'name=qm-pacgate-' --format '{{.Names}}' 2>$null }).Count
-                    if ($qmUp -ge 6) {
+                    if ($qmUp -ge $qmExpected) {
                         Write-Host "[OK] qm running ($qmUp containers)" -ForegroundColor Green
                     }
                     else {
-                        Write-Host "[WARN] only $qmUp qm container(s) up (expected 6)." -ForegroundColor Yellow
+                        Write-Host "[WARN] only $qmUp qm container(s) up (expected $qmExpected)." -ForegroundColor Yellow
                         Write-Host "       A crash-looping container is usually a config value:" -ForegroundColor Yellow
-                        Write-Host "         docker logs qm-pacgate-auth --tail 30" -ForegroundColor Gray
+                        Write-Host "         docker logs qm-pacgate-core --tail 30" -ForegroundColor Gray
                     }
                 }
                 else {
@@ -2970,7 +3008,7 @@ Write-Host ""
 Write-Host "QM (co-working workspace):" -ForegroundColor Cyan
 if (Test-Path (Join-Path $PSScriptRoot 'qm-pacgate/compose.qm.yaml')) {
     $qmCount = @(Invoke-WithNativeStderr { docker ps --filter 'name=qm-pacgate-' --format '{{.Names}}' 2>$null }).Count
-    if ($qmCount -ge 6) {
+    if ($qmCount -ge $qmExpected) {
         # PRINT THE HOST THAT ACTUALLY WORKS, not a hardcoded localhost.
         #
         # The auth service accepts a sign-in POST only from the ONE origin it derives
@@ -2986,22 +3024,28 @@ if (Test-Path (Join-Path $PSScriptRoot 'qm-pacgate/compose.qm.yaml')) {
         # older release hardcoded localhost and broke remote users; the hostname
         # repair broke local ones. Printing the configured value means the instruction
         # and the working instruction cannot diverge again.
-        $qmSignIn = 'http://localhost:8181'
+        # 0.1.18 collapsed web-ui/portal/admin/mailpit into `core`, and core IS the
+        # front door - sign-in is a PASSWORD form on the same port, not a magic link
+        # on a portal. The block below described the retired topology in every line:
+        # 8181 as the portal, 8182/8183 as proxied children, and Mailpit on 8025 for
+        # magic links. All four are gone, so the operator was told to open a port
+        # that answers nothing and to wait for mail that is never sent.
+        $qmSignIn = 'http://localhost:8182'
         $qmEnvForUrl = Join-Path $PSScriptRoot 'qm-pacgate/.env'
         if (Test-Path $qmEnvForUrl) {
             $mQm = [regex]::Match((Get-Content $qmEnvForUrl -Raw), '(?m)^\s*QM_PUBLIC_URL\s*=\s*(\S+)')
             if ($mQm.Success) { $qmSignIn = $mQm.Groups[1].Value.Trim().TrimEnd('/') }
         }
         Write-Host "  Running ($qmCount containers). Sign in at $qmSignIn" -ForegroundColor Gray
-        Write-Host "  (8181 is the portal FRONT DOOR - it proxies to web-ui 8182 and" -ForegroundColor Gray
-        Write-Host "   admin 8183. Opening 8182 directly skips auth.)" -ForegroundColor Gray
-        Write-Host "  Sign-in is MAGIC LINK, not a password: enter the admin email, then open" -ForegroundColor Gray
-        Write-Host "  http://localhost:8025 (Mailpit) - links are delivered there, not to a real" -ForegroundColor Gray
-        Write-Host "  inbox. Use the SAME host shown above; a different one is refused as" -ForegroundColor Gray
+        Write-Host "  (core is the single front door in 0.1.18 - the old portal/web-ui/admin" -ForegroundColor Gray
+        Write-Host "   split is gone, so there is no separate port to open.)" -ForegroundColor Gray
+        Write-Host "  Sign-in is a PASSWORD form, not a magic link. Use the admin email and" -ForegroundColor Gray
+        Write-Host "  the password set by setup-qm.ps1. No SMTP catcher is deployed." -ForegroundColor Gray
+        Write-Host "  Use the SAME host shown above; a different one is refused as" -ForegroundColor Gray
         Write-Host "  cross-origin (403). Change QM_PUBLIC_URL to switch hosts." -ForegroundColor Gray
     }
     else {
-        Write-Host "  NOT running ($qmCount of 6 containers up). To bring it up:" -ForegroundColor Yellow
+        Write-Host "  NOT running ($qmCount of $qmExpected containers up). To bring it up:" -ForegroundColor Yellow
         Write-Host "    cd qm-pacgate" -ForegroundColor Gray
         Write-Host "    docker compose -f compose.qm.yaml up -d" -ForegroundColor Gray
         Write-Host "  Do NOT use 'qm up' - it needs a POSIX shell and cannot run here." -ForegroundColor Yellow
