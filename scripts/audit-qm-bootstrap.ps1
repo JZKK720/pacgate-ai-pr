@@ -114,7 +114,8 @@ else {
         # Say why it matters, where we can tell.
         $why = switch ($v) {
             'POSTGRES_PASSWORD' { 'qm Postgres password; compose substitutes an EMPTY string if unset' }
-            'OPENVIKING_ROOT_API_KEY' { 'sandbox ov-* tools: /mcp authenticates with the ROOT key; the app key returns 401' }
+            'OPENVIKING_ROOT_API_KEY' { 'admin/tenant API only - OpenViking 0.5.x refuses it on data APIs with 403' }
+            'OPENVIKING_SERVICE_KEY' { 'sandbox ov-* tools: /mcp data access requires the SERVICE key, not ROOT' }
             'OPENVIKING_API_KEY' { 'sandbox OpenViking access' }
             'AUTH_ALLOWED_EMAILS' { 'auth/portal allow-list - without it, who may sign in is undefined' }
             'FIRECRAWL_API_KEY' { 'firecrawl-qm sandbox tool' }
@@ -205,6 +206,65 @@ if ($sandboxLocal) {
 else {
     Write-Host '  [skip] SANDBOX_BACKEND is not local - the ip_forward rule does not apply' -ForegroundColor DarkGray
 }
+Write-Output ''
+
+# ---------------------------------------------------------------------------
+# 3c. Do the sandbox's own tools receive credentials?
+#
+# Provisioning succeeding is not the same as the tools inside working. Those are
+# two separate wiring problems and the second was broken while the first passed:
+# the sandbox comes up, `pacgate-qm` is on PATH, and every call fails with
+# "PACGATE_API_URL is required" because nothing ever put the variable in the
+# container.
+#
+# WHY IT REGRESSED. The retired 0.1.4 patch (patch/local-sandbox.ts) forwarded
+# each FLY_RESIDENT_ENV_* from core's own environment into `docker run` with -e.
+# Upstream 0.1.18 made that patch unnecessary - QM_CORE_CONTAINER replaced it -
+# and it was deleted along with the `sandbox` config block. Upstream 0.1.18 does
+# NOT read FLY_RESIDENT_ENV_*, and the docker run it builds passes no -e at all:
+#   "run","-d","--name",... ,"--cap-drop=CAP_NET_RAW",... ,chosen ?? image
+# So the compose variables below are inert, and a sandbox gets no credentials.
+#
+# This asserts the two things that ARE statically knowable: the credential
+# variables still exist in compose (removing them removes the only record of
+# what the sandbox needs), and the OpenViking one carries the SERVICE key.
+#
+# The ROOT key is NOT a substitute. OpenViking 0.5.x answers it with HTTP 403 on
+# every data API ("ROOT API keys cannot access tenant-scoped data APIs in
+# api_key mode"). Measured 2026-11-29 from both core and a sandbox: ROOT -> 403,
+# OPENVIKING_SERVICE_KEY -> 200. Feeding ROOT here made every ov-* sandbox call
+# fail while deer-flow's recall lane - which already sends the service key -
+# kept working, so one healthy lane hid the broken one.
+Write-Output '=== 3c. Do the sandbox tools receive credentials? ==='
+$sandboxVars = @(
+    'FLY_RESIDENT_ENV_PACGATE_API_URL',
+    'FLY_RESIDENT_ENV_PACGATE_API_EMAIL',
+    'FLY_RESIDENT_ENV_PACGATE_API_PASSWORD',
+    'FLY_RESIDENT_ENV_OPENVIKING_URL',
+    'FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY',
+    'FLY_RESIDENT_ENV_FIRECRAWL_API_KEY'
+)
+foreach ($v in $sandboxVars) {
+    Assert-True ($qmComposeText -match [regex]::Escape($v)) "compose still declares $v" `
+        'The sandbox tools read these names. Deleting one removes the only record of what a sandbox needs.'
+}
+
+$ovSandboxKey = [regex]::Match($qmComposeText, '(?m)^\s+FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY:\s*(.+)$')
+Assert-True $ovSandboxKey.Success 'the sandbox OpenViking key line is present and readable'
+if ($ovSandboxKey.Success) {
+    $ovKeySrc = $ovSandboxKey.Groups[1].Value.Trim()
+    Assert-True ($ovKeySrc -match 'OPENVIKING_SERVICE_KEY') `
+        ('the sandbox OpenViking key resolves to OPENVIKING_SERVICE_KEY, not the ROOT key ' +
+         "(found: $ovKeySrc)") `
+        ('OpenViking 0.5.x refuses ROOT keys on data APIs with 403. A deployment with only the root key ' +
+         'looks configured and fails every ov-* call from a sandbox.')
+}
+
+# The SERVICE key must actually reach the qm .env, or compose substitutes "".
+$setupQmText = Get-Content 'deploy/client-bundle/setup-qm.ps1' -Raw
+Assert-True ($setupQmText -match '(?m)^\s*OPENVIKING_SERVICE_KEY=\$ovService') `
+    'setup-qm.ps1 writes OPENVIKING_SERVICE_KEY into the qm .env' `
+    'compose substitutes an empty string for an unset ${VAR}, so the key above would silently be blank.'
 Write-Output ''
 
 # 4. Host-port coupling: does the main stack still publish what qm expects?

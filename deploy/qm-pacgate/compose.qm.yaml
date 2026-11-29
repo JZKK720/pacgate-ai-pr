@@ -182,8 +182,18 @@ services:
       FLY_RESIDENT_ENV_PACGATE_API_EMAIL: ${PACGATE_API_EMAIL}
       FLY_RESIDENT_ENV_PACGATE_API_PASSWORD: ${PACGATE_API_PASSWORD}
       FLY_RESIDENT_ENV_OPENVIKING_URL: http://host.docker.internal:1933
-      # /mcp authenticates with the ROOT key; the app key returns 401 there.
-      FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY: ${OPENVIKING_ROOT_API_KEY}
+      # /mcp authenticates with a USER/SERVICE key, NOT the ROOT key.
+      #
+      # OpenViking 0.5.x answers the ROOT key with HTTP 403 on every data API:
+      #   "ROOT API keys cannot access tenant-scoped data APIs in api_key mode.
+      #    Use a user/admin API key for data access..."
+      # Measured 2026-11-29 from both qm-pacgate-core and a sandbox container:
+      # ROOT -> 403, OPENVIKING_SERVICE_KEY -> 200. The sandbox bridge reads
+      # OPENVIKING_ROOT_API_KEY by name, so it is fed the SERVICE key here.
+      # Feeding it the root key made every ov-search / ov-remember in a qm
+      # sandbox fail 403 while the same call from deer-flow (which sends
+      # OPENVIKING_SERVICE_KEY) succeeded - one lane working masked the other.
+      FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY: ${OPENVIKING_SERVICE_KEY}
       FLY_RESIDENT_ENV_OPENVIKING_API_KEY: ${OPENVIKING_API_KEY}
       FLY_RESIDENT_ENV_OPENVIKING_ACCOUNT: ${OPENVIKING_ACCOUNT}
       FLY_RESIDENT_ENV_OPENVIKING_USER: ${OPENVIKING_USER}

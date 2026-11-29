@@ -565,6 +565,15 @@ try {
         Write-Host "  The qm sandbox ov-* tools will return 401 until it is set." -ForegroundColor Yellow
         Write-Host "  Run install.ps1 first, or add the key to $mainEnv and re-run." -ForegroundColor Yellow
     }
+    if (-not $ovService) {
+        # Distinct from the warning above and worth its own message: the ROOT key
+        # is NOT a substitute. OpenViking 0.5.x answers it with 403 on every data
+        # API, so a deployment carrying only the root key looks configured and
+        # still fails every ov-* call from a sandbox.
+        Write-Host "[WARN] OPENVIKING_SERVICE_KEY not found in $mainEnv" -ForegroundColor Yellow
+        Write-Host "  The qm sandbox ov-* tools need the SERVICE key; the ROOT key is refused" -ForegroundColor Yellow
+        Write-Host "  with 403 by OpenViking 0.5.x. Re-run install.ps1 to mint it." -ForegroundColor Yellow
+    }
 
     # Nine further variables that compose.qm.yaml requires as BARE `${VAR}` (no
     # default), so an unset value substitutes an EMPTY string and fails later as
@@ -701,6 +710,7 @@ OPENVIKING_ACCOUNT=$ovAccount
 OPENVIKING_USER=$ovUser
 POSTGRES_PASSWORD=$pgPassword
 OPENVIKING_ROOT_API_KEY=$ovRoot
+OPENVIKING_SERVICE_KEY=$ovService
 OPENVIKING_API_KEY=$ovApi
 FIRECRAWL_API_KEY=$fcKey
 PUBLIC_API_URL=http://${qmHostForEnv}:${qmCorePort}
