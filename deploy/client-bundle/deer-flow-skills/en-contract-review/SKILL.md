@@ -134,6 +134,55 @@ Risk levels: **High** (must change before signing), **Medium** (negotiate),
 For every High and Medium item, give the specific replacement wording. Keep
 defined terms consistent with the original and mark any defined term you introduce.
 
+## A calibrated second opinion on each clause
+
+Before you assign a Risk level yourself, you may ask the local decision engine for
+one. It is not a model that writes: it answers typed questions and returns a
+probability. That is why it is worth having beside your own judgement rather than
+instead of it.
+
+Call `pacgate_pacgate_clause_risk` **once per clause** you intend to put in the table:
+
+```
+pacgate_pacgate_clause_risk(clause: "<the clause text, one clause only>")
+```
+
+Four outcomes, and they mean different things:
+
+- `available: false` - the deployment has no laya service. Proceed without it.
+  Do not retry; the tool already returns the exact enable command.
+- `answers.risk.choice` = high / medium / low, plus `probabilities`.
+  **A probability below `min_confidence` (default 0.55) is not an answer.**
+  When `low_confidence` is set, write "requires lawyer review" in the Risk column
+  rather than the machine's guess.
+- `favored_party` - which side the wording leans toward. Genuinely useful for
+  spotting asymmetry. It abstains often; an abstention is information, not a gap.
+- `routing.model` - `english` or `multilingual`. Reported so you know which
+  checkpoint's measured reliability applies.
+
+`pacgate_pacgate_clause_flags` asks four narrower yes/no questions
+(`uncapped_liability`, `unilateral_termination`, `auto_renewal`,
+`dispute_waiver`) and returns a probability for each. Use it when one of those
+four is the specific thing you are checking.
+
+**How much weight to give it.** On English contracts the four flags score
+AUC 0.93-1.00 against CUAD, so a high probability is a strong signal that the
+concept is present. `unilateral_termination` is the exception: it asks for an
+asymmetry CUAD does not annotate, and it did not separate one-sided from mutual
+termination clauses at all in testing. Treat **that one flag** as a prompt to read
+the termination clause, never as a finding.
+
+**What it cannot do.** It judges one bounded clause, not a document. It does not
+know the commercial context, the parties' relative bargaining power, or anything
+you learned from `pacgate_pacgate_kb_search`. A clause it scores **low** may still
+be unacceptable for your client - the engine has no idea what your client cares
+about. Use it to catch what you might have missed and to give the table a
+consistent baseline, and keep your own analysis as the one that decides.
+
+Never put a raw probability in the client-facing table. Translate it: a clause
+that comes back high with confidence is High; a clause that comes back uncertain
+is "requires lawyer review".
+
 ## Research reality - read this before promising anything
 
 `pacgate_pacgate_list_connectors` reports live availability. On a deployment with

@@ -144,6 +144,38 @@ Then give the specific replacement wording for each High and Medium item. Draft 
 English for an English-law agreement; keep defined terms consistent with the
 original.
 
+## A calibrated second opinion on each clause
+
+Before you assign a Risk level yourself, you may ask the local decision engine for
+one. It does not write: it answers typed questions and returns a probability, which
+makes it a useful check on your own reading rather than a replacement for it.
+
+Call `pacgate_pacgate_clause_risk` **once per clause** you intend to put in the table:
+
+```
+pacgate_pacgate_clause_risk(clause: "<the clause text, one clause only>")
+```
+
+- `available: false` - no laya service on this deployment. Proceed without it and
+  do not retry; the result names the exact enable command.
+- `answers.risk.choice` = high / medium / low, with `probabilities`. **A probability
+  below `min_confidence` (default 0.55) is not an answer.** Where `low_confidence`
+  is set, write "requires lawyer review" in the Risk column instead of a level.
+- `favored_party` - which side the wording leans toward. It abstains often, and an
+  abstention is information: the clause does not clearly favour either side.
+
+NDAs are clause-shaped contracts, so this fits them well. The
+`unilateral_termination` flag from `pacgate_pacgate_clause_flags` is the one to distrust -
+it did not separate one-sided from mutual termination clauses in testing, so read
+the termination clause yourself. `uncapped_liability` and `auto_renewal` did
+separate cleanly.
+
+**What it cannot do.** It judges one bounded clause and knows nothing about the
+commercial context, the parties' bargaining power, or what your client actually
+cares about. A clause it scores **low** may still be unacceptable. Use it to catch
+what you might have missed, and keep your own analysis as the one that decides.
+Never put a raw probability in the client-facing table.
+
 ## Research reality - read this before promising anything
 
 The external legal connectors may be **unavailable on this deployment**.

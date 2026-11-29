@@ -115,6 +115,32 @@ Then list the specific replacement wording for each 高 and 中 item. Draft in
 Chinese for a Chinese-law agreement; keep defined terms consistent with the
 original.
 
+## 条款风险的第二意见
+
+在自行判定风险等级之前，可以请本地决策引擎给出一个概率。它不写作，只回答有类型的
+问题并返回概率——因此它是你自己判断的复核，不是替代。
+
+对每个要进表的条款调用一次 `pacgate_pacgate_clause_risk`：
+
+```
+pacgate_pacgate_clause_risk(clause: "<单个条款正文>")
+```
+
+- `available: false`——该部署没有 laya 服务。照常继续，不要重试；返回值里已写明启用
+  命令。
+- 中文文本走**独立验证过的中文通路**（`routing.model` 报 `multilingual`），因为英文
+  的三个是非问题在中文上实测为空——7 条高风险条款一条也没标出。所以中文返回的是
+  `uncapped` / `unilateral` / `ambiguous` 三个问题的概率，另加 `verdict_withheld`。
+- **`verdict_withheld: true` 不是"低风险"，是"引擎拒绝判断"。** 风险栏写"需律师复核"。
+- `measured` 会给出该通路的实测值：召回率 0.86-1.00，精确率约 0.4。约每 2.5-3 个被
+  升级的条款里只有 1 个真有问题——**误报是刻意的取向**，因为漏掉一个不公平条款的代价
+  远高于多复核一次。所以 "high" 是"去读这一条"的提示，不是结论。
+
+保密协议条款短、结构规整，适合这种逐条判断。但引擎只读一个有限长度的条款，不理解商业
+背景和双方议价能力；它判为低风险的条款对你的客户仍可能不可接受。
+
+**不要在给客户的表格里写原始概率。** 概率高且置信度足 → 高；不足以判断 → "需律师复核"。
+
 ## Research reality - read this before promising anything
 
 The external legal connectors are **not available on this deployment**.

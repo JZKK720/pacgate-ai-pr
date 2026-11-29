@@ -21,6 +21,7 @@ by anything live were moved to [`../archive/`](../archive/).
 | [DEFECT-frontend-proxy-timeout](DEFECT-frontend-proxy-timeout.md) | - | Fixed 2026-10-13 (no image rebuild needed) |
 | [DEFECT-gate-body-inside-a-comment](DEFECT-gate-body-inside-a-comment.md) | HIGH | Fixed 2026-11-29 |
 | [DEFECT-incomplete-extraction-500](DEFECT-incomplete-extraction-500.md) | LOW | **Open** - deliberately not fixed |
+| [DEFECT-laya-invisible-to-agents](DEFECT-laya-invisible-to-agents.md) | MEDIUM | Fixed 2026-11-29 |
 | [DEFECT-pacgate-api-open-registration](DEFECT-pacgate-api-open-registration.md) | - | Resolved in 0.1.22 |
 | [DEFECT-ps51-argumentlist-null](DEFECT-ps51-argumentlist-null.md) | - | **Open** - found 2026-10-14 |
 | [DEFECT-ps51-cjk-literal-parse-failure](DEFECT-ps51-cjk-literal-parse-failure.md) | - | Fixed 2026-10-15 |

@@ -83,6 +83,36 @@ Follow with an overall assessment: the two or three issues that actually decide
 whether to sign, stated plainly. A 40-row table where everything is 中 is a
 non-answer.
 
+## 条款风险的第二意见
+
+在自行判定风险等级之前，可以请本地决策引擎给出一个概率。它不写作，只回答有类型的
+问题并返回概率——因此它是你自己判断的复核，不是替代。
+
+对表中每个条款调用一次 `pacgate_pacgate_clause_risk`：
+
+```
+pacgate_pacgate_clause_risk(clause: "<单个条款正文>")
+```
+
+- `available: false`——该部署没有 laya 服务。照常继续，不要重试；返回值里已经写明
+  启用命令。
+- 中文走的是**独立且单独验证过**的通路（`routing.model` 会报 `multilingual`），
+  不与英文共用一套问题。它返回的是三个是非问题的概率
+  （`uncapped` / `unilateral` / `ambiguous`）加 `verdict_withheld`。
+- **`verdict_withheld: true` 不是"低风险"，是"引擎拒绝判断"。** 此时风险栏写
+  "需律师复核"，不要填等级。
+- `measured` 字段会给出该通路的实测指标。中文通路的召回率为 0.86-1.00，精确率约
+  0.4——也就是说大约每 2.5-3 个被升级的条款里只有 1 个真的有问题。**误报是设计
+  取向：漏掉一个不公平条款代价高，多复核一次不算贵。** 所以 "high" 只是"去读这一
+  条"的提示，不是结论。
+
+它只判断一个有限长度的条款，不知道商业背景、双方议价能力，也不知道你从
+`pacgate_pacgate_kb_search` 里查到的立场。它判为低风险的条款，对你的客户仍可能
+不可接受。用它来发现你遗漏的东西，判断权仍然在你手里。
+
+**不要在给客户的表格里写原始概率。** 概率高且置信度足 → 高；概率不足以判断 →
+"需律师复核"。
+
 ## Research reality
 
 `pacgate_pacgate_kb_search` searches the firm's own corpus and **works**. Use it

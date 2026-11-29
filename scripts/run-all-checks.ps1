@@ -1169,6 +1169,26 @@ $gates += 'scripts/test-skills-and-templates.ps1'
 # E6 live: the running stack loads the seeds with the surface intact
 $gates += 'scripts/test-skill-evolution.ps1'
 
+# LAYA DECISION ENGINE, registered 2026-11-29.
+#
+# This gate existed and worked - 43 assertions covering the baked weights, the
+# dual-form abstention handling, the truncation guard, and a live English
+# round-trip - but it was in NO suite array, so the runner never invoked it. A
+# working guard nobody calls is the same as no guard: the laya service could
+# regress, or lose the profile wiring entirely, and the suite would stay green.
+#
+# Safe to run on a machine that never opted in: with no laya container at all it
+# SKIPs the live block and exits 0. An existing-but-stopped container is a FAIL,
+# which is correct - that means the profile was enabled and the service died,
+# most often a cache missing a checkpoint LAYA_MODELS names.
+#
+# L1-L10 static: the tools ship, the profile is declared, the weights are baked
+#               and no mount shadows them, every configured checkpoint loads
+# L11 abstention survives the round trip; a partial read is never presented as a
+#               verdict
+# live: an English clause actually comes back graded
+$gates += 'scripts/test-laya-tools.ps1'
+
 $failed = @()
 
 # Suite launcher. Windows PowerShell 5.1 machines have no `pwsh`; hardcoding the
