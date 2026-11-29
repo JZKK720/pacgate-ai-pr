@@ -69,6 +69,31 @@ services:
         required: false
     depends_on:
       - pg
+    # ISOLATION, AND WHY THIS SYSCTL IS MANDATORY.
+    #
+    # With SANDBOX_BACKEND=local, core does not proxy to the sandbox - it JOINS the
+    # sandbox's private network (`docker network connect <sbx-net> qm-pacgate-core`)
+    # so a tool call reaches the sandbox by container DNS. That means core sits on
+    # TWO networks at once: `qm-pacgate` (pg, the public front door) and the
+    # sandbox's own. If ip_forward is 1, core becomes a ROUTER between them, and
+    # untrusted sandbox code could reach pg and everything else on the qm network.
+    #
+    # The shipped launcher enforces this itself. local-sandbox.ts preflight execs
+    # `cat /proc/sys/net/ipv4/ip_forward` inside core and refuses to provision on
+    # anything but "0":
+    #     local sandboxes require net.ipv4.ip_forward=0 in the core container: 1
+    # That error is swallowed by the orchestrator, so the symptom is not a red gate
+    # but a qm stack with NO sandbox at all - `docker ps --filter name=qm-` shows
+    # only core and pg, and every exec tool is dead. Measured on this box: three
+    # occurrences of that line, last sandbox exited 255 after running for 4 days.
+    #
+    # Setting it here rather than inside the container is deliberate: /proc/sys is
+    # read-only in the container's mount namespace, and `docker exec ... sysctl -w`
+    # does not survive a recreate. net.ipv4.ip_forward is a safe-list sysctl
+    # (namespaced, non-global) so Docker accepts it without CAP_SYS_ADMIN or
+    # --privileged - verified 2026-11-29 with an unprivileged alpine container.
+    sysctls:
+      net.ipv4.ip_forward: 0
     environment:
       CORE_SIGNING_SECRET: ${CORE_SIGNING_SECRET}
       CAPABILITY_SECRET: ${CAPABILITY_SECRET}
