@@ -1,9 +1,10 @@
 # DEFECT: a qm sandbox can never reach pacgate-api or OpenViking
 
-**Status:** environment fixed, code gap open (see "What is still broken")
+**Status:** fixed 2026-11-29
 **Severity:** high for the qm co-work lane; no impact on the rest of the stack
-**Surface:** `deploy/qm-pacgate/compose.qm.yaml`, qm 0.1.18 sandbox provisioning
-**Verified:** 2026-11-29, on the live 0.3.0 stack
+**Surface:** `deploy/qm-pacgate/patch/local-sandbox.ts` (new),
+`deploy/qm-pacgate/compose.qm.yaml`, `scripts/audit-qm-bootstrap.ps1` §3c
+**Verified:** 2026-11-29, on the live 0.3.0 stack, through the mounted module
 
 ## Symptom
 
@@ -95,18 +96,76 @@ $ docker exec qm-sbx-final pacgate-qm ov-search --query 'sanctions screening' --
 "Found 2 item(s): ... viking://user/pacgate-service/memories/events/..."
 ```
 
-## What is still broken
+## The fix
 
-**Core does not pass those variables into a sandbox.** A real qm turn would still
-fail with `PACGATE_API_URL is required`, because the only mechanism that ever
-injected them was the deleted patch. Restoring the behaviour needs a durable
-carrier - either re-adding the forwarding at the point where core creates the
-container, or expressing the sandbox env through a surface 0.1.18 actually reads.
-Not attempted here: it changes how untrusted sandbox code receives machine
-credentials, which deserves its own review rather than a same-day patch.
+`patch/local-sandbox.ts` is restored — upstream's own file plus one block in
+`provision()`, mounted read-only over `/app/src/sandbox/local-sandbox.ts`.
 
-Until then the qm co-work lane works for the agent's own reasoning (model calls
-go through core) but its **Pacgate tools and OpenViking memory are unavailable**.
+`provision()` is the single point that builds the handle every exec path reads:
+`run()` shells out `export K=V` from `handle.env`, and process sessions do the
+same. Forwarding there reaches both without touching either.
+
+```ts
+const residentEnv: Record<string, string> = {};
+const RESIDENT_PREFIX = "FLY_RESIDENT_ENV_";
+for (const [key, value] of Object.entries(process.env)) {
+  if (!key.startsWith(RESIDENT_PREFIX)) continue;
+  const name = key.slice(RESIDENT_PREFIX.length);
+  if (name && value && value.trim() !== "") residentEnv[name] = value;
+}
+const env =
+  Object.keys(residentEnv).length || (provOpts?.env && Object.keys(provOpts.env).length)
+    ? { ...residentEnv, ...(provOpts?.env ?? {}) }
+    : undefined;
+```
+
+A turn-supplied `provOpts.env` wins on collision: it is more specific than a
+deployment default. Nothing is logged — the values are secrets and a log line is
+one careless edit away from printing them.
+
+Also fixed in the same change: the compose comments claiming the patch was
+"removed" and that `QM_CORE_CONTAINER` replaced it. That was true of the patch's
+*original* job and false of its only irreplaceable one.
+
+## Verified, through the mounted module, no harness
+
+```
+$ node src/sandbox/__final.ts     # createLocalSandbox -> provision -> run
+ID       = qm-sbx-final-proof-cd031f
+ENV KEYS = 8 keys
+WORKFLOWS= [ { "category": "archive_collection", ...
+OVSEARCH = "Found 1 item(s): ... viking://user/pacgate-service/memories/events/...
+```
+
+Eight keys arrive — `PACGATE_API_URL`, `PACGATE_API_EMAIL`,
+`PACGATE_API_PASSWORD`, `OPENVIKING_URL`, `OPENVIKING_ROOT_API_KEY` (bound to the
+SERVICE key), `OPENVIKING_API_KEY`, `OPENVIKING_ACCOUNT`, `OPENVIKING_USER`.
+`FIRECRAWL_API_KEY` is forwarded too but is empty on this machine, so the loop
+skips it by design.
+
+The first real `qm-sbx-sandbox-<uuid>` was created by this run — before it, none
+had ever existed, which is why every earlier "missing sandbox container" report
+was accurate.
+
+## Regenerating the patch when the qm pin moves
+
+The file is upstream's source, so a qm bump must regenerate it:
+
+```
+docker cp <new-core>:/app/src/sandbox/local-sandbox.ts deploy/qm-pacgate/patch/local-sandbox.ts
+# then re-apply the "Pacgate: forward the deployment's sandbox credentials" block
+```
+
+`audit-qm-bootstrap.ps1` §3c fails if the mount, the `FLY_RESIDENT_ENV_` read, or
+the `provOpts?.env` precedence goes missing — so a regeneration that forgets the
+block is caught, not shipped. Red-checked by deleting the block (26 → 25).
+
+## Why not upstream
+
+`FLY_RESIDENT_ENV_*` is our prefix. Upstream reads `connectorEnv`, built at turn
+time from the credential catalog; it has no deployment-wide env channel for a
+local backend. Contributing a reader would need an upstream decision about which
+env a sandbox may see, which is the same question this patch answers locally.
 
 ## How to check
 

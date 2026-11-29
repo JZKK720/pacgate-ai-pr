@@ -274,6 +274,26 @@ foreach ($v in $sandboxVars) {
         'The sandbox tools read these names. Deleting one removes the only record of what a sandbox needs.'
 }
 
+# Declaring the variables is NOT enough: upstream 0.1.18 reads none of them, and its
+# `docker run` passes no -e flags. A reader must be mounted or the values never reach the
+# container. This is the half that was missing and made the whole lane dead.
+$patchMount = $qmComposeText -match '\./patch/local-sandbox\.ts:/app/src/sandbox/local-sandbox\.ts'
+Assert-True $patchMount 'compose mounts patch/local-sandbox.ts over the upstream sandbox module' `
+    ('Upstream 0.1.18 has NO reader for FLY_RESIDENT_ENV_* and its docker run passes no -e. ' +
+     'Without this mount a sandbox is created with no credentials and every pacgate-qm call ' +
+     'fails "PACGATE_API_URL is required" while the stack looks healthy.')
+
+$patchFile = 'deploy/qm-pacgate/patch/local-sandbox.ts'
+Assert-True (Test-Path $patchFile) 'the sandbox credential patch exists' `
+    'The mount above points at a file that must exist, or Docker creates an empty directory in its place.'
+if (Test-Path $patchFile) {
+    $patchText = Get-Content $patchFile -Raw
+    Assert-True ($patchText -match 'FLY_RESIDENT_ENV_') 'the patch reads FLY_RESIDENT_ENV_* from the core environment' `
+        ('The patch must forward the prefix into the sandbox handle. If this block is lost - e.g. ' +
+         'by regenerating the file from a newer core image without re-applying it - the lane goes dead again silently.')
+    Assert-True ($patchText -match 'provOpts\?\.env') 'the patch still honours a turn-supplied env over the deployment default'
+}
+
 $ovSandboxKey = [regex]::Match($qmComposeText, '(?m)^\s+FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY:\s*(.+)$')
 Assert-True $ovSandboxKey.Success 'the sandbox OpenViking key line is present and readable'
 if ($ovSandboxKey.Success) {

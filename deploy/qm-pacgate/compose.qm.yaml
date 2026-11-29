@@ -28,12 +28,14 @@
 # in-core sign-in broker. The digests below are the ones the pinned CLI's manifest.json
 # publishes; keep them in step with `deploy/qm-pacgate/node_modules/@yc-software/qm/manifest.json`.
 #
-# THE TWO SOURCE PATCHES ARE GONE. Both existed to fix upstream behaviour that 0.1.18 now
-# implements natively:
-#   - patch/local-sandbox.ts  -> replaced by QM_CORE_CONTAINER (read by localSandboxEnv since
-#     upstream #271/#1675). Removed.
-#   - patch/pi-models.ts      -> replaced by a runtime CUSTOM PROVIDER (admin API), which is
-#     the supported way to point an OpenAI-compatible id at Ollama. Removed.
+# patch/local-sandbox.ts is BACK, for a different job. QM_CORE_CONTAINER did replace its
+# original one (reaching the sandbox by DNS name and attaching core to its network), and
+# `patch/pi-models.ts` is still genuinely gone (a runtime CUSTOM PROVIDER replaced it).
+# But deleting the file also deleted the only code that read FLY_RESIDENT_ENV_*, and
+# upstream never had one: `docker run` in 0.1.18 passes no -e flags, so a sandbox got no
+# credentials and every pacgate-qm call failed "PACGATE_API_URL is required". The file
+# now carries upstream's body plus a forwarding block in provision(). See the mount
+# comment and DEFECT-qm-sandbox-has-no-credentials.md.
 # See deploy/qm-pacgate/migration-0.1.18/MIGRATION-SPIKE.md.
 #
 # MAILPIT IS GONE. Sign-in email is disabled by default in 0.1.18 and `qm admin-login` prints
@@ -161,9 +163,10 @@ services:
       PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8182}
       PUBLIC_WEB_URL: ${QM_PUBLIC_URL:-http://localhost:8182}
       WEB_UI_PUBLIC_URL: ${QM_PUBLIC_URL:-http://localhost:8182}
-      # Sandbox. QM_CORE_CONTAINER replaces patch/local-sandbox.ts: upstream reaches the
-      # sandbox by container DNS and attaches core to the sandbox network, instead of
-      # dialling 127.0.0.1:<published port> (which inside a container is core itself).
+      # Sandbox. QM_CORE_CONTAINER lets upstream reach the sandbox by container DNS and
+      # attach core to the sandbox network, instead of dialling 127.0.0.1:<published port>
+      # (which inside a container is core itself). It does NOT carry credentials - the
+      # patch/local-sandbox.ts mount below does that, because upstream passes no env.
       SANDBOX_BACKEND: local
       QM_CORE_CONTAINER: qm-pacgate-core
       DEPLOYMENT_LAYER: /layer
@@ -205,6 +208,20 @@ services:
       # ONLY - dockerd/runc are deliberately NOT mounted; this container must never
       # run a daemon.
       - ./patch/docker-cli/docker:/usr/local/bin/docker:ro
+      # Pacgate: give a sandbox the credentials its tools need.
+      #
+      # `patch/local-sandbox.ts` is a thin superset of the file baked into the image:
+      # upstream's copy plus a block in provision() that forwards FLY_RESIDENT_ENV_*
+      # into the handle every exec path reads. Nothing in upstream 0.1.18 reads that
+      # prefix, so without this the container is created with no -e flags at all and
+      # every pacgate-qm call dies with "PACGATE_API_URL is required" while the stack
+      # looks healthy.
+      #
+      # Regenerate it whenever the qm pin moves:
+      #   docker cp <new-core>:/app/src/sandbox/local-sandbox.ts deploy/qm-pacgate/patch/local-sandbox.ts
+      #   then re-apply the "Pacgate: forward the deployment's sandbox credentials" block.
+      # audit-qm-bootstrap.ps1 §3c fails if this mount or that block goes missing.
+      - ./patch/local-sandbox.ts:/app/src/sandbox/local-sandbox.ts:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - qm-pacgate-coredata:/data
     ports:

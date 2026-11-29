@@ -27,21 +27,17 @@ by anything live were moved to [`../archive/`](../archive/).
 | [DEFECT-ps51-cjk-literal-parse-failure](DEFECT-ps51-cjk-literal-parse-failure.md) | - | Fixed 2026-10-15 |
 | [DEFECT-ps51-native-stderr](DEFECT-ps51-native-stderr.md) | - | Fixed 2026-10-11 and 2026-10-13 |
 | [DEFECT-qm-sandbox-image-unobtainable](DEFECT-qm-sandbox-image-unobtainable.md) | HIGH on a clean machine | Resolved 2026-10-04 |
-| [DEFECT-qm-sandbox-has-no-credentials](DEFECT-qm-sandbox-has-no-credentials.md) | HIGH for the qm co-work lane | **Partly open** - key fixed, env carrier missing |
+| [DEFECT-qm-sandbox-has-no-credentials](DEFECT-qm-sandbox-has-no-credentials.md) | HIGH for the qm co-work lane | Fixed 2026-11-29 |
 | [DEFECT-recursion-budget-floor](DEFECT-recursion-budget-floor.md) | HIGH | Fixed in `deer-flow-run-recursion-cap.py` |
 | [DEFECT-sanitized-content-not-served](DEFECT-sanitized-content-not-served.md) | - | Fixed and released in 0.1.31 |
 | [DEFECT-summarization-recovery](DEFECT-summarization-recovery.md) | - | Fixed in `deer-flow-summarization-recovery.py` |
 | [DEFECT-summarization-treadmill](DEFECT-summarization-treadmill.md) | HIGH | Fixed in `deer-flow-config.yaml` |
 | [DEFECT-workflow-mount-wrong-service](DEFECT-workflow-mount-wrong-service.md) | - | Resolved 2026-09-22/23 |
 
-Three records are deliberately still open, and none is a release blocker:
+Two records are deliberately still open, and neither is a release blocker:
 `DEFECT-incomplete-extraction-500` documents a knowingly-deferred client-visible
-status-code change, `DEFECT-ps51-argumentlist-null` covers a gate that cannot
-run under Windows PowerShell 5.1, and `DEFECT-qm-sandbox-has-no-credentials`
-covers the qm sandbox half of a wiring gap whose environment half is fixed. That
-last one is the only open record that removes a capability from a shipped lane -
-the qm agent's Pacgate tools and OpenViking memory are unreachable from inside a
-sandbox - and it is scoped to qm, not to the client-facing stack.
+status-code change, and `DEFECT-ps51-argumentlist-null` covers a gate that cannot
+run under Windows PowerShell 5.1.
 
 ## Why this directory exists
 
