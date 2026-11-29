@@ -27,10 +27,37 @@
 #
 # WHAT IT CHECKS
 #   A1  title.model_name is set            (the exact defect)
-#   A2  memory.model_name is set           (the 2026-10-07 defect, kept from returning)
+#   A2  the memory lane is pinned          (the 2026-10-07 defect, kept from returning)
 #   A3  all three resolve to a model in `models`  (otherwise: runtime HTTP 404)
 #   A4  all auxiliary lanes converge on ONE Ollama tag (WARN only - divergence is a
 #       legitimate opt-in, but each distinct tag is another resident model)
+#
+# A2 ACCEPTS BOTH PIN FORMS, and this matters - the first version of this gate did
+# not, so it reported a failure that was not there.
+#
+# The memory lane can be pinned two ways, and the CURRENT one is not `model_name`:
+#
+#     memory:
+#       model_name: <name>            # LEGACY. Read only when the nested form is
+#                                     # absent; migrated into backend_config.
+#       backend_config:
+#         model:
+#           model: <ollama tag>       # CURRENT. A direct provider pin.
+#
+# deermem/config.py states the mapping outright - "`model_name` maps to
+# `backend_config.model.model`" - and memory_config.py only applies that migration
+# `if "model" not in model_cfg`. So when the nested pin is present the legacy key is
+# ignored entirely, and demanding `model_name` would have been a false red.
+#
+# Measured on the live container 2026-11-29 while both shipped configs already pinned
+# the nested form:
+#     memory.model_name    : <absent>
+#     backend_config.model : {'model': 'nemotron-3.5-bolt:e4b-q8_0', ...}
+# The lane was pinned; only this reader could not see it. A gate that fails a correct
+# config teaches people to ignore the suite, which is the failure its own header warns
+# about, so the reader now understands the nested form instead of the config gaining a
+# dead legacy key.
+
 #
 # Lanes covered: `title` and `memory` were the two known lanes. `summarization`
 # was added 2026-10-17 after it was measured to fall back to models[0] as well -
@@ -98,18 +125,38 @@ function Die($msg) {
 # It ignores comments and blank lines, and stops treating `- name:` as a model
 # entry the moment any other top-level key starts (so the `tools:` section's
 # `- name: bash` entries cannot leak into the model list).
+#
+# THE NESTED MEMORY PIN. Under `memory:` the current form is
+#
+#     memory:
+#       backend_config:
+#         model:
+#           model: <ollama tag>
+#
+# so the reader tracks indentation, not just section names: `backend_config` opens a
+# sub-block at 4 spaces, `model:` opens the provider config at 6, and the `model:`
+# inside it at 8 is the actual tag. That is why `$memNested` needs three levels and a
+# single `-match` on the section would read the wrong line - `model:` also appears
+# under `title:` and `summarization:` with a different meaning.
+
 function Read-ModelConfig {
     param([string]$Path)
 
     $models = New-Object System.Collections.ArrayList
     $titleModel = $null
     $memoryModel = $null
+    $memNested = $null
     $summarizationModel = $null
     $summarizationEnabled = $null
 
     $inModels = $false
     $section = ''
     $current = $null
+    # Nesting state for `memory.backend_config.model.model`, keyed by 4-space level.
+    $memInBackend = $false
+    $memBackendIndent = -1
+    $memInModelCfg = $false
+    $memModelIndent = -1
 
     foreach ($raw in (Get-Content -Path $Path -Encoding UTF8)) {
         $line = $raw -replace '\s+$', ''
@@ -121,6 +168,8 @@ function Read-ModelConfig {
             $section = $Matches[1]
             $inModels = ($section -eq 'models')
             $current = $null
+            $memInBackend = $false
+            $memInModelCfg = $false
             continue
         }
 
@@ -139,16 +188,46 @@ function Read-ModelConfig {
 
         if ($section -eq 'title'  -and $line -match '^\s+model_name:\s*(\S+)') { $titleModel  = $Matches[1]; continue }
         if ($section -eq 'memory' -and $line -match '^\s+model_name:\s*(\S+)') { $memoryModel = $Matches[1]; continue }
+
+        # `memory.backend_config.model.model` - the CURRENT pin form. Walks out of the
+        # two nested blocks when dedent takes us back above them, so a later `title:`
+        # style 2-space key under the same section cannot be misread as the tag.
+        if ($section -eq 'memory') {
+            $indent = ($line -replace '^(\s*).*$', '$1').Length
+            if ($memInModelCfg -and $indent -le $memModelIndent) { $memInModelCfg = $false }
+            if ($memInBackend -and $indent -le $memBackendIndent) { $memInBackend = $false }
+
+            if ($line -match '^\s+backend_config:\s*$') {
+                $memInBackend = $true
+                $memBackendIndent = $indent
+                continue
+            }
+            if ($memInBackend -and $line -match '^\s+model:\s*$') {
+                $memInModelCfg = $true
+                $memModelIndent = $indent
+                continue
+            }
+            if ($memInModelCfg -and $line -match '^\s+model:\s*([^\s#]+)') {
+                $memNested = $Matches[1].Trim('"', "'")
+                continue
+            }
+        }
+
         if ($section -eq 'summarization') {
             if ($line -match '^\s+model_name:\s*(\S+)') { $summarizationModel = $Matches[1]; continue }
             if ($line -match '^\s+enabled:\s*(\S+)')   { $summarizationEnabled = ($Matches[1] -match '^(?i)true$'); continue }
         }
     }
 
+    # The effective memory pin: the nested form wins, exactly as the runtime does.
+    $memEffective = if ($memNested) { $memNested } else { $memoryModel }
+
     return @{
         models               = $models
         title                = $titleModel
-        memory               = $memoryModel
+        memory               = $memEffective
+        memoryLegacy         = $memoryModel
+        memoryNested         = $memNested
         summarization        = $summarizationModel
         summarizationEnabled = $summarizationEnabled
     }
@@ -188,14 +267,36 @@ foreach ($cfg in $Configs) {
         "unset means title_middleware.py calls create_chat_model() with no name, which resolves to models[0] ('$($models[0].name)') and loads that model on EVERY new thread"
 
     # ── A2: the memory lane must be pinned (2026-10-07, 43k-token loop). ───────
-    Check "A2 memory.model_name is set" ($null -ne $memory -and $memory -ne '') `
-        "unset means the background memory updater uses models[0] with no generation cap and can loop on the single Ollama runner slot"
+    # Accepts either pin form; $memory is already the EFFECTIVE one (nested wins).
+    $pinForm = if ($parsed.memoryNested) { 'backend_config.model.model' }
+               elseif ($parsed.memoryLegacy) { 'model_name (legacy)' }
+               else { 'none' }
+    Check "A2 the memory lane is pinned" ($null -ne $memory -and $memory -ne '') `
+        "unset means the background memory updater uses models[0] with no generation cap and can loop on the single Ollama runner slot (form seen: $pinForm)"
 
     # ── A3/A3b: every ACTIVE pin must name a model that exists, or runtime 404s.
     Check "A3 title.model_name names a defined model" ($title -and $byName.ContainsKey($title)) `
         "'$title' is not in this file's models: list - ollama would return HTTP 404 with no fallback"
-    Check "A3b memory.model_name names a defined model" ($memory -and $byName.ContainsKey($memory)) `
-        "'$memory' is not in this file's models: list - ollama would return HTTP 404 with no fallback"
+
+    # A3b depends on the FORM. A `model_name` pin must name an entry in `models:`,
+    # because that is how deer-flow resolves it. A nested
+    # `backend_config.model.model` pin is a raw OLLAMA TAG handed straight to the
+    # provider with its own base_url - it does not have to appear in `models:` at
+    # all, and in both shipped configs it does not, so checking it against the list
+    # would be a second false red.
+    if ($parsed.memoryNested) {
+        $nestedModel = ($parsed.models | Where-Object { $_.tag -eq $memory })
+        Check "A3b the memory pin ($memory) is a provider tag, not a models: entry" $true `
+            "(nested pin - resolved directly by the provider, so the models: list does not apply)"
+        if (-not $nestedModel) {
+            Warn "the memory pin '$memory' matches no Ollama tag in this file's models: list" `
+                'it is a provider-level pin, so this is legal - but confirm the tag is actually pulled on this machine, or the memory lane 404s at runtime'
+        }
+    }
+    else {
+        Check "A3b memory.model_name names a defined model" ($memory -and $byName.ContainsKey($memory)) `
+            "'$memory' is not in this file's models: list - ollama would return HTTP 404 with no fallback"
+    }
 
     # ── A2b/A3c: the summarizer must be pinned, but ONLY when it is enabled. ──
     # deer-flow's SummarizationConfig defaults `enabled` to False, so a config with
