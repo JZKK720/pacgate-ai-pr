@@ -59,3 +59,24 @@ through a path, so nothing at runtime depends on their location.
   record whose fix has no gate is an unfinished record.
 - Cite the record from the code it explains, using the full `deploy/defects/`
   path.
+
+## Known stale references, deliberately deferred
+
+Six comment lines still say `deploy/DEFECT-*.md` instead of
+`deploy/defects/DEFECT-*.md`, in five Rust files:
+
+- `pacgate-ai/crates/pacgate-agent/src/lib.rs` (2 lines)
+- `pacgate-ai/crates/pacgate-api/src/auth.rs`
+- `pacgate-ai/crates/pacgate-api/src/chat.rs`
+- `pacgate-ai/crates/pacgate-api/src/workflows.rs`
+- `pacgate-ai/crates/pacgate-core/src/enforcement.rs`
+
+Updating them is a one-line-per-site edit, and it was reverted on purpose. Those
+five files are Dockerfile COPY inputs, so they reach the published images, and
+`scripts/test-release-provenance.ps1` fails when anything that can reach a built
+image changes after the tag was built - a comment edit changes the blob exactly
+as a functional edit would. Correcting them would have forced a client-facing
+release to ship a comment. They should be fixed in whichever release next touches
+these crates; the file names are unchanged, so every one of these lines still
+leads a reader to the right record.
+
