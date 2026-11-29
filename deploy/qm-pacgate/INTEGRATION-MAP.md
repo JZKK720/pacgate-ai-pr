@@ -59,6 +59,62 @@ and `pg`; a sandbox is created lazily per turn by
 `qm-sbx-sandbox-<uuid>`. It never appears in `docker ps` for the `qm-pacgate`
 project, which is the expected state and not a missing service.
 
+### How to see one, and why `docker ps` keeps looking empty
+
+A sandbox carries **no `com.docker.compose.project` label** — verified on a live
+container 2026-11-29:
+
+```
+$ docker ps -a --filter "name=qm-sbx-label-demo" --format '{{.Names}} project=[{{.Label "com.docker.compose.project"}}]'
+qm-sbx-label-demo-2ad4c2 project=[]
+```
+
+Its labels are `qm.sandbox=1`, `qm.scope=<scope>`, `qm.org=<org>`, `agent_env=dev`.
+So both of the obvious ways to look are wrong:
+
+| command | result | why |
+| --- | --- | --- |
+| `docker compose -f compose.qm.yaml ps` | 2 containers | compose only knows what the file declares |
+| `docker ps --filter name=qm-pacgate-` | 2 containers | the sandbox is named `qm-sbx-*`, not `qm-pacgate-*` |
+| `docker ps -a --filter label=qm.sandbox=1` | **the sandboxes** | the label is the only membership test |
+
+There is also normally **nothing to see**: a sandbox exists only after a turn that
+uses an exec tool, and upstream *parks* it (`stop -t 2`, not `rm`) unless
+`teardown` is called with `destroy`. A stack where no qm agent has yet run a tool
+correctly reports zero sandboxes.
+
+### Seeing them inside the stack
+
+`sandbox-view` (profile `view`) prints the live sandbox list so the stack itself
+answers the question:
+
+```
+cd deploy/client-bundle/qm-pacgate
+docker compose -f compose.qm.yaml --profile view up -d sandbox-view
+docker logs -f qm-sandbox-view
+```
+
+It is **profile-gated**, so a default `up` does not add it, and it is named
+`qm-sandbox-view` — deliberately *outside* the `qm-pacgate-` prefix, because
+`install.ps1` counts that prefix to decide whether qm is up and a viewer inside it
+would inflate the count.
+
+### Why the sandbox itself is not a compose service
+
+This is the design decision, not an omission. A compose service joins the project's
+default network (`qm-pacgate`), which pg is on; compose cannot attach a service to a
+network created later at runtime. Measured on a live sandbox 2026-11-29:
+
+```
+sandbox -> qm-pacgate-pg    : gaierror  (cannot even resolve it)
+sandbox -> qm-pacgate-core  : reachable  (core joined the sandbox network)
+```
+
+That isolation is what lets core hand untrusted sandbox code a docker socket and
+machine credentials. Core enforces it with `net.ipv4.ip_forward=0`, because joining
+two networks would otherwise make it a router between them. Making the sandbox a
+stack member would dissolve the boundary the whole design rests on.
+
 Core **joins** the sandbox's private network (`network connect`), so the two must
 not be able to route between themselves. That is why `compose.qm.yaml` sets
 `sysctls: net.ipv4.ip_forward: 0` on `core` — with forwarding on, core would be a

@@ -229,6 +229,52 @@ services:
       - "${QM_PUBLIC_PORT:-8182}:8000"
     restart: unless-stopped
 
+  # ── Sandbox viewer ─────────────────────────────────────────────────────────
+  #
+  # WHY THIS EXISTS. A sandbox is created per turn by core and carries NO compose
+  # label, so `docker compose ps` can never show it and an operator reading this
+  # stack sees only core + pg - which reads as "the sandbox is missing". It was
+  # reported that way on 2026-11-29 while a sandbox was running.
+  #
+  # WHY IT IS NOT THE SANDBOX ITSELF. A compose service would join this project's
+  # default network (`qm-pacgate`, alongside pg), because compose has no way to put
+  # one service on a private network created later at runtime. Measured on a live
+  # sandbox: it cannot even RESOLVE `qm-pacgate-pg` today (gaierror), and that is the
+  # isolation that lets core hand untrusted sandbox code a docker socket and machine
+  # credentials. Putting untrusted code on `qm-pacgate` would remove it.
+  #
+  # WHY IT IS SAFE. It runs the same static CLI core already mounts, over the same
+  # socket, and does nothing but `docker ps`. It IS on `qm-pacgate` (a compose
+  # service cannot avoid the default network), which is the same network as pg - so
+  # the safety case rests on this being OUR TWO LINES OF SHELL, never untrusted
+  # input. That is the whole difference from the sandbox: an agent's bash runs in the
+  # sandbox; nothing a user types reaches this container.
+  #
+  # Deliberately NOT wired into install health checks: it is a convenience view, and
+  # a viewer that fails must never be mistaken for a broken sandbox lane.
+  sandbox-view:
+    image: ${SANDBOX_VIEW_IMAGE:-alpine:3.20}
+    # NOT `qm-pacgate-*`. install.ps1 derives the expected qm container count by
+    # filtering `name=qm-pacgate-`, so naming this viewer into that prefix would
+    # inflate the count and quietly mask a core/pg that failed to start.
+    container_name: qm-sandbox-view
+    profiles: ["view"]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "qm sandboxes (label qm.sandbox=1). These are created per turn by core"
+        echo "and are NOT members of this compose stack - that is by design."
+        echo ""
+        while true; do
+          docker ps -a --filter label=qm.sandbox=1 \
+            --format 'table {{.Names}}\t{{.Label "qm.scope"}}\t{{.Status}}'
+          sleep 15
+        done
+    volumes:
+      - ./patch/docker-cli/docker:/usr/local/bin/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
   pg:
     image: pgvector/pgvector:0.8.1-pg16
     container_name: qm-pacgate-pg

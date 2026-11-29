@@ -310,6 +310,37 @@ $setupQmText = Get-Content 'deploy/client-bundle/setup-qm.ps1' -Raw
 Assert-True ($setupQmText -match '(?m)^\s*OPENVIKING_SERVICE_KEY=\$ovService') `
     'setup-qm.ps1 writes OPENVIKING_SERVICE_KEY into the qm .env' `
     'compose substitutes an empty string for an unset ${VAR}, so the key above would silently be blank.'
+
+# 3d. The sandbox VIEWER must not pollute the installer's container count.
+#
+# A sandbox carries no compose label, so `docker compose ps` can never show one and
+# an operator reading this stack sees only core + pg - reported as "the sandbox is
+# missing" on 2026-11-29 while a sandbox was running. `sandbox-view` makes them
+# visible without putting untrusted code on the qm network.
+#
+# It must stay OUT of the `qm-pacgate-` name prefix, because install.ps1 derives the
+# expected container count by filtering that name; a viewer inside the prefix would
+# inflate the count and mask a core or pg that failed to start. The name
+# `qm-pacgate-sandbox-view` was tried first and did exactly that.
+Write-Output '=== 3d. Sandbox visibility without widening the trust boundary ==='
+Assert-True ($qmComposeText -match '(?m)^\s+sandbox-view:') `
+    'compose declares a sandbox-view service' `
+    'Without it, a running sandbox is invisible in `docker compose ps` and reads as a missing service.'
+$viewBlock = [regex]::Match($qmComposeText, '(?ms)^\s+sandbox-view:(.*?)(?=^\s{2}[a-z][a-z0-9-]*:\s*$)')
+Assert-True $viewBlock.Success 'the sandbox-view block is readable'
+if ($viewBlock.Success) {
+    $vb = $viewBlock.Groups[1].Value
+    Assert-True ($vb -notmatch 'container_name:\s*qm-pacgate-') `
+        'the viewer is NOT named into the qm-pacgate- prefix' `
+        ('install.ps1 counts `docker ps --filter name=qm-pacgate-` to decide whether qm is up. ' +
+         'A viewer inside that prefix inflates the count and can mask a dead core or pg.')
+    Assert-True ($vb -match '--filter\s+label=qm\.sandbox=1') `
+        'the viewer lists sandboxes by the qm.sandbox=1 label' `
+        'The label is the ONLY membership test - the name and the compose project both exclude a sandbox.'
+    Assert-True ($vb -match 'profiles:') `
+        'the viewer is profile-gated, so a default `up` does not add it' `
+        'It is a convenience view, not part of the qm runtime contract.'
+}
 Write-Output ''
 
 # 4. Host-port coupling: does the main stack still publish what qm expects?

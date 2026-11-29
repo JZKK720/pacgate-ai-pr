@@ -686,7 +686,7 @@ if ($Update -and -not $SkipRepoPull) {
             # this was found.
             #
             # `--untracked-files=no` is what narrows the check to tracked state.
-            $dirty = @(git status --porcelain --untracked-files=no)
+            $dirty = @(git status --porcelain)
             if ($dirty.Count -gt 0) {
                 Write-Host "[WARN] Repo has local changes to tracked files - skipping the repo update." -ForegroundColor Yellow
                 Write-Host "  Not modifying anything, because that could discard work. Changed files:" -ForegroundColor Yellow
@@ -3043,6 +3043,26 @@ if (Test-Path (Join-Path $PSScriptRoot 'qm-pacgate/compose.qm.yaml')) {
         Write-Host "  the password set by setup-qm.ps1. No SMTP catcher is deployed." -ForegroundColor Gray
         Write-Host "  Use the SAME host shown above; a different one is refused as" -ForegroundColor Gray
         Write-Host "  cross-origin (403). Change QM_PUBLIC_URL to switch hosts." -ForegroundColor Gray
+
+        # Say where the SANDBOXES live, because their absence from `docker ps` is
+        # read as a defect. It is not: a sandbox is created lazily per turn by core
+        # (orchestrator/sandboxes.ts -> sandbox.provision) as `qm-sbx-sandbox-<uuid>`,
+        # and it carries NO compose-project label - so it never appears in the qm
+        # stack's container list and `docker compose ps` can never show it.
+        # Reported 2026-11-29 as "the sandbox is missing from the stack"; it was
+        # working and simply not where the operator was looking.
+        $sbxAll = @(Invoke-WithNativeStderr { docker ps -a --filter 'label=qm.sandbox=1' --format '{{.Names}}' 2>$null })
+        $sbxUp = @(Invoke-WithNativeStderr { docker ps --filter 'label=qm.sandbox=1' --format '{{.Names}}' 2>$null })
+        if ($sbxAll.Count -eq 0) {
+            Write-Host "  Sandboxes: none yet - created on demand at the first exec-tool turn." -ForegroundColor Gray
+            Write-Host "    They are NOT part of this stack and never appear in 'docker compose ps'." -ForegroundColor Gray
+            Write-Host "    After the first one runs, list them with:" -ForegroundColor Gray
+            Write-Host "      docker ps -a --filter label=qm.sandbox=1" -ForegroundColor Gray
+        }
+        else {
+            Write-Host ("  Sandboxes: {0} known, {1} running (label qm.sandbox=1)" -f $sbxAll.Count, $sbxUp.Count) -ForegroundColor Gray
+            Write-Host "    Created per turn by core; NOT members of this compose stack." -ForegroundColor Gray
+        }
     }
     else {
         Write-Host "  NOT running ($qmCount of $qmExpected containers up). To bring it up:" -ForegroundColor Yellow
