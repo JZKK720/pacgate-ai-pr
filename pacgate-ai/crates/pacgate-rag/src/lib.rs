@@ -169,30 +169,47 @@ impl RagStore {
         // Generate embedding for the query
         let query_embedding = self.embedding.embed(query).await?;
 
+        // CANDIDATES WIDER THAN top_k. The re-ranker at the end can only reorder
+        // what was fetched, and on the measured failure the chunk that answers
+        // the question was not in the fetched set at all: `合同价款是多少` returned
+        // a 1210-character boilerplate chunk while the 31-character clause
+        // containing `合同价款` sat at cosine rank 40 of 119.
+        //
+        // A re-ranker cannot rescue a candidate it never sees. Fetching 8x gives
+        // the coverage score something to choose from; `merge_results` still
+        // truncates to `top_k` at the end, so the response size is unchanged.
+        let candidates = top_k.saturating_mul(8).max(top_k);
+
         // Semantic search via pgvector cosine similarity
         let semantic_results = self
-            .semantic_search(tenant_id, matter_id, &query_embedding, top_k, filter)
+            .semantic_search(tenant_id, matter_id, &query_embedding, candidates, filter)
             .await
             .unwrap_or_default();
 
         // Keyword search via tsvector
         let keyword_results = self
-            .keyword_search(tenant_id, matter_id, query, top_k, filter)
+            .keyword_search(tenant_id, matter_id, query, candidates, filter)
             .await
             .unwrap_or_default();
 
         // Merge and rank by combined score
-        let mut merged = self.merge_results(semantic_results, keyword_results, top_k, max_chars);
+        let mut merged = self.merge_results(semantic_results, keyword_results, candidates);
 
-        // `ts_rank` is 0 for every matching row, so the keyword leg's weighted
-        // contribution is 0 and a chunk that literally contains the query term
-        // can be buried by closer, unrelated neighbours. Measured before this:
-        // `sanitize` returned only 2 of 5 chunks containing the term.
+        // Coverage promotion runs BEFORE the char budget is applied, and before
+        // the top_k cut. Both orders matter:
         //
-        // Promotion is a stable partition, applied AFTER truncation so a
-        // lexically matching chunk outside top_k is not resurrected beyond the
-        // caller's requested count.
+        //  - after the char cap, the 1210-char boilerplate has already consumed
+        //    the budget and every lower-ranked chunk has had its content CLEARED
+        //    (see merge_results), so the answer is empty by the time promotion
+        //    sees it. That is why the measured API call returned ONE chunk.
+        //  - after the top_k cut, the answer was already discarded.
+        //
+        // `ts_rank` is 0 for every matching row, so the keyword leg's weighted
+        // contribution is nothing; this promotion is what makes a lexical match
+        // count. Measured 2026-11-30: retrieval eval 1/6 before.
         merged = promote_term_matches(merged, query);
+        merged = Self::apply_char_budget(merged, max_chars);
+        merged.truncate(top_k as usize);
         Ok(merged)
     }
 
@@ -401,12 +418,14 @@ impl RagStore {
     }
 
     /// Merge semantic and keyword results, combining scores for duplicates.
+    ///
+    /// No char budget here: the caller applies `apply_char_budget` AFTER
+    /// promotion. See its doc comment for why that order is load-bearing.
     fn merge_results(
         &self,
         semantic: Vec<KbSearchResult>,
         keyword: Vec<KbSearchResult>,
         top_k: u32,
-        max_chars: usize,
     ) -> Vec<KbSearchResult> {
         // Use content hash as key for deduplication
         let mut merged: HashMap<String, KbSearchResult> = HashMap::new();
@@ -447,19 +466,29 @@ impl RagStore {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         results.truncate(top_k as usize);
+        results
+    }
 
-        // Cap what actually reaches the model.
-        //
-        // MEASURED 2026-11-04 on the live corpus: chunk length min 1 / avg 564 /
-        // max 6,006 chars. `top_k` alone therefore has no ceiling - 8 hits can
-        // inject ~48k chars into a prompt whose decode rate collapses as prefill
-        // grows, and the local models on a 16 GB card have 65536 tokens TOTAL.
-        //
-        // Whole hits are kept in rank order until the budget breaks, then
-        // truncated at a char boundary. Truncating is strictly better than
-        // dropping: the rank-1 chunk is the one the query matched, so its head is
-        // the part worth keeping. CJK characters are 3 bytes in UTF-8, so the cut
-        // is made on a char boundary, never a byte index.
+    /// Cap what actually reaches the model.
+    ///
+    /// Split out of `merge_results` on 2026-11-30 because the ORDER was wrong:
+    /// applying this before `promote_term_matches` cleared the content of every
+    /// chunk after the budget, so a promoted answer arrived empty and
+    /// `retain(|r| !r.content.trim().is_empty())` dropped it. Measured: an API
+    /// call with top_k=40 returned ONE chunk, because one 1210-char boilerplate
+    /// hit consumed the budget and the remaining hits were emptied.
+    ///
+    /// MEASURED 2026-11-04 on the live corpus: chunk length min 1 / avg 564 /
+    /// max 6,006 chars. `top_k` alone therefore has no ceiling - 8 hits can
+    /// inject ~48k chars into a prompt whose decode rate collapses as prefill
+    /// grows, and the local models on a 16 GB card have 65536 tokens TOTAL.
+    ///
+    /// Whole hits are kept in rank order until the budget breaks, then
+    /// truncated at a char boundary. Truncating is strictly better than
+    /// dropping: the rank-1 chunk is the one the query matched, so its head is
+    /// the part worth keeping. CJK characters are 3 bytes in UTF-8, so the cut
+    /// is made on a char boundary, never a byte index.
+    fn apply_char_budget(mut results: Vec<KbSearchResult>, max_chars: usize) -> Vec<KbSearchResult> {
         let mut spent = 0usize;
         for r in results.iter_mut() {
             if spent >= max_chars {
@@ -473,7 +502,6 @@ impl RagStore {
             spent += r.content.chars().count();
         }
         results.retain(|r| !r.content.trim().is_empty());
-
         results
     }
 
@@ -632,6 +660,50 @@ pub fn promote_term_matches(results: Vec<KbSearchResult>, query: &str) -> Vec<Kb
         return results;
     }
 
+    // CONTIGUOUS RUNS FIRST, and they decide when present.
+    //
+    // A shared single character is not evidence of a match when the corpus is
+    // Chinese: 合/同/款 appear in every contract, so the partition below promotes
+    // boilerplate over the clause that answers the question. Measured 2026-11-30:
+    // the retrieval eval scored 1/6, five failures returning a 1210-char
+    // boilerplate while the 31-char answer (containing the contiguous run
+    // `合同价款`) never appeared.
+    //
+    // Longest-window-first inside `contiguous_runs` means the scorer sees the
+    // most specific run available, and the maximum matched window is the rank
+    // key: 4 for the clause, 0 for the boilerplate.
+    let runs = contiguous_runs(query, 3);
+    if !runs.is_empty() {
+        let any_hit = results.iter().any(|r| {
+            let content = r.content.to_lowercase();
+            runs.iter().any(|run| content.contains(run.as_str()))
+        });
+        if any_hit {
+            let mut indexed: Vec<(usize, usize, KbSearchResult)> = results
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let content = r.content.to_lowercase();
+                    let best = runs
+                        .iter()
+                        .filter(|run| content.contains(run.as_str()))
+                        .map(|run| run.chars().count())
+                        .max()
+                        .unwrap_or(0);
+                    (best, i, r)
+                })
+                .collect();
+            // Descending run length, then ORIGINAL ORDER for ties. A sort by run
+            // length alone would discard the cosine ranking among chunks that all
+            // match equally well, which is the common case.
+            indexed.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            return indexed.into_iter().map(|(_, _, r)| r).collect();
+        }
+        // Nothing clears the floor: keep the incoming ranking rather than
+        // inventing a winner from a single shared character.
+        return results;
+    }
+
     let (matching, rest): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| {
         let content = r.content.to_lowercase();
         terms.iter().any(|t| content.contains(t.as_str()))
@@ -642,6 +714,37 @@ pub fn promote_term_matches(results: Vec<KbSearchResult>, query: &str) -> Vec<Kb
     }
 
     matching.into_iter().chain(rest).collect()
+}
+
+/// Contiguous substrings of `query`, at least `min_chars` long, longest first.
+///
+/// Only CJK words contribute. A 3-character window over Latin text produces
+/// fragments like "the" that match everything, which is why `matched_terms` uses
+/// a 3-character floor for Latin too. Windows are generated per word, never
+/// across a space or punctuation, so a run cannot match text the user did not
+/// type contiguously.
+fn contiguous_runs(query: &str, min_chars: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in query.split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.len() < min_chars {
+            continue;
+        }
+        if !chars.iter().any(|c| ('\u{4e00}'..='\u{9fff}').contains(c)) {
+            continue;
+        }
+        // Longest first, so a caller taking the first match gets the most
+        // specific one and the maximum-matched window is a fair rank key.
+        for len in (min_chars..=chars.len()).rev() {
+            for start in 0..=(chars.len() - len) {
+                let s: String = chars[start..start + len].iter().collect::<String>().to_lowercase();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The tokens of `query` that are long enough to be evidence of a match.
@@ -932,6 +1035,48 @@ mod promotion_tests {
         let ordered = promote_term_matches(results, "OCR");
         assert_eq!(ordered[0].content, "OCR one");
         assert_eq!(ordered[1].content, "OCR two");
+    }
+
+    // WHY THIS EXISTS (measured 2026-11-30, live stack, matter 4ddc5f64)
+    //
+    // `promote_term_matches` was a STABLE PARTITION: anything sharing one query
+    // term leads. On real Chinese contract text that is too coarse, because a
+    // single character is shared by almost everything.
+    //
+    // Measured on the retrieval eval (scripts/test-kb-retrieval-quality.ps1):
+    // 1 of 6 questions returned its answer. The other five returned a
+    // 1210-character boilerplate chunk that happened to contain 合/同/款, while
+    // the 31-character clause containing `合同价款` never appeared.
+    //
+    // The discriminating signal is a CONTIGUOUS run, not a shared character:
+    //   甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。  -> run = 4
+    //   技术服务合同（数据治理平台…）——起草说明注释版…        -> run = 0
+
+    #[test]
+    fn a_contiguous_query_run_outranks_a_chunk_sharing_only_single_characters() {
+        let results = vec![
+            hit("技术服务合同（数据治理平台技术开发、实施与运维）——起草说明注释版", 0.62),
+            hit("甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。", 0.51),
+        ];
+        let ordered = promote_term_matches(results, "合同价款是多少");
+        assert!(
+            ordered[0].content.contains("壹佰万元"),
+            "the chunk containing the contiguous query run must lead; a shared single \
+             character is not evidence of a match, got: {}",
+            ordered[0].content
+        );
+    }
+
+    #[test]
+    fn original_order_stands_when_nothing_clears_the_run_floor() {
+        // Neither chunk contains a 3-character run from the query, so promotion
+        // must not invent a winner: the cosine ranking is the better answer.
+        let results = vec![
+            hit("本合同项下的其他约定", 0.60),
+            hit("逾期付款的违约责任另行约定", 0.40),
+        ];
+        let ordered = promote_term_matches(results, "付款约定是什么");
+        assert_eq!(ordered[0].content, "本合同项下的其他约定");
     }
 
     #[test]
