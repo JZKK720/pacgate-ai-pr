@@ -60,6 +60,24 @@ pub fn build_router(state: AppState) -> Router {
             get(documents::download_document),
         )
         .route("/api/documents/:id/edit", put(documents::edit_document))
+        // Render a redline between two documents as a tracked-change .docx.
+        //
+        // Added 2026-11-30 so the review loop can CLOSE. `redline_compare` in
+        // pacgate-mcp produces text, because pacgate-api never releases the
+        // original package of a sanitized document - the egress gate refuses it by
+        // design and no route sets the `never` decision that would. Rather than
+        // weaken that gate, this builds the redline HERE, from the redacted text
+        // both documents are already permitted to expose.
+        //
+        // The result is a plain document carrying `w:ins`/`w:del`, NOT a copy of
+        // the original: whatever is in it was already safe to read. Accepting every
+        // revision yields the revised text; rejecting every revision yields the
+        // base text. Each document is admitted through `egress::assert_readable`
+        // before it is read, so this route cannot become a second exit.
+        .route(
+            "/api/documents/:id/redline/:other_id",
+            get(documents::redline_documents),
+        )
         .route(
             "/api/documents/:id/extract",
             post(documents::extract_document_handler),

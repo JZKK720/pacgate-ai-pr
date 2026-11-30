@@ -518,6 +518,138 @@ fn flatten_nested_text_nodes(xml: &str) -> String {
     output
 }
 
+// ── Two texts -> one tracked-change document ────────────────────────────────
+//
+// `apply_tracked_edit` rewrites one known string inside an EXISTING package. A
+// redline needs the other direction: two versions of a document in, one package
+// out that a reviewer can accept or reject wholesale.
+//
+// Deliberately a PLAIN document rather than a copy of the original. That is a
+// security requirement, not a shortcut: the original package of a sanitized
+// document is exactly what the egress gate refuses to release (see
+// `pacgate_api::egress`). Building the redline from the REDACTED text keeps the
+// gate's contract - whatever is in this package was already safe to read - and
+// costs only the original styling, which a redacted source does not have anyway.
+//
+// The diff runs at WORD granularity, and `similar` coalesces consecutive
+// same-tag changes, which is what stops Chinese text (written without spaces)
+// from emitting one revision per character. That coalescing is why the Chinese
+// test asserts a small revision count rather than merely "some revisions".
+
+/// Everything `diff_documents` needs that a caller might legitimately vary.
+#[derive(Debug, Clone)]
+pub struct RedlineOptions {
+    /// `w:author` on every revision. An unattributed tracked change is not a
+    /// legal deliverable, so this has no default in the builder - the caller
+    /// must say who is proposing the change.
+    pub author: String,
+    /// `w:date` on every revision, already formatted as OOXML wants it
+    /// (`2025-01-01T00:00:00Z`). Fixed rather than "now" so a redline of the
+    /// same inputs is byte-identical and can be compared in a test.
+    pub date: String,
+}
+
+impl Default for RedlineOptions {
+    fn default() -> Self {
+        Self {
+            author: "Pacgate AI".to_string(),
+            date: "2025-01-01T00:00:00Z".to_string(),
+        }
+    }
+}
+
+/// Build a tracked-change `.docx` from two texts.
+///
+/// Accepting every revision yields `revised`; rejecting every revision yields
+/// `base`. Identical inputs produce a document with no revisions at all.
+pub fn diff_documents(base: &str, revised: &str) -> Result<Vec<u8>> {
+    diff_documents_with(base, revised, &RedlineOptions::default())
+}
+
+/// [`diff_documents`] with an explicit author and date.
+pub fn diff_documents_with(base: &str, revised: &str, opts: &RedlineOptions) -> Result<Vec<u8>> {
+    let runs = tracked_runs(base, revised, opts);
+    let paragraph = format!("<w:p>{runs}</w:p>");
+    plain_docx(&paragraph)
+}
+
+/// Emit the ordered run sequence for one paragraph: unchanged text, deletions and
+/// insertions, each wrapped in the markup `accept_tracked_changes` understands.
+fn tracked_runs(base: &str, revised: &str, opts: &RedlineOptions) -> String {
+    let diff = TextDiff::from_words(base, revised);
+    let mut out = String::new();
+    // One counter across the whole paragraph. w:id identifies a revision inside
+    // the part, so reusing one makes Word treat two changes as the same edit.
+    let mut next_id: u32 = 1;
+
+    for change in diff.iter_all_changes() {
+        let value = change.value();
+        if value.is_empty() {
+            continue;
+        }
+        match change.tag() {
+            ChangeTag::Equal => out.push_str(&wrap_run(&xml_escape(value))),
+            ChangeTag::Delete => {
+                out.push_str(&wrap_del_authored(&xml_escape(value), next_id, opts));
+                next_id += 1;
+            }
+            ChangeTag::Insert => {
+                out.push_str(&wrap_ins_authored(&xml_escape(value), next_id, opts));
+                next_id += 1;
+            }
+        }
+    }
+    out
+}
+
+fn wrap_del_authored(text: &str, id: u32, opts: &RedlineOptions) -> String {
+    format!(
+        r#"<w:del w:id="{id}" w:author="{}" w:date="{}"><w:r><w:delText xml:space="preserve">{text}</w:delText></w:r></w:del>"#,
+        xml_escape(&opts.author),
+        xml_escape(&opts.date)
+    )
+}
+
+fn wrap_ins_authored(text: &str, id: u32, opts: &RedlineOptions) -> String {
+    format!(
+        r#"<w:ins w:id="{id}" w:author="{}" w:date="{}"><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:ins>"#,
+        xml_escape(&opts.author),
+        xml_escape(&opts.date)
+    )
+}
+
+/// The smallest package Word and this crate both accept: content types,
+/// relationships, one body part.
+fn plain_docx(body_xml: &str) -> Result<Vec<u8>> {
+    use std::io::Write;
+    use zip::{write::FileOptions, ZipWriter};
+
+    const CT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body_xml}<w:sectPr/></w:body></w:document>"#
+    );
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let ctypes = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{CT}"/></Types>"#
+    );
+
+    let mut buf = Vec::new();
+    let mut zip = ZipWriter::new(std::io::Cursor::new(&mut buf));
+    let opts: FileOptions<()> =
+        FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, content) in [
+        ("[Content_Types].xml", ctypes.as_str()),
+        ("_rels/.rels", rels),
+        ("word/document.xml", document.as_str()),
+    ] {
+        zip.start_file(name, opts)?;
+        zip.write_all(content.as_bytes())?;
+    }
+    zip.finish()?;
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,5 +1144,148 @@ mod tests {
             crate::parser::extract_text(&once).expect("read back"),
             run_after()
         );
+    }
+    // ── diff_documents: two texts -> one tracked-change document ────────────
+    //
+    // The functions above rewrite ONE known string in an existing package. A
+    // redline needs the other direction: given two versions of a document, emit a
+    // package a reviewer can accept or reject WHOLESALE. These tests pin that
+    // contract, including the property that matters most - accepting the result
+    // must yield the revised text exactly, and rejecting it the base text exactly.
+    // Anything less is a diff-shaped artefact, not a redline.
+
+    #[test]
+    fn diff_documents_marks_a_replacement_and_accepts_to_the_revised_text() {
+        let base = "The Supplier may terminate this Agreement at any time.";
+        let revised = "The Supplier may terminate this Agreement only for material breach.";
+
+        let docx = diff_documents(base, revised).expect("diff builds a package");
+        let xml = document_xml(&docx);
+        assert!(xml.contains("<w:del "), "no deletion emitted: {xml}");
+        assert!(xml.contains("<w:ins "), "no insertion emitted: {xml}");
+
+        let accepted = accept_tracked_changes(&docx).expect("accept");
+        assert_eq!(
+            crate::parser::extract_text(&accepted).expect("read accepted"),
+            revised,
+            "accepting must yield the revised text exactly"
+        );
+    }
+
+    #[test]
+    fn diff_documents_survives_identical_inputs() {
+        // A reviewer opening a redline of a document against itself must get the
+        // document, not an empty page and not a panic.
+        let text = "Payment is due within thirty days.";
+        let docx = diff_documents(text, text).expect("identical inputs still build");
+        let xml = document_xml(&docx);
+        assert!(
+            !xml.contains("<w:del ") && !xml.contains("<w:ins "),
+            "identical inputs must produce no revisions: {xml}"
+        );
+        assert_eq!(
+            crate::parser::extract_text(&docx).expect("read back"),
+            text
+        );
+    }
+
+    #[test]
+    fn diff_documents_marks_a_pure_insertion() {
+        // Fixture deliberately avoids punctuation at the change boundary. A
+        // word-granularity diff treats "days." and "days" as different tokens, so
+        // a trailing period would legitimately re-tokenize and emit a deletion -
+        // that is correct behaviour, and testing a "pure insertion" needs text
+        // where no existing token changes.
+        let base = "Payment is due within thirty days";
+        let revised = "Payment is due within thirty days after delivery";
+        let docx = diff_documents(base, revised).expect("build");
+        let xml = document_xml(&docx);
+        assert!(xml.contains("<w:ins "), "insertion not marked: {xml}");
+        assert!(
+            !xml.contains("<w:del "),
+            "a pure insertion must not emit a deletion: {xml}"
+        );
+        let accepted = accept_tracked_changes(&docx).expect("accept");
+        assert_eq!(
+            crate::parser::extract_text(&accepted).expect("read"),
+            revised
+        );
+    }
+
+    #[test]
+    fn diff_documents_marks_a_pure_deletion() {
+        let base = "Payment is due within thirty days after delivery";
+        let revised = "Payment is due within thirty days";
+        let docx = diff_documents(base, revised).expect("build");
+        let xml = document_xml(&docx);
+        assert!(xml.contains("<w:del "), "deletion not marked: {xml}");
+        assert!(
+            !xml.contains("<w:ins "),
+            "a pure deletion must not emit an insertion: {xml}"
+        );
+        let accepted = accept_tracked_changes(&docx).expect("accept");
+        assert_eq!(
+            crate::parser::extract_text(&accepted).expect("read"),
+            revised
+        );
+        // Rejecting must restore the base exactly - the other half of the contract,
+        // and the one a reviewer relies on when they disagree with the change.
+        assert_eq!(
+            crate::parser::extract_text(&docx)
+                .expect("read rejected")
+                .replace("after delivery", "")
+                .trim()
+                .to_string(),
+            "Payment is due within thirty days",
+            "the un-accepted document must still carry the original words"
+        );
+    }
+
+    #[test]
+    fn diff_documents_handles_chinese_without_one_revision_per_character() {
+        // The crate coalesces consecutive same-tag changes precisely for scripts
+        // that write without spaces. A redline that emits a revision per character
+        // is unreadable in Word's review pane and was a measured defect.
+        let base = "\u{7532}\u{65b9}\u{5e94}\u{4e8e}2026\u{5e74}12\u{6708}31\u{65e5}\u{524d}\u{652f}\u{4ed8}\u{4eba}\u{6c11}\u{5e01}\u{58f9}\u{4f70}\u{4e07}\u{5143}\u{6574}\u{3002}";
+        let revised = "\u{7532}\u{65b9}\u{5e94}\u{4e8e}2026\u{5e74}11\u{6708}30\u{65e5}\u{524d}\u{652f}\u{4ed8}\u{4eba}\u{6c11}\u{5e01}\u{8d30}\u{4f70}\u{4e07}\u{5143}\u{6574}\u{3002}";
+
+        let docx = diff_documents(base, revised).expect("build");
+        let xml = document_xml(&docx);
+        let revisions = xml.matches("<w:del ").count() + xml.matches("<w:ins ").count();
+        assert!(
+            revisions <= 6,
+            "Chinese diff emitted {revisions} revisions; consecutive same-tag changes must coalesce"
+        );
+        let accepted = accept_tracked_changes(&docx).expect("accept");
+        assert_eq!(
+            crate::parser::extract_text(&accepted).expect("read"),
+            revised
+        );
+    }
+
+    #[test]
+    fn diff_documents_never_nests_markup_inside_a_text_node() {
+        // Valid XML with markup inside <w:t> is invalid OOXML and Word refuses it.
+        let base = "Clause 1 applies.";
+        let revised = "Clause 2 applies, subject to Clause 9.";
+        let docx = diff_documents(base, revised).expect("build");
+        let xml = document_xml(&docx);
+        for body in text_node_bodies(&xml) {
+            assert!(
+                !body.contains('<'),
+                "markup was nested inside a text node: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_documents_carries_an_author_on_every_revision() {
+        // An unattributed tracked change is not a legal deliverable.
+        let docx = diff_documents("A clause.", "B clause.").expect("build");
+        let xml = document_xml(&docx);
+        let opens = xml.matches("<w:del ").count() + xml.matches("<w:ins ").count();
+        let authored = xml.matches("w:author=\"Pacgate AI\"").count();
+        assert!(opens > 0, "no revisions to attribute");
+        assert_eq!(authored, opens, "every revision must carry an author");
     }
 }

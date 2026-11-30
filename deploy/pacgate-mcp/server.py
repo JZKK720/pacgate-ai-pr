@@ -2191,10 +2191,66 @@ def pacgate_redline_compare(
             upload_to_matter_id, filename,
         )
 
-    # ── mode 2: the platform only releases sanitized TEXT. Diff that instead of
-    # failing: the reviewer still needs to see what changed, and this is the lane
-    # the egress design actually permits. `pending` has no readable body at all, so
-    # this sanitizes on demand rather than telling the caller to.
+    # ── mode 2a: TRACKED CHANGES from the server. Since 2026-11-30 pacgate-api
+    # renders the redline itself (`GET /api/documents/:id/redline/:other_id`),
+    # building a plain .docx carrying `w:ins`/`w:del` from the REDACTED text both
+    # documents are already allowed to expose. That is a different thing from
+    # mode 1: it does not need the original packages, so it works for every
+    # sanitized document rather than the near-empty set that releases them.
+    #
+    # The result is a real tracked-change document, which is what
+    # pacgate_redline_accept/reject have always required. Trying it before the
+    # text fallback is what lets the review loop CLOSE.
+    tracked = _try_server_redline(base_document_id, revised_document_id)
+    if tracked is not None:
+        docx_bytes, tracked_note = tracked
+        summary: dict[str, Any] = {
+            "tool": "pacgate_redline_compare",
+            "available": True,
+            "format": "docx",
+            "verified": True,
+            "tracked_changes": True,
+            "base_document_id": base_document_id,
+            "revised_document_id": revised_document_id,
+            "note": (
+                "A plain Word document carrying tracked changes, built from the "
+                "SANITIZED text of both documents. It is not a copy of either "
+                "original - nothing unredacted is in it. Accepting every revision "
+                "yields the revised text; rejecting every revision yields the base."
+            ),
+            "server_note": tracked_note,
+            "size_bytes": len(docx_bytes),
+        }
+        if upload_to_matter_id:
+            name = filename or f"redline-{revised_document_id[:8]}.docx"
+            if not name.lower().endswith(".docx"):
+                name = name.rsplit(".", 1)[0] + ".docx" if "." in name else name + ".docx"
+            client = get_client()
+            resp = client.post_multipart(
+                "/api/documents",
+                {"matter_id": upload_to_matter_id},
+                {
+                    "file": (
+                        name,
+                        docx_bytes,
+                        "application/vnd.openxmlformats-officedocument."
+                        "wordprocessingml.document",
+                    )
+                },
+            )
+            _handle_error(resp)
+            uploaded = resp.json()
+            summary["uploaded"] = uploaded
+            # The redline's own document id, so accept/reject has something to take.
+            summary["document_id"] = uploaded.get("id")
+        return json.dumps(summary, ensure_ascii=False, indent=2)
+
+    # ── mode 2b: the text fallback. Reached only when the server cannot render a
+    # tracked-change document - an older pacgate-api without the redline route, or
+    # a document whose sanitized chunks are missing. The reviewer still needs to
+    # see what changed, and this is the lane the egress design has always permitted.
+    # `pending` has no readable body at all, so this sanitizes on demand rather than
+    # telling the caller to.
     base_text, base_src = _ensure_sanitized_text(base_document_id, base_version)
     revised_text, revised_src = _ensure_sanitized_text(revised_document_id, revised_version)
     if base_text is None or revised_text is None:
@@ -2354,6 +2410,54 @@ def _read_document_text(document_id: str, version: int | None) -> tuple[str | No
         errors.append(f"download failed: {str(exc)[:100]}")
 
     return None, "; ".join(errors)[:300]
+
+
+def _try_server_redline(
+    base_document_id: str, revised_document_id: str
+) -> tuple[bytes, str] | None:
+    """Ask pacgate-api to render a tracked-change .docx. None when it cannot.
+
+    WHY THE SERVER DOES THIS. A tracked-change document needs the ORIGINAL package,
+    and the egress gate refuses to release one for a sanitized document - the
+    `never` state that would release it is read in `egress.rs` and written by no
+    route. Rather than weaken that gate, pacgate-api builds the redline from the
+    REDACTED text instead (see `documents::redline_documents`). Everything in the
+    result was already readable, so this path cannot become a second exit.
+
+    Returns None - not an error - when the route is absent (an older image) or
+    refuses, so the caller falls through to the text redline. A redline is still
+    worth having; failing the whole tool because the nicer form is unavailable
+    would be worse than the fallback.
+    """
+    try:
+        client = get_client()
+        resp = client.get(
+            f"/api/documents/{base_document_id}/redline/{revised_document_id}",
+            timeout=180.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - any transport failure means "fall back"
+        logger.info("server redline unavailable (%s); falling back to text", type(exc).__name__)
+        return None
+
+    if resp.status_code == 404:
+        # An older pacgate-api without the route. Expected during a rolling update.
+        logger.info("server redline route not present (404); falling back to text")
+        return None
+    if resp.status_code >= 400:
+        logger.info(
+            "server redline refused (%s): %s; falling back to text",
+            resp.status_code,
+            resp.text[:200],
+        )
+        return None
+
+    body = resp.content
+    # A zip, not JSON. Guard the shape rather than trusting the status code: a
+    # proxy error page can arrive with 200 and break the docx parser downstream.
+    if not body.startswith(b"PK"):
+        logger.info("server redline returned a non-zip body; falling back to text")
+        return None
+    return body, "rendered by pacgate-api from sanitized text"
 
 
 def _ensure_sanitized_text(

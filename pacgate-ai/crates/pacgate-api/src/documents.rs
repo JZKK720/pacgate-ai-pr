@@ -324,6 +324,136 @@ fn download_body_for(state: &str, format: &DocumentFormat) -> DownloadBody {
     }
 }
 
+/// Render a redline between two stored documents as a tracked-change `.docx`.
+///
+/// WHY THIS LIVES HERE rather than in pacgate-mcp. The MCP tool can only produce
+/// a TEXT redline, because building a Word one needs both original packages and
+/// `assert_readable` refuses a sanitized document's package by design - no route
+/// sets the `never` decision that would release it. Rather than weaken that gate,
+/// the redline is built from the REDACTED text both documents are already allowed
+/// to expose. The result is a plain document carrying `w:ins`/`w:del`: everything
+/// in it was already readable, so this route cannot become a second exit.
+///
+/// BOTH documents pass through `assert_readable` first. A `pending` or `blocked`
+/// document is refused before any text is read, which is what keeps this from
+/// being the 2026-11-03 leak in a new shape.
+///
+/// Accepting every revision yields the other document's text; rejecting every
+/// revision yields this one's.
+async fn readable_document_text(
+    state: &AppState,
+    claims: &Claims,
+    tenant_id: &TenantId,
+    user_id: &UserId,
+    document_id: &DocumentId,
+) -> Result<(Document, String), ApiError> {
+    let doc = fetch_document_for_tenant(state, tenant_id, document_id).await?;
+
+    let admission = crate::egress::assert_readable(
+        state,
+        &doc,
+        &crate::egress::ReadContext {
+            tenant_id,
+            user_id,
+            matter_id: &doc.matter_id,
+            document_id,
+            // Download, not Extract: this is a whole-body read, and the gate is
+            // deliberately state-identical across purposes so either would do -
+            // naming the honest one keeps the audit row meaningful.
+            purpose: crate::egress::ReadPurpose::Download,
+            role: &claims.role,
+        },
+    )
+    .await?;
+
+    // The admission decides HOW the body is served. `Original` is only ever
+    // returned for a `never` document; anything else must be rebuilt from the
+    // sanitized chunks, exactly as the download path does.
+    let text = match admission.body {
+        crate::egress::BodySource::Original => {
+            let extracted =
+                crate::extract::extract_document(state, tenant_id, &doc.matter_id, document_id)
+                    .await?;
+            extracted.text
+        }
+        crate::egress::BodySource::RedactedChunks => {
+            let extracted =
+                crate::extract::extract_document(state, tenant_id, &doc.matter_id, document_id)
+                    .await?;
+            redacted_extraction(
+                state,
+                tenant_id,
+                &doc.matter_id,
+                document_id,
+                extracted,
+            )
+            .await?
+            .text
+        }
+    };
+
+    Ok((doc, text))
+}
+
+pub async fn redline_documents(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path((id, other_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (tenant_id, user_id) = claims_to_ids(&claims)?;
+    let base_id: DocumentId = id
+        .parse()
+        .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
+    let revised_id: DocumentId = other_id
+        .parse()
+        .map_err(|e| ApiError::bad_request(format!("invalid other document id: {e}")))?;
+
+    // Read both sides through the same two steps every body-returning path uses:
+    // tenant-scoped fetch, then the egress chokepoint.
+    let (base_doc, base_text) =
+        readable_document_text(&state, &claims, &tenant_id, &user_id, &base_id).await?;
+    let (_, revised_text) =
+        readable_document_text(&state, &claims, &tenant_id, &user_id, &revised_id).await?;
+
+    let bytes = pacgate_docx::diff_documents_with(
+        &base_text,
+        &revised_text,
+        &pacgate_docx::RedlineOptions {
+            // The acting principal, not a fixed string: an unattributed tracked
+            // change is not a legal deliverable.
+            author: claims.sub.clone(),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| ApiError::internal(format!("redline build failed: {e}")))?;
+
+    let size = bytes.len();
+    tracing::info!(
+        base = %base_id, revised = %revised_id, bytes = size,
+        "redline rendered"
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!(
+                "attachment; filename=\"redline-{}-{}.docx\"",
+                base_doc.name, revised_id.0
+            ),
+        )
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// Fetch a document's body under the egress gate and return it with the document.
+///
+/// One helper so the redline route cannot accidentally check one side and skip
+/// the other: the caller gets text only if BOTH calls succeed.
 pub async fn download_document(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
@@ -708,6 +838,11 @@ mod download_tests {
     const BODY_RETURNING_HANDLERS: &[&str] = &[
         "extract_document_handler",
         "download_document",
+        // Added 2026-11-30 with the redline route. It returns document BODY
+        // content (the text of two documents, rendered), so it belongs here for
+        // exactly the reason this list exists: a body-returning handler written
+        // later must not inherit nothing from the ones beside it.
+        "redline_documents",
     ];
 
     fn handler_body<'a>(src: &'a str, name: &str) -> &'a str {
@@ -727,12 +862,33 @@ mod download_tests {
         let src = include_str!("documents.rs");
         for name in BODY_RETURNING_HANDLERS {
             let body = handler_body(src, name);
+            // A handler may gate DIRECTLY, or delegate to a helper that gates -
+            // `readable_document_text` exists so a two-document route cannot check
+            // one side and skip the other. What must not happen is a third shape:
+            // reading a body with no gate anywhere in the call it makes.
+            let gates_directly = body.contains("crate::egress::assert_readable(");
+            let gates_via_helper = body.contains("readable_document_text(");
             assert!(
-                body.contains("crate::egress::assert_readable("),
-                "{name} returns document content but does not call the egress \
-                 chokepoint. Add `assert_readable` (and honour the returned \
-                 BodySource) rather than writing another hand-made state check."
+                gates_directly || gates_via_helper,
+                "{name} returns document content but neither calls the egress \
+                 chokepoint nor delegates to `readable_document_text`. Add one of \
+                 them (and honour the returned BodySource) rather than writing \
+                 another hand-made state check."
             );
+            if gates_via_helper {
+                // Delegation is only acceptable if the helper really gates. Without
+                // this the check could be satisfied by a helper that does nothing.
+                let at = src
+                    .find("async fn readable_document_text(")
+                    .expect("the delegated helper must exist");
+                let after = &src[at..];
+                let end = after.find("\npub async fn ").unwrap_or(after.len());
+                assert!(
+                    after[..end].contains("crate::egress::assert_readable("),
+                    "{name} delegates to readable_document_text, but that helper \
+                     does not call the chokepoint"
+                );
+            }
         }
     }
 
@@ -764,6 +920,64 @@ mod download_tests {
         assert!(
             gate_at < read_at,
             "download_document must admit BEFORE reading bytes"
+        );
+
+        // The redline route reads TWO documents, so it must clear both before it
+        // renders anything. A single gate on one side would be the same shape as the
+        // 2026-11-09 defect, but with a second document instead of a second handler.
+        //
+        // Counting call sites proved fragile here: a doc comment that names the
+        // helper, or the helper's own definition, inflates the count. What actually
+        // matters is narrower and stable - the handler must not touch a body except
+        // through the gate, the gate must run before the read, and rendering must
+        // come after.
+        let redline = handler_body(src, "redline_documents");
+
+        // 1. No direct read in the handler. This is the property that stops the
+        //    second document being read blind, and it cannot be satisfied by
+        //    accident: any direct call to the extractor skips the admission.
+        assert!(
+            !redline.contains("crate::extract::extract_document("),
+            "redline_documents must not read a body directly; that would bypass the gate"
+        );
+        assert!(
+            !redline.contains(".download_bytes("),
+            "redline_documents must not read bytes directly; that would bypass the gate"
+        );
+
+        // 2. The helper gates exactly once, and gates BEFORE it reads.
+        let helper_at = src
+            .find("async fn readable_document_text(")
+            .expect("the shared body reader must exist");
+        let after = &src[helper_at..];
+        let helper_end = after.find("\npub async fn ").unwrap_or(after.len());
+        let helper = &after[..helper_end];
+        let gate_at = helper
+            .find("crate::egress::assert_readable(")
+            .expect("the shared body reader must consult the chokepoint");
+        let read_at = helper
+            .find("crate::extract::extract_document(")
+            .expect("the helper must read the body");
+        assert!(
+            gate_at < read_at,
+            "the gate must run BEFORE the body is read"
+        );
+
+        // 3. Both sides are admitted before anything is rendered.
+        let build_at = redline
+            .find("pacgate_docx::diff_documents_with(")
+            .expect("redline must build a document");
+        let last_read_helper = redline
+            .rfind("readable_document_text(&state")
+            .expect("both documents are read through the helper");
+        assert!(
+            last_read_helper < build_at,
+            "redline_documents must admit BOTH sides before rendering"
+        );
+        // Two distinct document ids are passed, or one side was never read.
+        assert!(
+            redline.contains("&base_id") && redline.contains("&revised_id"),
+            "redline_documents must read both the base and the revised document"
         );
     }
 

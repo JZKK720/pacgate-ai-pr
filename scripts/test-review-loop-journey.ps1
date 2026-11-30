@@ -383,8 +383,12 @@ else {
 
 # ── 5. redline ──────────────────────────────────────────────────────────────
 Step '5. Redline the two versions'
+# `upload_to_matter_id` is passed so the redline becomes a real document. Accept and
+# reject need a document id, and without the upload the tracked-change result has
+# nothing to resolve - which is exactly the gap this journey exists to close.
 $red = Call-Tool -Tool 'pacgate_redline_compare' -Arguments @{
-    base_document_id = $docA.id; revised_document_id = $docB.id; author = 'Pacgate Review' }
+    base_document_id = $docA.id; revised_document_id = $docB.id; author = 'Pacgate Review'
+    upload_to_matter_id = $matterId }
 if (-not $red) { Die 'redline_compare returned nothing parseable' }
 if ($red.available -eq $false) { Die "redline_compare unavailable: $($red.reason)" }
 
@@ -410,10 +414,25 @@ if ($fmt -eq 'text') {
 # carrying tracked changes - i.e. a Word redline. Since step 5 yields text, there
 # is no such document, and both tools must answer with a structured refusal.
 Step '6. Resolve the redline (accept / reject)'
-if ($fmt -ne 'text') {
+if ($fmt -ne 'text' -and $red.document_id) {
+    # A tracked-change document exists, so accept can actually resolve it. This is
+    # the path the loop was missing: pacgate-api renders the redline from sanitized
+    # text (GET /api/documents/:id/redline/:other_id), giving a real .docx with
+    # w:ins/w:del rather than a copy of either original.
     $acc = Call-Tool -Tool 'pacgate_redline_accept' -Arguments @{ redline_document_id = $red.document_id }
-    if ($acc.ok -eq $true) { Ok 'accept resolved the Word redline' }
-    else { Die "accept failed on a non-text redline: $($acc.reason)" }
+    if (-not $acc) { Die 'redline_accept returned nothing parseable' }
+    if ($acc.ok -eq $true) {
+        Ok "accept resolved the tracked-change redline (document $($red.document_id))"
+        $rej = Call-Tool -Tool 'pacgate_redline_reject' -Arguments @{ redline_document_id = $red.document_id }
+        if ($rej -and $rej.ok -eq $true) { Ok 'reject also resolved the same redline' }
+        else { Die "reject failed on a redline that accept resolved: $($rej.reason)" }
+    }
+    else { Die "accept failed on a tracked-change redline: $($acc.reason)" }
+}
+elseif ($fmt -eq 'docx') {
+    # Tracked changes were produced but not uploaded, so there is no document id to
+    # resolve. Say so precisely rather than reporting a pass.
+    Skip 'accept/reject round trip' 'the redline was returned but not uploaded to a matter, so it has no document id to resolve'
 }
 else {
     $acc = Call-Tool -Tool 'pacgate_redline_accept' -Arguments @{ redline_document_id = $docA.id }
@@ -424,7 +443,7 @@ else {
         if ($acc.hint) { Ok 'the refusal carries a hint naming what it expects' }
     }
     else { Die "accept did not refuse an unresolvable input, which means it believes it resolved something: $($acc | ConvertTo-Json -Compress)" }
-    Skip 'accept/reject round trip' 'no Word redline exists to resolve - pacgate-api never releases the .docx package for a sanitized document, and no route sets the "never" decision that would'
+    Skip 'accept/reject round trip' 'the redline came back as text (no tracked changes), so there is no document for accept/reject to resolve; see deploy/defects/DEFECT-word-redline-unreachable.md'
 }
 
 # ── 7. Cleanup ──────────────────────────────────────────────────────────────

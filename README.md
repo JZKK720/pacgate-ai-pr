@@ -209,9 +209,16 @@ pwsh -File scripts/test-review-loop-journey.ps1  # convert -> clause triage (lay
 Both are live-stack gates and both exit **2 (CANNOT CHECK)** rather than 1 when
 the stack or credentials are absent, so a machine without a deployment is not a
 false red. `test-review-loop-journey` prints any step it could not exercise under
-"not exercised" — the redline resolve step is one today, and
+"not exercised" — the redline resolve step is one on any stack running a
+`pacgate-api` image that predates the route, and
 `deploy/defects/DEFECT-word-redline-unreachable.md` says why rather than leaving
 it as a blank.
+
+The redline behind that step is rendered by `pacgate-api`
+(`GET /api/documents/:id/redline/:other_id`): a plain `.docx` carrying
+`w:ins`/`w:del`, built from the **sanitized** text of both documents, so nothing
+unredacted leaves the machine. Accepting every revision yields the revised text;
+rejecting every revision yields the base.
 
 `scripts/run-all-checks.ps1` runs every gate in one pass (71 gates plus 28
 live-stack gates).
