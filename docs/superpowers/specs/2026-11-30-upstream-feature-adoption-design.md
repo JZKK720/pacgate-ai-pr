@@ -85,7 +85,6 @@ projects. That ordering drives everything below.
 - No `entity_links` table, writer or retrieval flag anywhere in the repo.
 
 ## Approaches for the scheduler (the one item with real design choices)
-
 **A. Enable it (config only).** Add a `scheduler:` block and turn the frontend
 page on. Cheapest, and reuses everything upstream built.
 
@@ -96,8 +95,7 @@ qm `view` profile are handled.
 **C. Leave it off and delete the frontend page.** Honest if unattended runs are
 unacceptable for matter data, but throws away working software.
 
-**Recommendation: B.** The scheduler launches runs with no human watching. In a
-matter-scoped legal deployment that is a *policy* decision, not a technical one,
+**Recommendation: B.** The scheduler launches runs with no human watching. In amatter-scoped legal deployment that is a *policy* decision, not a technical one,
 and policy differs between a dev box and a client AIPC. A profile keeps it
 available where wanted, absent where not, and still proves reachability. It is
 also the pattern `laya` already established, so operators are not learning a
@@ -123,17 +121,20 @@ document and memory flows, so the MCP adapter buys tool-catalogue parity rather
 than a missing capability. Record the verdict; revisit if a concrete workflow
 needs it.
 
-**Escalated 2026-11-30 by measurement.** The question above was framed as a
-network-boundary trade-off. It is not: `pacgate-mcp` authenticates with one
-shared service identity that holds the **admin** role, and forwards that Bearer
-token on every call without carrying the caller's identity. The sandbox's own
-credentials are `bridge@pacgate-law.com`, an **attorney**. Attaching the sandbox
-to the MCP server would therefore let attorney-scope code invoke admin-scope
-tooling through an identity-laundering proxy, bypassing the role gates in
-pacgate-api. See answer 2 in "Open questions" below. C is not merely the cheaper
-option; A is unsafe until per-caller identity passthrough exists.
+**Updated 2026-11-30: A is now the target, but only behind prerequisite (3).**
+Measuring the identity path showed qm already attests the calling principal
+(`x-qm-actor` on every `callTool`), so parity is reachable without laundering
+admin authority - provided pacgate-mcp is changed to honour that header first.
+See "Turning all eight into e2e round trips" §8 for the ordered blockers. The
+network trade-off described above is real but secondary; the identity ordering
+is what makes this safe.
 
 ## Approaches for `entity_links`
+
+**Superseded 2026-11-30** by measurement in "Turning all eight into e2e round
+trips" §6: the sanitized corpus already carries stable, value-derived placeholder
+tokens that span multiple documents in a matter, so the join key exists and this
+is no longer a from-scratch build. The options as originally considered:
 
 **A. Build it now** exactly as the earlier programme sketched it: one migration,
 a NER-to-link writer over the extractors we already run, and a
@@ -144,25 +145,232 @@ accumulates and is exportable later; the booster waits for evidence.
 
 **C. Defer entirely** until retrieval quality is measurably the bottleneck.
 
-**Recommendation: C, with A recorded as the design if it is ever justified.**
-The programme itself called it "one migration + ~200 LOC", which is the estimate
-for the *easy* half; the retrieval booster is the part that touches answer
-quality, and no measurement currently shows a problem it would solve. Building a
-graph we do not query is the same trap as enabling the scheduler and claiming
-delivery.
+**Recommendation now: B, revised.** Materialise links from the tokens already in
+`kb_chunks` (no NER run, no new extraction), leave the booster behind the flag,
+and turn the flag on only when the cross-document round trip passes. The old
+recommendation (C) rested on the join key being absent, which it is not.
+
+## Turning all eight into e2e round trips
+
+The constraint for this revision: every item must become a **true feature with a
+round trip the gate suite can observe**, not merely a config value that is set.
+That reframes the work. A "round trip" here means: create state through the
+product's own surface, let the system act, observe a durable result, and assert
+the result is the one the capability promises. Below, per item, is what that
+round trip is and what stands between us and it.
+
+Two items moved category on closer inspection. `agent_teams` is not absent: it
+ships as **durable subagent batches**, and the live gateway is already answering
+`GET /api/threads/{id}/subagent-batches` with 200. `entity_links` is not a build
+from nothing either: the sanitized chunks already contain value-derived
+placeholder tokens that span several documents in the same matter, which is the
+join entity_links was meant to create.
+
+### 1. scheduler
+
+**Round trip.** `POST /api/scheduled-tasks` with a cron that fires in ~60s and a
+prompt that needs no tools, then poll `GET /api/scheduled-tasks/{id}/runs` until
+a run reaches a terminal status, and assert the run produced an assistant message.
+
+Routes confirmed in the image (`app/gateway/routers/scheduled_tasks.py`):
+create, list, get, patch, pause, resume, preview-cron, plus per-thread listing.
+Tables confirmed present. Frontend page confirmed present.
+
+**Blockers, in order.**
+1. No `scheduler:` block in our config. One block:
+   `enabled: true`, `tool_enabled` per the guardrail decision below.
+2. `guardrails.enabled` and `token_budget.enabled` both default false. Unattended
+   runs must not be able to call `pacgate_reset_sanitization` (destructive) or
+   spend unbounded. Both must be enabled **before** the scheduler, not after.
+3. The e2e needs a deterministic clock. A cron of `* * * * *` with
+   `poll_interval_seconds: 5` makes it fire inside a normal gate run; anything
+   less frequent makes the gate slow and flaky.
+
+**Decision taken:** the scheduler stays behind an opt-in profile in the client
+bundle, enabled in the e2e/test profile. The round trip is proven on every suite
+run; a client machine gets it only if the firm opts in.
+
+### 2. agent_teams (durable subagent batches)
+
+**Round trip.** Create a batch of N trivial items through the batches API, let
+the worker drain it, then `GET /api/threads/{id}/subagent-batches` and assert
+every item reached `succeeded`, with per-item results readable.
+
+**Current state.** The routes exist and answer 200 on the live gateway. The
+service is wired in `app.py` lifecycle.
+
+**Blocker.** `SubagentBatchesConfig.enabled` defaults to **False**, so
+`set_subagent_batch_submitter` is never called and `subagent_batches_available`
+stays False. The routes answer, but no worker drains a submitted batch. One
+config key plus a worker-capacity check.
+
+### 3. plugin platform
+
+**Round trip.** Ship a trivial extension (a no-op `install(registry, config)`),
+install it, load the gateway with it in `plugins:`, and assert three things: it
+appears in the extension inventory, its `install` was called exactly once, and a
+contribution it registers is visible through the host API.
+
+**Current state.** The platform is complete: `ExtensionSpec` requires `use`
+(`module:install`), supports `required`, `table_prefix` for its own migrations,
+and `host_access`. Install tooling (`uv`) is present in the image.
+
+**Blocker.** We load no extensions, so nothing proves the platform works. This
+is the cheapest of the eight to prove and the easiest to keep proven: a
+pacgate-owned extension that contributes one harmless capability is a real
+round trip, not a stub.
+
+### 4. leader_lease / multi-instance
+
+**Round trip.** Two gateway processes contend for one lease, one wins, and a
+simulated loss of the winner's lease causes the survivor to take over and emit
+`RUN_ERROR_LEASE_LOST` for the interrupted work.
+
+**Current state.** `channel_leases` and `extension_execution_leases` migrations
+are applied (alembic 0048). The lease config model exists. But it is scoped to
+**channel** connections, and we deploy zero channels.
+
+**The honest problem.** There is no no-vendor channel in the image (the only
+integration shipped is Lark, which needs credentials and a network path we do not
+have). Proving this round trip requires either a synthetic channel implementation
+we write, or running two gateways against a fake channel.
+
+**Decision taken:** prove the lease **mechanism** rather than a vendor channel:
+a two-process contention test against `extension_execution_leases`, which is the
+same lease primitive, is vendor-free, and is the layer that would matter if this
+deployment ever ran two gateways. Document that the channel-scoped variant is
+inapplicable, and keep the mechanism proven.
+
+### 5. OpenViking postgres stores
+
+**Round trip.** Point OpenViking at Postgres, create an account (or a task),
+restart the service, and assert the record survives the restart and is readable
+from the database directly.
+
+**Current state.** `account_store.provider` accepts `postgres`; the implementation
+exists at `openviking/server/account_stores/postgres.py` and needs
+`user`/`database` plus host/port. `task_store` postgres exists separately at
+`openviking/service/task_store_postgres.py`.
+
+**Blocker.** Our `ov.conf` has no `account_store` key, so we run the `file`
+default. One config block, pointing at `pacgate-db`. Two cautions: this is a
+**startup-only** selection, and a rollback means restoring the file store, so it
+needs the same rehearsed-migration treatment as the 0.5.6 runbook.
+
+**Decision taken:** worth proving precisely because it makes the store
+survivable and inspectable - the current file store is the reason a lost volume
+loses keys. Prove it against a scratch tenant on the existing Postgres, not by
+migrating the live root keys, until the rehearsal is written.
+
+### 6. entity_links
+
+**Round trip.** Ask a question whose answer sits in document A, where the
+connecting entity appears in document B, and assert the chunk from A is returned
+and cites the shared entity.
+
+**Current state, measured.** This is much closer than the earlier verdict said.
+The sanitized corpus already carries placeholder tokens of the form
+`[PERSON_39526E39E4DE3B3D]`, `[ORG_…]`, `[LOCATION_…]`, `[USCC_…]`, derived from
+the value under a per-matter HMAC, so they are **stable across documents**. On
+this box, several already span multiple documents in one matter:
+`[PERSON_67832CE470F44F6C]` appears in **5** documents,
+`[LOCATION_599E651709A4B32E]` in **4**, `[USCC_05BDD2C3420F2BBA]` in **4**,
+`[ORG_39E905C61CBADF01]` in **4**.
+
+That means the join key exists and is already populated. `document_spans` holds
+1636 rows but `label` is NULL on all of them, so spans are the wrong source; the
+tokens in `kb_chunks.content` are the right one.
+
+**Revised scope.** This is no longer "migration + NER writer + booster". It is:
+- an `entity_links` **view or table** materialised from
+  `(matter_id, token, document_id, chunk_id)` using the existing token regex -
+  no new extraction, no NER run;
+- a **retrieval booster** that expands a query's tokens to their sibling chunks;
+- the flag, default off, so the graph path can be compared against the baseline.
+
+The earlier "deferred-by-evidence" ruling was right about the *precision* failure
+(pgvector neighbours) being unrelated. It was wrong to treat entity data as
+missing. The data is there; what is missing is a query that uses it.
+
+**Decision taken:** build it, because the evidence changed. Guard it behind
+`PACGATE_GRAPH_RETRIEVAL=0` and require the round trip above to pass before it is
+turned on.
+
+### 7. AG-UI endpoint
+
+**Round trip.** Drive one pacgate run through the AG-UI endpoint, decode the SSE
+event stream with the official client, and assert the terminal event carries the
+assistant message and that CJK content survives intact.
+
+**Current state.** Neither the Python SDK (`ag-ui-protocol`) nor any frontend
+package is installed, but PyPI is reachable from `pacgate-mcp`, and the SDK was
+already proven to encode a pacgate-shaped run correctly (plan 035 §3 P3).
+
+**Blockers and the honest caveat.** Two plan-035 objections survive and must be
+documented, not papered over: the HTTP-SSE binding has no `Last-Event-ID`
+resumption, and interrupts are terminal-run plus resume. So the round trip
+proves **interoperability**, not parity with our WebSocket resume. That is a real
+and defensible goal ("another agent client can drive us") as long as nobody
+reads it as replacing the existing transport.
+
+**Decision taken:** build the single flag-gated endpoint as a new
+`/api/agui/run` route, prove it with the SDK client, and keep the existing
+WebSocket path untouched.
+
+### 8. qm MCP adapter
+
+**Round trip.** From inside a qm sandbox, call a pacgate MCP tool, and assert the
+call succeeded **as the sandbox's own attorney principal**, with an admin-only
+tool refused.
+
+**Current state, and the finding that changes the design.** qm 0.1.20 ships the
+whole stack, and critically it **already attests the calling principal**:
+`headersFor()` builds `x-qm-actor` plus `x-qm-actor-aliases` and sends them on
+every `callTool`/`listTools`. The server-side flag is `attestActor`, and it is
+suppressed when `credentialScope === "per-user"`.
+
+So the identity problem I raised is solvable **on our side**: pacgate-mcp must
+honour `x-qm-actor` and act as that principal instead of always using
+`admin@pacgate-law.com`. That is a change to our MCP server, and it is the only
+way to grant MCP parity without laundering admin authority.
+
+**Blockers, in order.**
+1. Network: attach `qm-pacgate-core` (and the sandbox) to the bundle network, or
+   publish the MCP port. Attaching the network is the smaller change, and it is
+   mechanically simple: `pacgate-ai-bundle_default` is a plain compose bridge
+   network, so qm declares it as `external: true` and joins it, exactly as it
+   already does for `qm-pacgate` and `qm-pacgate-coredata`. No service on the
+   bundle side has to move.
+2. Add `pacgate-mcp` to the qm allowlist (`PRIVATE_NETWORK_ALLOWED_ORIGINS`)
+   because it resolves to a private address.
+3. **pacgate-mcp must verify and honour `x-qm-actor`** - map it to a pacgate
+   principal and issue calls as that principal. Without this, step 1 is the
+   privilege-escalation defect described above.
+4. Register the server via qm's admin MCP CRUD with `attestActor: true`.
+
+**Decision taken:** this is the most work and the highest risk of the eight. It
+should come last, and it must not be started before (3) lands, because landing
+(1) and (2) first would create exactly the escalation path we are trying to
+avoid.
 
 ## The deliverable that prevents a repeat
 
 **`scripts/test-upstream-features.ps1`**, registered in `run-all-checks.ps1`.
-For each capability it asks the running stack a question whose answer is
-observable, not merely a config read:
+For each capability it runs the round trip defined above and asserts an observed
+result, not a config value:
 
-- scheduler: is the config accepted, do the tables exist, does the gateway report
-  the poller started
-- subagents: is `max_total_per_run` readable and within range through the config
-- plugin platform: does the settings validator accept a contribution
-- OpenViking: which `account_store.provider` is live, and does it answer
-- qm MCP: is `pacgate-mcp` resolvable from qm core (expected: no, until decided)
+- scheduler: create a task, wait for a terminal run, assert an assistant message
+- subagent batches: submit N items, drain, assert all `succeeded`
+- plugin: install the sample extension, assert inventory + install-count + one
+  visible contribution
+- lease: two-process contention on `extension_execution_leases`, assert one
+  winner and takeover on loss
+- OpenViking: write through Postgres, restart, assert the record survives
+- entity_links: cross-document query returns the sibling chunk and cites the token
+- AG-UI: SDK client decodes the SSE stream, terminal event carries CJK content
+- qm MCP: sandbox calls a tool as its own attorney principal, admin tool refused
+
+Exit 2 (CANNOT CHECK) when a profile was never enabled, per the house convention.
 
 This is the missing guard. The suite could not previously detect a non-delivery
 because every gate asked "does what we built still work", never "is what we paid
@@ -213,7 +421,8 @@ Until those three exist, the profile stays off by default.
 
 ### 2. May the qm sandbox ever call `pacgate-mcp` directly?
 
-**Verdict: no, and the network boundary is the wrong thing to be arguing about.**
+**Verdict: yes, but only after pacgate-mcp honours the attested caller. Not
+before.** The ordering is the whole answer.
 
 The decisive measurement: `pacgate-mcp` authenticates with **one shared service
 identity**, `admin@pacgate-law.com`. Its docstring says so directly: it logs in
@@ -230,19 +439,20 @@ Admin-only operations are role-gated in pacgate-api. `role_may_restore` (restore
 `role_may_approve` (approve), and the sanitize-reset gate all require `admin` or
 `partner`. Today the sandbox's own calls to those are correctly refused.
 
-Connecting the sandbox to pacgate-mcp would not give it a new network path. It
-would give it **privilege escalation through an identity-laundering proxy**: the
-attorney-scope sandbox would invoke MCP tools that execute as admin. The entire
-attorney/admin separation that pacgate-api enforces, and that the bridge account
-exists to preserve, would be bypassed by one network attach.
+Attaching the sandbox to pacgate-mcp **as it stands** would not give it a new
+network path. It would give it **privilege escalation through an
+identity-laundering proxy**: attorney-scope code invoking MCP tools that execute
+as admin, bypassing the separation the bridge account exists to protect.
 
-That is why this is not a "trust statement" decision. It is a latent defect with
-a known trigger, and the answer is to keep the boundary and, separately, to fix
-the identity model if MCP parity is ever wanted: per-caller token passthrough
-rather than one shared service account.
+**What makes it safe.** qm already attests the caller: `headersFor()` in
+`mcp-tool-service.ts` builds `x-qm-actor` plus `x-qm-actor-aliases` and sends
+them on every `callTool` and `listTools`. So the fix is on our side - pacgate-mcp
+must verify that header and act as that principal. Once it does, the sandbox
+gets attorney-scope MCP calls and the admin gates keep holding.
 
 Note for the record: the sandbox already reaches pacgate-api through
-`pacgate-qm` as itself, which is the correct shape. It does not need MCP.
+`pacgate-qm` as itself, which is the correct shape. MCP parity is an addition,
+not a repair.
 
 ### 3. Is there a retrieved-answer failure today that `entity_links` would fix?
 
