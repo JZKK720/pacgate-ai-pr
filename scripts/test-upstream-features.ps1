@@ -353,6 +353,52 @@ $v = Invoke-LeaseRoundTrip
 $s = Split-FeatureVerdict $v
 Add-FeatureResult 'lease mechanism' $s.Status $s.Detail | Out-Null
 
+function Invoke-OpenVikingStoreRoundTrip {
+    $confPath = Join-Path $repoRoot 'deploy/client-bundle/openviking/ov.conf'
+    if (-not (Test-Path $confPath)) { return 'SKIP no ov.conf on this machine' }
+    $cfg = Get-Content $confPath -Raw | ConvertFrom-Json
+    $provider = $null
+    if ($cfg.PSObject.Properties.Name -contains 'account_store') { $provider = $cfg.account_store.provider }
+    if ($provider -ne 'postgres') {
+        return "FAIL account store provider is '$provider', not postgres: keys live in a file that a lost volume takes with it"
+    }
+    # The store does not create its own tables and never migrates them (see the
+    # header of init.sql). Startup fails, it does not fall back, so the schema is
+    # a hard precondition rather than a nicety.
+    $schema = ((docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c "select to_regclass('public.ov_accounts') is not null;" 2>&1) -join '').Trim()
+    if ($schema -ne 't') {
+        return 'FAIL schema missing: run scripts/provision-openviking-store.ps1 (init.sql is not applied at startup)'
+    }
+    # The driver must be IN the image. A container-level pip install does not
+    # survive recreation - measured: it worked until the container was recreated,
+    # then the crash-loop returned.
+    $driver = docker inspect openviking --format '{{.Config.Image}}' 2>&1
+    if ($driver -notmatch 'openviking-pg|openviking-postgres') {
+        return "FAIL the running image does not carry the psycopg driver (image: $driver). Rebuild from deploy/openviking-postgres/Dockerfile"
+    }
+    # Round trip: the rows must be queryable from Postgres directly, and survive a
+    # restart. A file store also survives one, so "it came back" alone proves
+    # nothing about WHERE it came from - the direct query is the evidence.
+    $before = ((docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c "select count(*) from ov_accounts;" 2>&1) -join '').Trim()
+    $null = docker restart openviking
+    $ready = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Seconds 3
+        $state = (docker ps --format '{{.Names}}|{{.Status}}' | Select-String '^openviking\|') -join ''
+        if ($state -match 'healthy') { $ready = $true; break }
+    }
+    if (-not $ready) { return 'FAIL openviking did not return to healthy after a restart' }
+    $after = ((docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c "select count(*) from ov_accounts;" 2>&1) -join '').Trim()
+    if ($after -ne $before) {
+        return "FAIL the account rows changed across a restart: before $before after $after"
+    }
+    return "PASS postgres store live ($after account row(s) in ov_accounts), driver in the image, survived a restart"
+}
+
+$v = Invoke-OpenVikingStoreRoundTrip
+$s = Split-FeatureVerdict $v
+Add-FeatureResult 'openviking postgres store' $s.Status $s.Detail | Out-Null
+
 # A gate that cannot fail proves nothing. Assert the harness can record FAIL,
 # then drop the probe so it does not count toward the verdict.
 Add-FeatureResult 'harness self-check' 'PASS' 'a result can be recorded'

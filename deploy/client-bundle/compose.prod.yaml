@@ -713,6 +713,11 @@ services:
       - ./openviking:/app/.openviking
     environment:
       OPENVIKING_CONF_CONTENT: ${OPENVIKING_CONF_CONTENT}
+      # The Postgres account store (server.account_store in ov.conf) reads this
+      # through os.path.expandvars, so the credential never appears in a tracked
+      # config file. Required only while account_store.provider is postgres; inert
+      # if it reverts to file.
+      POSTGRES_PASSWORD: ${PACGATE_DB_PASSWORD}
     restart: unless-stopped
 
   nginx:
