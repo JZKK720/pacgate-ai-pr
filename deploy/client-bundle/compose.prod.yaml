@@ -37,10 +37,10 @@ services:
     # 0.3.1-retrieval: the bigram-OR + IDF retrieval fix (commit 44321f3).
     # Built and deployed 2026-11-30 to measure the golden set end to end. The
     # previous image is preserved as `0.3.0-pre-retrieval` for rollback:
-    #   docker tag ghcr.io/jzkk720/pacgate-api:0.3.0-pre-retrieval \
-    #              ghcr.io/jzkk720/pacgate-api:0.3.0
+    #   docker tag ghcr.io/jzkk720/pacgate-api:0.3.1-pre-retrieval \
+    #              ghcr.io/jzkk720/pacgate-api:0.3.1
     #   docker compose -f deploy/client-bundle/compose.prod.yaml up -d pacgate-api
-    image: ghcr.io/jzkk720/pacgate-api:0.3.1-resolve
+    image: ghcr.io/jzkk720/pacgate-api:0.3.1
     healthcheck:
       # No curl and no wget in this image (measured 2026-10-14), so the probe
       # uses bash's /dev/tcp. /health is the one route that needs no auth
@@ -544,7 +544,7 @@ services:
     restart: unless-stopped
 
   pacgate-mcp:
-    image: ghcr.io/jzkk720/pacgate-mcp:0.3.1-resolve
+    image: ghcr.io/jzkk720/pacgate-mcp:0.3.1
     healthcheck:
       # A real MCP `initialize` handshake, not a TCP connect. The image has no
       # curl; it does have python3, so the probe speaks the protocol and
@@ -680,7 +680,7 @@ services:
     restart: unless-stopped
 
   ocr-service:
-    image: ghcr.io/jzkk720/ocr-service:0.3.0
+    image: ghcr.io/jzkk720/ocr-service:0.3.1
     healthcheck:
       # /health verified 200. python3, not curl - the image has no curl.
       # start_period is long on purpose: this service downloads its model on
