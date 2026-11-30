@@ -512,7 +512,7 @@ mod enforcement_wiring {
     /// This is the wiring half of the defect. `pacgate_core::enforcement` can
     /// classify rules correctly and still be inert if `compose_persona_prompt`
     /// keeps flattening them into one list - which is exactly what
-    /// `deploy/DEFECT-summarization-recovery.md` documents about a patch that
+    /// `deploy/defects/DEFECT-summarization-recovery.md` documents about a patch that
     /// imports cleanly and is never called.
     #[test]
     fn a_workflow_gate_rule_is_not_rendered_as_a_self_check_instruction() {
