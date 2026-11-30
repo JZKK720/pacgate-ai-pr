@@ -3,6 +3,7 @@
 **Date:** 2026-11-24
 **Status:** Draft for review. Nothing has been changed, built, or deployed. Every version claim below was measured against the repo, the registry, or upstream docs on 2026-11-24; where evidence is thin it is labelled as such.
 **Companion doc:** `docs/superpowers/specs/2026-11-24-deer-flow-2.2.0-upgrade-design.md` (deer-flow-specific patch rebase detail).
+**Successor doc:** `docs/superpowers/specs/2026-11-30-upstream-feature-adoption-design.md` rules on the eight capabilities §6.4 deferred, measured against the shipped `v0.3.0` stack. Read it before re-opening §6.4: three of the eight turned out to be config-only, two were not gaps at all, and the qm MCP verdict here is confirmed stale.
 **Inputs this consolidates:** (a) full-repo `graphify` build at `graphify-out/`, (b) local code inspection of pacgate-api / pacgate-adapters / deploy bundle, (c) web research on harness engineering, graph engineering, and the three upstream projects' release notes.
 
 ---
