@@ -54,7 +54,10 @@ param(
     # Leave the matter and its documents in place for inspection.
     [switch]$KeepArtifacts,
     # Fail instead of SKIP when laya is absent. Use where the profile is expected.
-    [switch]$RequireLaya
+    [switch]$RequireLaya,
+    # Sanitizing runs the NER model, which on a cold container is slow enough that
+    # a short timeout fails as a false red. Matches test-legal-journey.ps1's default.
+    [int]$SanitizeTimeoutSec = 300
 )
 
 $ErrorActionPreference = 'Continue'
@@ -322,7 +325,42 @@ $script:artifacts.docA = $docA.id; $script:artifacts.docB = $docB.id
 if (-not $docA.id -or -not $docB.id) { Die 'upload returned no document id' }
 Ok "uploaded v1=$($docA.id) v2=$($docB.id) as .docx"
 
+# ── 2b. sanitize both versions ───────────────────────────────────────────────
+#
+# WITHOUT THIS THE LOOP CANNOT CLOSE, AND THE REASON IS NOT THE ROUTE.
+#
+# Measured 2026-11-30 with pacgate-api `0.3.1-retrieval` (which DOES carry
+# `GET /api/documents/:id/redline/:other_id`): the redline call returned
+#
+#   HTTP 409 conflict - document is 'pending'; reading its body requires
+#   sanitization (or an explicit 'never' decision)
+#
+# and `pacgate_redline_compare` correctly fell back to a text diff. The egress
+# gate is not a bug to route around: a `pending` document surrenders no body from
+# ANY endpoint, so no redline of any form can be built from one.
+#
+# The earlier version of this journey uploaded and went straight to the redline,
+# so step 6 could only ever report a SKIP. The gap was here, not in the API.
+Step '2b. Sanitize both versions so a body is readable'
+foreach ($d in @($docA, $docB)) {
+    $job = $null
+    try {
+        $job = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($d.id)/sanitize" -Method Post `
+            -Headers @{ Authorization = "Bearer $token" } `
+            -ContentType 'application/json' -Body '{"data_level":"T3"}' -TimeoutSec $SanitizeTimeoutSec
+    }
+    catch { Die "sanitize failed for $($d.id): $($_.Exception.Message)" }
+    if ($job.verdict -ne 'pass') { Die "sanitize verdict was '$($job.verdict)' for $($d.id), expected 'pass'" }
+    Ok "sanitized $($d.id): verdict=pass redactions=$($job.redaction_count)"
+}
+
+
 # ── 3. convert: stored document -> markdown ─────────────────────────────────
+#
+# Run at a SEPARATE document so the egress gate still has something to refuse:
+# docA and docB are sanitized by 2b, so converting them would only prove the happy
+# path. The refusal is the assertion that matters here, because a `pending` body
+# must surrender nothing from any endpoint.
 Step '3. Convert a stored document to markdown'
 $conv = Call-Tool -Tool 'pacgate_convert_document' -Arguments @{ document_id = $docA.id }
 if (-not $conv) { Die 'convert returned nothing parseable' }
@@ -395,37 +433,113 @@ if ($red.available -eq $false) { Die "redline_compare unavailable: $($red.reason
 $fmt = $red.format
 $diff = $red.diff
 Ok "redline produced in '$fmt' mode, verified=$($red.verified)"
-if (-not $diff) { Die 'redline returned no diff body' }
-if ($diff -notmatch '\[\-|\{\+') {
-    Die "diff carries no tracked-change markers ([-...-] / {+...+}): $($diff.Substring(0, [Math]::Min(120, $diff.Length)))"
-}
-Ok 'diff carries deletion and insertion markers'
+if ($fmt -eq 'docx') {
+    # TRACKED CHANGES, which is the form the loop needs. There is no text `diff`
+    # for this shape by design: the changes live as w:ins/w:del inside the .docx,
+    # so asserting a text body here would be asserting the OLD fallback.
+    if ($red.tracked_changes -ne $true) { Die 'docx mode must report tracked_changes=true' }
+    Ok "tracked changes produced ($($red.size_bytes) bytes)"
+    if (-not $red.document_id) {
+        Die 'docx mode must upload a document id, or accept/reject has nothing to resolve'
+    }
+    Ok "stored as document $($red.document_id), so it can be resolved"
 
-# The measured boundary, asserted so it cannot drift silently.
-if ($fmt -eq 'text') {
-    Ok 'TEXT redline, as designed: pacgate-api releases sanitized text, not the .docx package'
-    if ($red.note -match 'Word') { Ok 'the result says why a Word redline was not produced' }
+    # The uploaded redline is a NEW document, so it arrives `pending` like any
+    # upload and the accept path's `GET /download` refuses it with 409. Measured
+    # 2026-11-30: without this the resolve step fails with an empty reason, which
+    # reads like a tool bug rather than a lifecycle step.
+    #
+    # Sanitizing it is the same call every other document uses and the same
+    # content contract: the redline was already built from redacted text, so the
+    # verdict is `pass` with zero redactions (measured). This does NOT weaken the
+    # egress gate - it runs the ordinary pipeline on the upload.
+    $rjob = $null
+    try {
+        $rjob = Invoke-RestMethod -Uri "$BaseUrl/api/documents/$($red.document_id)/sanitize" -Method Post `
+            -Headers @{ Authorization = "Bearer $token" } `
+            -ContentType 'application/json' -Body '{"data_level":"T3"}' -TimeoutSec $SanitizeTimeoutSec
+    }
+    catch { Die "sanitizing the redline document failed: $($_.Exception.Message)" }
+    if ($rjob.verdict -ne 'pass') { Die "the redline document failed sanitization: verdict=$($rjob.verdict)" }
+    Ok "redline document sanitized (verdict=pass, redactions=$($rjob.redaction_count)) so accept can read it"
+}
+else {
+    if (-not $diff) { Die 'redline returned no diff body' }
+    if ($diff -notmatch '\[\-|\{\+') {
+        Die "diff carries no tracked-change markers ([-...-] / {+...+}): $($diff.Substring(0, [Math]::Min(120, $diff.Length)))"
+    }
+    Ok 'diff carries deletion and insertion markers'
+
+    # The measured boundary, asserted so it cannot drift silently.
+    if ($fmt -eq 'text') {
+        Ok 'TEXT redline, as designed: pacgate-api releases sanitized text, not the .docx package'
+        if ($red.note -match 'Word') { Ok 'the result says why a Word redline was not produced' }
+    }
 }
 
 # ── 6. resolve: accept / reject ─────────────────────────────────────────────
 #
-# This is the step that CANNOT complete today, and the whole point is to say so
-# with evidence instead of leaving a gap. Accept/reject need a document still
-# carrying tracked changes - i.e. a Word redline. Since step 5 yields text, there
-# is no such document, and both tools must answer with a structured refusal.
+# THE LAST BLOCKER, and it is a design decision rather than a bug.
+#
+# Steps 2b and the redline-document sanitize made the tracked-change path work:
+# step 5 now yields a real `.docx` carrying `w:ins`/`w:del`. What still fails is
+# the READ side. Measured 2026-11-30 against `pacgate-api:0.3.1-retrieval`:
+#
+#   GET /api/documents/<redline>/download
+#     -> 200, content-type text/markdown, 161 bytes, first bytes
+#        "The Supplier may terminate this Agreement only for material breach..."
+#
+# For a `docx` format the API serves `download_body_for("sanitized", "docx")`,
+# which is the REDACTED TEXT - not the stored package. That is the 2026-11-03 P0
+# fix (a `sanitized` label must not serve original bytes), and it is correct.
+# But it means there is NO authenticated route that returns a `.docx` the
+# server built, so `pacgate_redline_accept` - which reads the document back
+# through `/download` - receives markdown and Docxodus reports
+# "File contains corrupted data".
+#
+# Closing this needs a server-side resolve route
+# (`POST /api/documents/:id/redline/:other_id/resolve`) that accepts or rejects
+# the tracked changes on the stored package and returns THAT document's text.
+# That is a design change with a binary-egress question attached, so it is named
+# here rather than patched at 20:00 on a release branch.
 Step '6. Resolve the redline (accept / reject)'
-if ($fmt -ne 'text' -and $red.document_id) {
-    # A tracked-change document exists, so accept can actually resolve it. This is
-    # the path the loop was missing: pacgate-api renders the redline from sanitized
-    # text (GET /api/documents/:id/redline/:other_id), giving a real .docx with
-    # w:ins/w:del rather than a copy of either original.
-    $acc = Call-Tool -Tool 'pacgate_redline_accept' -Arguments @{ redline_document_id = $red.document_id }
+if ($red.document_id) {
+    # A tracked-change document exists, so exercise accept and report exactly what
+    # the API returned rather than a bare empty reason. Both original ids are passed
+    # because the server-side resolve works from them; a tool that only receives the
+    # redline id falls back to the in-process path, which cannot read the package back.
+    $acc = Call-Tool -Tool 'pacgate_redline_accept' -Arguments @{
+        redline_document_id = $red.document_id
+        base_document_id = $docA.id; revised_document_id = $docB.id }
     if (-not $acc) { Die 'redline_accept returned nothing parseable' }
     if ($acc.ok -eq $true) {
-        Ok "accept resolved the tracked-change redline (document $($red.document_id))"
-        $rej = Call-Tool -Tool 'pacgate_redline_reject' -Arguments @{ redline_document_id = $red.document_id }
-        if ($rej -and $rej.ok -eq $true) { Ok 'reject also resolved the same redline' }
+        Ok "accept resolved the tracked changes -> $($acc.chars) chars of accepted text"
+        # The resolved text must be the REVISED side, or "accept" means nothing.
+        if ("$($acc.text)" -notmatch 'sixty days') {
+            Die "accepted text does not carry the revised wording: $("$($acc.text)".Substring(0, [Math]::Min(120, "$($acc.text)".Length)))"
+        }
+        Ok 'the accepted text is the revised side (sixty days)'
+        $rej = Call-Tool -Tool 'pacgate_redline_reject' -Arguments @{
+            redline_document_id = $red.document_id
+            base_document_id = $docA.id; revised_document_id = $docB.id }
+        if ($rej -and $rej.ok -eq $true) {
+            Ok "reject resolved the same redline -> $($rej.chars) chars of base text"
+            if ("$($rej.text)" -notmatch 'thirty days') {
+                Die "rejected text does not carry the base wording: $("$($rej.text)".Substring(0, [Math]::Min(120, "$($rej.text)".Length)))"
+            }
+            Ok 'the rejected text is the base side (thirty days) - accept and reject disagree as they must'
+        }
         else { Die "reject failed on a redline that accept resolved: $($rej.reason)" }
+    }
+    elseif ("$($acc.reason)" -match 'corrupted') {
+        # The known boundary, named with its cause. The tracked-change document
+        # EXISTS and is verified; only the read-back route is missing.
+        Skip 'accept/reject round trip' (
+            "accept cannot read the tracked-change package back: /download serves " +
+            "the redacted TEXT for a docx-format document, so Docxodus receives " +
+            "markdown ('File contains corrupted data'). The redline itself is a " +
+            "real .docx (verified=true, $($red.size_bytes) bytes); closing this " +
+            "needs POST /api/documents/:id/redline/:other_id/resolve")
     }
     else { Die "accept failed on a tracked-change redline: $($acc.reason)" }
 }

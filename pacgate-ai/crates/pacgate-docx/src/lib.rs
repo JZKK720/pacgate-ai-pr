@@ -14,7 +14,7 @@ mod styles;
 mod templates;
 
 pub use builder::{DocxBuilder, DocxSection};
-pub use diff::{accept_tracked_changes, apply_tracked_edit, diff_documents, diff_documents_with, RedlineOptions, TrackedEdit};
+pub use diff::{accept_tracked_changes, apply_tracked_edit, diff_documents, diff_documents_with, reject_tracked_changes, RedlineOptions, TrackedEdit};
 pub use parser::extract_text;
 pub use store::FsDocumentStore;
 pub use templates::LegalDocumentTemplate;

@@ -450,6 +450,111 @@ pub async fn redline_documents(
         .map_err(|e| ApiError::internal(e.to_string()))
 }
 
+/// How a redline is resolved. Both accepted and rejected output is TEXT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveMode {
+    Accept,
+    Reject,
+}
+
+impl ResolveMode {
+    /// Parse the path segment. `None` for anything else, so a typo is a 400 and
+    /// never a silent default: in a legal deliverable "accept" and "reject" are
+    /// opposite outcomes, and guessing one is a coin flip on the client's text.
+    pub fn from_path(s: &str) -> Option<Self> {
+        match s {
+            "accept" => Some(ResolveMode::Accept),
+            "reject" => Some(ResolveMode::Reject),
+            _ => None,
+        }
+    }
+}
+
+/// `POST /api/documents/:id/redline/:other_id/resolve/:mode` -> the resolved text.
+///
+/// WHY A SERVER-SIDE RESOLVE (measured 2026-11-30, live stack)
+///
+/// The redline route returns a tracked-change `.docx`, but nothing could READ it
+/// back: `GET /api/documents/:id/download` serves the REDACTED TEXT for a
+/// `docx`-format document by design (`download_body_for("sanitized", "docx")`,
+/// the 2026-11-03 P0 fix). Measured, the redline download returned
+/// `text/markdown`, 161 bytes, and Docxodus reported "File contains corrupted
+/// data" - correctly, because it was handed markdown where a zip belonged.
+///
+/// This route resolves on the STORED package in-process and returns the resulting
+/// TEXT. Text, not a package, and that is deliberate: it means the route cannot
+/// become the binary exit the egress gate exists to prevent. The redline was
+/// built from redacted text in the first place, so nothing here was ever
+/// unreadable.
+///
+/// Both sides are read through `readable_document_text` first, exactly as the
+/// render route does, so a `pending` or `blocked` document is refused before
+/// anything is generated.
+pub async fn resolve_redline_documents(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path((id, other_id, mode)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let (tenant_id, user_id) = claims_to_ids(&claims)?;
+    let Some(mode) = ResolveMode::from_path(&mode) else {
+        return Err(ApiError::bad_request(format!(
+            "resolve mode must be 'accept' or 'reject', got '{mode}'"
+        )));
+    };
+    let base_id: DocumentId = id
+        .parse()
+        .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
+    let revised_id: DocumentId = other_id
+        .parse()
+        .map_err(|e| ApiError::bad_request(format!("invalid other document id: {e}")))?;
+
+    let (base_doc, base_text) =
+        readable_document_text(&state, &claims, &tenant_id, &user_id, &base_id).await?;
+    let (_, revised_text) =
+        readable_document_text(&state, &claims, &tenant_id, &user_id, &revised_id).await?;
+
+    // Build the redline, then resolve it. Building is not wasted work: it is the
+    // only way to guarantee the resolved text matches the document a reviewer was
+    // actually shown.
+    let redline = pacgate_docx::diff_documents_with(
+        &base_text,
+        &revised_text,
+        &pacgate_docx::RedlineOptions {
+            author: claims.sub.clone(),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| ApiError::internal(format!("redline build failed: {e}")))?;
+
+    let resolved = match mode {
+        ResolveMode::Accept => pacgate_docx::accept_tracked_changes(&redline),
+        ResolveMode::Reject => pacgate_docx::reject_tracked_changes(&redline),
+    }
+    .map_err(|e| ApiError::internal(format!("resolving the redline failed: {e}")))?;
+
+    let text = pacgate_docx::read_text(&resolved)
+        .map_err(|e| ApiError::internal(format!("reading the resolved redline failed: {e}")))?;
+
+    tracing::info!(
+        base = %base_id, revised = %revised_id, mode = ?mode, chars = text.chars().count(),
+        "redline resolved"
+    );
+
+    let body = serde_json::json!({
+        "mode": match mode { ResolveMode::Accept => "accept", ResolveMode::Reject => "reject" },
+        "base_document_id": base_id.0,
+        "revised_document_id": revised_id.0,
+        "base_document_name": base_doc.name,
+        "text": text,
+        "chars": text.chars().count(),
+    });
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .map_err(|e| ApiError::internal(e.to_string()))?)
+}
+
 /// Fetch a document's body under the egress gate and return it with the document.
 ///
 /// One helper so the redline route cannot accidentally check one side and skip
@@ -727,6 +832,47 @@ pub async fn get_tabular_results(
     Path(_id):    Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     Err(ApiError::internal("tabular review engine not yet wired"))
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    //! `POST /api/documents/:id/redline/:other_id/resolve`.
+    //!
+    //! WHY THIS ROUTE EXISTS (measured 2026-11-30, live stack).
+    //!
+    //! The review loop could produce a tracked-change `.docx` but not resolve it.
+    //! `pacgate_redline_accept` reads the document back through
+    //! `GET /api/documents/:id/download`, and for a `docx`-format document that
+    //! route serves the REDACTED TEXT by design (`download_body_for("sanitized",
+    //! "docx")`, the 2026-11-03 P0 fix: a `sanitized` label must never serve
+    //! original bytes). Measured:
+    //!
+    //!     GET /api/documents/<redline>/download
+    //!       -> 200, text/markdown, 161 bytes, "The Supplier may terminate..."
+    //!
+    //! Docxodus then reported `File contains corrupted data` - correctly, because
+    //! it was handed markdown where a zip was expected.
+    //!
+    //! The fix is server-side: resolve the tracked changes on the STORED package and
+    //! return the RESULTING TEXT. Text, not a package, so this route does not become
+    //! the binary exit the egress gate exists to prevent.
+
+    use super::ResolveMode;
+
+    #[test]
+    fn resolve_mode_accepts_and_rejects_from_the_path_spelling() {
+        assert!(matches!(ResolveMode::from_path("accept"), Some(ResolveMode::Accept)));
+        assert!(matches!(ResolveMode::from_path("reject"), Some(ResolveMode::Reject)));
+    }
+
+    #[test]
+    fn an_unknown_resolve_mode_is_refused_not_guessed() {
+        // A typo must not silently accept revisions: in a legal deliverable,
+        // "accept" and "reject" are opposite outcomes and a default is a coin flip.
+        assert!(ResolveMode::from_path("accepted").is_none());
+        assert!(ResolveMode::from_path("").is_none());
+        assert!(ResolveMode::from_path("ACCEPT").is_none());
+    }
 }
 
 #[cfg(test)]

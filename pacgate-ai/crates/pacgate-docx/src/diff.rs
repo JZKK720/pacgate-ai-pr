@@ -71,11 +71,19 @@ pub fn apply_tracked_edit(docx_bytes: &[u8], edit: &TrackedEdit) -> Result<Vec<u
     Ok(out_buf)
 }
 
-/// Accept tracked changes in a DOCX produced by `apply_tracked_edit`.
+/// Reject tracked changes in a DOCX produced by `diff_documents`.
 ///
-/// This keeps inserted runs and removes deleted runs for the controlled
-/// `<w:ins>` / `<w:del>` shapes emitted by this crate.
-pub fn accept_tracked_changes(docx_bytes: &[u8]) -> Result<Vec<u8>> {
+/// Keeps deleted runs and removes inserted runs, so the result's text is the
+/// BASE text. The mirror of [`accept_tracked_changes`]; added 2026-11-30 because a
+/// redline a reviewer cannot reject is not a reviewable document, and
+/// `pacgate_redline_reject` had no server-side path without it.
+pub fn reject_tracked_changes(docx_bytes: &[u8]) -> Result<Vec<u8>> {
+    resolve_with(docx_bytes, reject_document_xml)
+}
+
+/// Shared accept/reject plumbing: rewrite only `word/document.xml`, stream every
+/// other part through untouched.
+fn resolve_with(docx_bytes: &[u8], transform: fn(&str) -> String) -> Result<Vec<u8>> {
     use std::io::{Read, Write};
     use zip::{write::FileOptions, ZipArchive, ZipWriter};
 
@@ -91,7 +99,7 @@ pub fn accept_tracked_changes(docx_bytes: &[u8]) -> Result<Vec<u8>> {
         s
     };
 
-    let accepted = accept_document_xml(&document_xml);
+    let resolved = transform(&document_xml);
 
     let mut out_buf = Vec::new();
     let mut writer = ZipWriter::new(std::io::Cursor::new(&mut out_buf));
@@ -103,7 +111,7 @@ pub fn accept_tracked_changes(docx_bytes: &[u8]) -> Result<Vec<u8>> {
         let name = file.name().to_string();
         writer.start_file(&name, opts)?;
         if name == "word/document.xml" {
-            writer.write_all(accepted.as_bytes())?;
+            writer.write_all(resolved.as_bytes())?;
         } else {
             let mut buf = Vec::new();
             file.read_to_end(&mut buf)?;
@@ -113,6 +121,14 @@ pub fn accept_tracked_changes(docx_bytes: &[u8]) -> Result<Vec<u8>> {
 
     writer.finish()?;
     Ok(out_buf)
+}
+
+/// Accept tracked changes in a DOCX produced by `apply_tracked_edit`.
+///
+/// This keeps inserted runs and removes deleted runs for the controlled
+/// `<w:ins>` / `<w:del>` shapes emitted by this crate.
+pub fn accept_tracked_changes(docx_bytes: &[u8]) -> Result<Vec<u8>> {
+    resolve_with(docx_bytes, accept_document_xml)
 }
 
 /// Locate `edit.find` in the raw XML text content and produce revision-marked XML.
@@ -368,6 +384,22 @@ fn accept_document_xml(xml: &str) -> String {
     let without_wrappers = strip_tag_wrappers(&without_deletions, "w:ins");
     // A part written before the writer was fixed still carries runs nested inside
     // an open `<w:t>`; dropping the wrapper tags alone does not un-nest them.
+    flatten_nested_text_nodes(&without_wrappers)
+}
+
+/// Rejecting every revision: keep the DELETED text, drop the INSERTED text.
+///
+/// The mirror of `accept_document_xml`, and the reason it exists: a redline a
+/// lawyer cannot reject is not a reviewable document. Before 2026-11-30 the crate
+/// could only accept, so `pacgate_redline_reject` had no server-side path and the
+/// review loop could not close.
+///
+/// The transforms are deliberately the same two operations swapped:
+///   accept:  remove `w:del` blocks   + unwrap `w:ins`
+///   reject:  remove `w:ins` blocks   + unwrap `w:del`
+fn reject_document_xml(xml: &str) -> String {
+    let without_insertions = remove_tag_blocks(xml, "w:ins");
+    let without_wrappers = strip_tag_wrappers(&without_insertions, "w:del");
     flatten_nested_text_nodes(&without_wrappers)
 }
 
@@ -1169,6 +1201,72 @@ mod tests {
             crate::parser::extract_text(&accepted).expect("read accepted"),
             revised,
             "accepting must yield the revised text exactly"
+        );
+    }
+
+    // ── reject: the other half of the contract ──────────────────────────────
+    //
+    // Before 2026-11-30 this crate could only ACCEPT. `pacgate_redline_reject`
+    // therefore had no server-side path, and the review loop could not close: a
+    // redline you cannot reject is not a reviewable document. These pin the
+    // mirror property.
+
+    #[test]
+    fn rejecting_every_revision_yields_the_base_text_exactly() {
+        let base = "The Supplier may terminate this Agreement at any time.";
+        let revised = "The Supplier may terminate this Agreement only for material breach.";
+        let docx = diff_documents(base, revised).expect("build");
+
+        let rejected = reject_tracked_changes(&docx).expect("reject");
+        assert_eq!(
+            crate::parser::extract_text(&rejected).expect("read rejected"),
+            base,
+            "rejecting must yield the base text exactly"
+        );
+    }
+
+    #[test]
+    fn accept_and_reject_disagree_on_the_changed_span() {
+        // Guards against reject being a copy of accept. If the two transforms were
+        // the same operation this test passes only by accident of the fixture, so
+        // the fixture is a single replacement whose two outcomes differ.
+        let base = "Payment is due within thirty days";
+        let revised = "Payment is due within sixty days";
+        let docx = diff_documents(base, revised).expect("build");
+
+        let accepted = crate::parser::extract_text(&accept_tracked_changes(&docx).expect("a"))
+            .expect("read accepted");
+        let rejected = crate::parser::extract_text(&reject_tracked_changes(&docx).expect("r"))
+            .expect("read rejected");
+
+        assert_eq!(accepted, revised);
+        assert_eq!(rejected, base);
+        assert_ne!(accepted, rejected, "accept and reject must not agree");
+    }
+
+    #[test]
+    fn rejecting_leaves_no_revision_markup_behind() {
+        // A rejected document goes to a client, so it must be a clean document:
+        // any surviving w:ins/w:del would open in Word still showing tracked
+        // changes that were supposedly resolved.
+        let docx = diff_documents("a b c", "a x c").expect("build");
+        let rejected = reject_tracked_changes(&docx).expect("reject");
+        let xml = document_xml(&rejected);
+        assert!(
+            !xml.contains("<w:ins ") && !xml.contains("<w:del "),
+            "reject left revision markup behind: {xml}"
+        );
+    }
+
+    #[test]
+    fn rejecting_an_unrevised_document_is_a_no_op() {
+        let text = "Payment is due within thirty days.";
+        let docx = diff_documents(text, text).expect("build");
+        let rejected = reject_tracked_changes(&docx).expect("reject");
+        assert_eq!(
+            crate::parser::extract_text(&rejected).expect("read"),
+            text,
+            "with no revisions, rejecting changes nothing"
         );
     }
 

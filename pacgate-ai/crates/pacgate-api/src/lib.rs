@@ -78,6 +78,19 @@ pub fn build_router(state: AppState) -> Router {
             "/api/documents/:id/redline/:other_id",
             get(documents::redline_documents),
         )
+        // Resolve a redline's tracked changes and return the resulting TEXT.
+        //
+        // Added 2026-11-30 because the render route alone could not close the
+        // review loop: `GET /download` serves the redacted TEXT for a docx-format
+        // document (the 2026-11-03 P0 fix), so `pacgate_redline_accept` received
+        // markdown and Docxodus reported "File contains corrupted data". Resolving
+        // server-side answers the question the caller actually has - "what does it
+        // say if I accept / reject?" - and stays text, so it cannot become a binary
+        // exit.
+        .route(
+            "/api/documents/:id/redline/:other_id/resolve/:mode",
+            post(documents::resolve_redline_documents),
+        )
         .route(
             "/api/documents/:id/extract",
             post(documents::extract_document_handler),

@@ -2375,6 +2375,62 @@ def _redline_unavailable(tool: str, exc: Exception) -> str:
     )
 
 
+def _resolve_via_server(
+    base_document_id: str, revised_document_id: str, mode: str
+) -> tuple[str, str] | None:
+    """Resolve a redline server-side and return `(text, note)`. None when absent.
+
+    WHY THE SERVER RESOLVES (measured 2026-11-30, live stack, matter 56b7550f)
+
+    This tool used to read the stored redline back through
+    `GET /api/documents/:id/download` and hand the bytes to Docxodus. For a
+    `docx`-format document that route serves the REDACTED TEXT by design (the
+    2026-11-03 P0 fix: a `sanitized` label must never serve original bytes).
+    Measured: the redline download returned `text/markdown`, 161 bytes, and
+    Docxodus reported "File contains corrupted data" - correctly, because it was
+    handed markdown where a zip was expected.
+
+    So the question "what does this say if I accept?" is answered where the
+    package already lives. `POST /api/documents/:id/redline/:other_id/resolve/:mode`
+    returns the resolved TEXT, which also keeps a package from crossing a boundary
+    it is not allowed to cross.
+
+    Returns None for a 404 (an older pacgate-api) so the caller falls back to the
+    in-process path rather than failing outright.
+    """
+    client = get_client()
+    try:
+        resp = client.post(
+            f"/api/documents/{base_document_id}/redline/{revised_document_id}/resolve/{mode}",
+            timeout=180.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - any transport failure means "fall back"
+        logger.info("server resolve unavailable (%s); falling back", type(exc).__name__)
+        return None
+
+    if resp.status_code == 404:
+        logger.info("server resolve route not present (404); falling back")
+        return None
+    if resp.status_code >= 400:
+        logger.info(
+            "server resolve refused (%s): %s; falling back",
+            resp.status_code,
+            resp.text[:200],
+        )
+        return None
+
+    try:
+        payload = resp.json()
+    except Exception:  # noqa: BLE001
+        logger.info("server resolve returned a non-JSON body; falling back")
+        return None
+    text = payload.get("text")
+    if not isinstance(text, str):
+        logger.info("server resolve returned no text; falling back")
+        return None
+    return text, f"resolved server-side ({mode}), {payload.get('chars', len(text))} chars"
+
+
 @mcp.tool()
 def pacgate_redline_compare(
     base_document_id: str,
@@ -2916,6 +2972,8 @@ def pacgate_redline_accept(
     version: int | None = None,
     upload_to_matter_id: str | None = None,
     filename: str | None = None,
+    base_document_id: str | None = None,
+    revised_document_id: str | None = None,
 ) -> str:
     """Resolve every tracked change in a redline in favour of the new text.
 
@@ -2934,6 +2992,30 @@ def pacgate_redline_accept(
         import redline as _redline  # noqa: PLC0415
     except ImportError as exc:  # pragma: no cover
         return _redline_unavailable("pacgate_redline_accept", exc)
+
+    # PREFER THE SERVER-SIDE RESOLVE. The in-process path below needs the stored
+    # .docx back through /download, which serves REDACTED TEXT for a docx-format
+    # document, so it cannot work for a redline this platform produced.
+    if base_document_id and revised_document_id:
+        server = _resolve_via_server(base_document_id, revised_document_id, "accept")
+        if server is not None:
+            text, note = server
+            summary: dict[str, Any] = {
+                "tool": "pacgate_redline_accept",
+                "available": True,
+                "ok": True,
+                "format": "text",
+                "text": text,
+                "chars": len(text),
+                "resolved_by": note,
+                "note": (
+                    "The accepted text, resolved from the tracked changes on the stored "
+                    "package. Returned as text: the platform does not release binary "
+                    "packages of sanitized documents, and the redline was built from "
+                    "already-redacted text, so nothing here was ever unreadable."
+                ),
+            }
+            return json.dumps(summary, ensure_ascii=False, indent=2)
 
     data = _read_document_bytes(redline_document_id, version)
 
@@ -2987,6 +3069,8 @@ def pacgate_redline_reject(
     version: int | None = None,
     upload_to_matter_id: str | None = None,
     filename: str | None = None,
+    base_document_id: str | None = None,
+    revised_document_id: str | None = None,
 ) -> str:
     """Resolve every tracked change in a redline back to the original text.
 
@@ -3004,6 +3088,27 @@ def pacgate_redline_reject(
         import redline as _redline  # noqa: PLC0415
     except ImportError as exc:  # pragma: no cover
         return _redline_unavailable("pacgate_redline_reject", exc)
+
+    # PREFER THE SERVER-SIDE RESOLVE; see the accept counterpart for the measured
+    # reason (a docx-format /download serves redacted text, not the package).
+    if base_document_id and revised_document_id:
+        server = _resolve_via_server(base_document_id, revised_document_id, "reject")
+        if server is not None:
+            text, note = server
+            summary: dict[str, Any] = {
+                "tool": "pacgate_redline_reject",
+                "available": True,
+                "ok": True,
+                "format": "text",
+                "text": text,
+                "chars": len(text),
+                "resolved_by": note,
+                "note": (
+                    "The base text, resolved by rejecting every tracked change on the "
+                    "stored package. Returned as text for the same reason as accept."
+                ),
+            }
+            return json.dumps(summary, ensure_ascii=False, indent=2)
 
     data = _read_document_bytes(redline_document_id, version)
 
