@@ -2780,12 +2780,38 @@ if (-not $Update) {
     # and reported 5 for a two-service file when this was first written.
     $qmComposeForCount = Join-Path $qmDir 'compose.qm.yaml'
     $qmExpected = if (Test-Path $qmComposeForCount) {
+        # Count only services a DEFAULT `up` starts. A profile-gated service
+        # (sandbox-view uses `profiles: ["view"]`) never starts without its
+        # profile, so counting it makes a healthy machine report NOT running:
+        # measured 2026-11-30, this derived 3 while 2 containers were up, and
+        # "[OK] qm is already running" could never print.
+        #
+        # The tracker is per-service: a `profiles:` line belongs to the service
+        # block it sits in, so it is remembered for the current service and reset
+        # when the next one starts. Checking "is there a profiles: anywhere in the
+        # file" would exclude everything and report 0.
         $inServices = $false; $n = 0
+        $currentHasProfile = $false
+        $currentIsService = $false
         foreach ($line in (Get-Content $qmComposeForCount)) {
             if ($line -match '^services:\s*$') { $inServices = $true; continue }
-            if ($line -match '^[a-zA-Z0-9_-]+:\s*$') { $inServices = $false }
-            elseif ($inServices -and $line -match '^  [a-zA-Z0-9_-]+:\s*$') { $n++ }
+            if ($line -match '^[a-zA-Z0-9_-]+:\s*$') {
+                # Leaving services (a top-level volumes:/networks: key).
+                if ($currentIsService -and -not $currentHasProfile) { $n++ }
+                $inServices = $false; $currentIsService = $false; $currentHasProfile = $false
+                continue
+            }
+            if (-not $inServices) { continue }
+            if ($line -match '^  ([a-zA-Z0-9_-]+):\s*$') {
+                # A new service begins; commit the previous one.
+                if ($currentIsService -and -not $currentHasProfile) { $n++ }
+                $currentIsService = $true; $currentHasProfile = $false
+                continue
+            }
+            if ($currentIsService -and $line -match '^\s+profiles:') { $currentHasProfile = $true }
         }
+        # The last service in the file has no following key to trigger the commit.
+        if ($currentIsService -and -not $currentHasProfile) { $n++ }
         $n
     } else { 0 }
     if ($qmExpected -le 0) { $qmExpected = 2 }

@@ -341,6 +341,33 @@ if ($viewBlock.Success) {
         'the viewer is profile-gated, so a default `up` does not add it' `
         'It is a convenience view, not part of the qm runtime contract.'
 }
+
+# The installer DERIVES its expected container count from this compose file, and
+# for a while that count included profile-gated services. Measured 2026-11-30: it
+# derived 3 while 2 containers were up, so a healthy machine printed
+# "NOT running (2 of 3 containers up)" and "[OK] qm is already running" could
+# never print. The prefix check above could not catch it - the viewer stayed out
+# of the `qm-pacgate-` name prefix, which is what that check asserts; the count
+# was inflated by the profile rule, not the name.
+#
+# So assert the COUNT itself, by running the installer's own block rather than
+# reimplementing it: a test that paraphrases the code under test agrees with its
+# own bugs.
+$installerText = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/client-bundle/install.ps1') -Raw
+$countBlock = [regex]::Match($installerText, '(?s)\$qmComposeForCount = Join-Path \$qmDir .compose\.qm\.yaml.*?\} else \{ 0 \}')
+Assert-True $countBlock.Success 'the installer''s expected-count block is extractable' `
+    'If the block is renamed this check silently stops covering it, so the extraction itself is asserted.'
+if ($countBlock.Success) {
+    $qmDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/qm-pacgate'
+    # The block ASSIGNS $qmExpected, so read the variable afterwards rather than
+    # the expression's return value (which is the `if` result, not the count).
+    $qmExpected = -1
+    try { Invoke-Expression $countBlock.Value } catch { $qmExpected = -1 }
+    Assert-True ($qmExpected -eq 2) `
+        "the derived expected count is 2 (services a default 'up' starts), got $qmExpected" `
+        ('Counting a profile-gated service makes a healthy machine report NOT running. ' +
+         'Current services that start by default: core, pg.')
+}
 Write-Output ''
 
 # 4. Host-port coupling: does the main stack still publish what qm expects?
