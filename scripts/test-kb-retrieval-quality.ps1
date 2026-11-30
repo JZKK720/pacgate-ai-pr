@@ -35,7 +35,11 @@ param(
     [string]$NginxUrl = 'http://localhost:8089',
     [string]$MatterId,
     [string]$CasesPath,
-    [int]$TopK = 5,
+    # Follows `DEFAULT_KB_SEARCH_TOP_K` in pacgate-api, so the gate measures what
+    # a client that passes no `top_k` actually receives. Measured 2026-11-30: the
+    # same build scores 20/22 here and 16/22 at top_k=5, so a stale default would
+    # under-report the product by four cases.
+    [int]$TopK = 20,
     # Print the derived cases instead of evaluating, so an operator can freeze
     # them into cases.json after reviewing them.
     [switch]$Derive
