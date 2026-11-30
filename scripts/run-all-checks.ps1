@@ -777,6 +777,19 @@ $liveStackGates = @(
     # reason names the switch. See
     # docs/superpowers/specs/2026-11-30-upstream-feature-adoption-design.md.
     'scripts/test-upstream-features.ps1'
+    # AGENT FILE CAPABILITY, registered 2026-11-30 the hard way. A guardrails
+    # change used `allowed_tools`, which the provider reads as "permit ONLY
+    # these", and silently disabled bash/write_file/read_file/present_files plus
+    # every MCP tool. The agent answered "I encountered a guardrail restriction
+    # that prevents me from using the `write_file` tool" - and EVERY gate here
+    # stayed green, because none of them drove a run that WRITES.
+    #
+    # A suite with no file-writing run cannot tell a working agent from a
+    # crippled one. This one asks the agent to write a nonce-named file and read
+    # its own content back, and fails on the refusal shapes (guardrail denial,
+    # "not in allowlist", BLOCKED:). Mutation-tested: reintroducing the allowlist
+    # makes it fail with the exact message seen in production.
+    'scripts/test-agent-file-capability.ps1'
     # AGENT -> MCP END TO END, registered 2026-10-31. smoke-full-stack.ps1 said so
     # itself: "agent->MCP invocation NOT exercised ... there is no committed
     # agent-run E2E". Every other MCP gate proves advertisement or argument
