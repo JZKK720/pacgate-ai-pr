@@ -1,35 +1,179 @@
 {
+  "_comment": [
+    "Frozen golden set for scripts/test-kb-retrieval-quality.ps1.",
+    "",
+    "WHY 22 CASES AND NOT 6. The first set had 6 cases but only 2 distinct queries",
+    "(one payment-date question three times, one amount question three times), and",
+    "the three date cases could not all pass at top_k=5 because no single document",
+    "in the matter carries more than one of those dates. A tuning decision was",
+    "being made on 2 questions. This set spans 15 distinct intents so a fusion or",
+    "ranking change has to hold up across question shapes, not one phrasing.",
+    "",
+    "expect  = a substring present verbatim in the corpus. Verified by direct SQL",
+    "          against the matter, never by what search returned - deriving cases",
+    "          from search output makes the eval agree with the thing it grades.",
+    "answer_chunks = how many chunks in the matter contain `expect`. This is the",
+    "          case's DIFFICULTY: an answer in 23 chunks is nearly unavoidable,",
+    "          an answer in 1 chunk is a real test. Read the score with this in",
+    "          hand - a high total is not a perfect system, it is a system that",
+    "          found at least one of up to 35 candidate chunks.",
+    "why     = the operator's note on what the case probes."
+  ],
   "matter_id": "4ddc5f64-4b80-4510-928b-a6038d486e2c",
   "cases": [
     {
+      "intent": "payment-date",
       "query": "约定的付款或履约时间是什么",
       "expect": "2026年11月20日",
-      "why": "date taken from a real chunk; REVIEW before freezing"
+      "answer_chunks": 2,
+      "why": "single date in a specific clause; the narrowest date case"
     },
     {
+      "intent": "payment-date",
       "query": "约定的付款或履约时间是什么",
       "expect": "2026年11月30日",
-      "why": "date taken from a real chunk; REVIEW before freezing"
+      "answer_chunks": 7,
+      "why": "second of three competing dates in the same matter"
     },
     {
+      "intent": "payment-date",
       "query": "约定的付款或履约时间是什么",
       "expect": "2026年12月31日",
-      "why": "date taken from a real chunk; REVIEW before freezing"
+      "answer_chunks": 7,
+      "why": "third competing date; was unreachable at top_k=5 before the candidate widening"
     },
     {
+      "intent": "contract-amount",
       "query": "合同价款是多少",
       "expect": "人民币壹佰万元整",
-      "why": "amount taken from a real chunk; REVIEW before freezing"
+      "answer_chunks": 7,
+      "why": "amount in the payment clause"
     },
     {
-      "query": "合同价款是多少",
-      "expect": "人民币捌佰万元整（¥8,000",
-      "why": "amount taken from a real chunk; REVIEW before freezing"
-    },
-    {
+      "intent": "contract-amount",
       "query": "合同价款是多少",
       "expect": "人民币贰佰万元整",
-      "why": "amount taken from a real chunk; REVIEW before freezing"
+      "answer_chunks": 7,
+      "why": "competing amount; the two amounts never share a document, so both cannot win one query"
+    },
+    {
+      "intent": "contract-amount",
+      "query": "合同价款是多少",
+      "expect": "人民币捌佰万元整",
+      "answer_chunks": 1,
+      "why": "hardest case in the set: exactly one chunk in the matter contains it"
+    },
+    {
+      "intent": "termination-compensation",
+      "query": "甲方单方解除合同要支付什么",
+      "expect": "合同总价款的百分之十",
+      "answer_chunks": 4,
+      "why": "structured multi-part clause with (a)/(b)/(c) sub-items"
+    },
+    {
+      "intent": "late-payment-penalty",
+      "query": "逾期付款的违约金如何计算",
+      "expect": "万分之五",
+      "answer_chunks": 13,
+      "why": "a rate, not a party or a date: different answer shape from every other case"
+    },
+    {
+      "intent": "data-security-measures",
+      "query": "乙方应采取哪些数据安全措施",
+      "expect": "传输加密",
+      "answer_chunks": 4,
+      "why": "enumerated obligation list"
+    },
+    {
+      "intent": "data-processing-agreement",
+      "query": "数据处理与个人信息保护的约定在哪份附件",
+      "expect": "数据处理与个人信息保护协议",
+      "answer_chunks": 10,
+      "why": "cross-reference to an annex by name"
+    },
+    {
+      "intent": "ip-ownership",
+      "query": "前景知识产权归谁所有",
+      "expect": "前景知识产权",
+      "answer_chunks": 8,
+      "why": "the query term is also the answer term; tests that a lexical match is not lost to cosine noise"
+    },
+    {
+      "intent": "ip-license-scope",
+      "query": "甲方获得什么范围的使用许可",
+      "expect": "不可撤销",
+      "answer_chunks": 9,
+      "why": "license adjectives: the answer is a qualifier, not a noun"
+    },
+    {
+      "intent": "acceptance-criteria",
+      "query": "验收标准和交付里程碑在哪里约定",
+      "expect": "交付里程碑",
+      "answer_chunks": 12,
+      "why": "annex-list answer"
+    },
+    {
+      "intent": "dispute-resolution",
+      "query": "争议如何解决",
+      "expect": "仲裁",
+      "answer_chunks": 8,
+      "why": "single-word dispositive answer, easy to bury under generic contract text"
+    },
+    {
+      "intent": "jurisdiction",
+      "query": "由哪个法院管辖",
+      "expect": "人民法院",
+      "answer_chunks": 3,
+      "why": "competing with arbitration in the same corpus"
+    },
+    {
+      "intent": "notice-delivery",
+      "query": "通知如何送达",
+      "expect": "送达",
+      "answer_chunks": 4,
+      "why": "procedural clause"
+    },
+    {
+      "intent": "invoice",
+      "query": "是否需要开具发票",
+      "expect": "发票",
+      "answer_chunks": 7,
+      "why": "short commercial obligation"
+    },
+    {
+      "intent": "warranty-period",
+      "query": "质保期多长",
+      "expect": "质保期",
+      "answer_chunks": 23,
+      "why": "highest-frequency answer in the set; a pass here proves little on its own"
+    },
+    {
+      "intent": "assignment-restriction",
+      "query": "合同能否整体转让",
+      "expect": "整体转让",
+      "answer_chunks": 6,
+      "why": "restriction with an exception carved out"
+    },
+    {
+      "intent": "force-majeure",
+      "query": "发生不可抗力如何处理",
+      "expect": "不可抗力",
+      "answer_chunks": 14,
+      "why": "boilerplate clause: tests whether boilerplate drowns a boilerplate answer"
+    },
+    {
+      "intent": "termination-notice-period",
+      "query": "单方解约需要提前多久通知",
+      "expect": "三十（30）日",
+      "answer_chunks": 14,
+      "why": "period expressed with full-width punctuation"
+    },
+    {
+      "intent": "severance-cost",
+      "query": "解约时乙方人员遣散费用谁承担",
+      "expect": "遣散费用",
+      "answer_chunks": 6,
+      "why": "cost-allocation clause nested inside the termination list"
     }
   ]
 }

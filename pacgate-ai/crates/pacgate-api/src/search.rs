@@ -30,6 +30,19 @@ pub struct SearchQueryParams {
     pub data_level: Option<String>,
 }
 
+/// How many chunks `GET /api/kb/search` returns when the caller does not ask.
+///
+/// Not 5. Measured 2026-11-30 on matter 4ddc5f64 with the v0.3.0 binary: at
+/// `top_k=5` the query `约定的付款或履约时间是什么` returned the document HEADER
+/// five times (top score 0.4219), while the 31-character clause that answers it
+/// scored 2.7497 and sat outside the fetched set. At 20 the answering clause is
+/// routinely inside the window.
+///
+/// The cost is prompt width, and it is bounded rather than open: `fuse_legs`
+/// applies `MAX_CONTEXT_CHARS` after ranking, so a wider default buys recall
+/// without letting the model's context grow without limit.
+pub const DEFAULT_KB_SEARCH_TOP_K: u32 = 20;
+
 /// Query parameters for the internal knowledge base search endpoint.
 #[derive(Debug, Deserialize)]
 pub struct KbSearchQueryParams {
@@ -37,7 +50,7 @@ pub struct KbSearchQueryParams {
     pub q: String,
     /// Matter ID (required) — KB search is always scoped to a matter
     pub matter_id: String,
-    /// Maximum results (default 5)
+    /// Maximum results (default 20; see `DEFAULT_KB_SEARCH_TOP_K`)
     pub top_k: Option<u32>,
     /// Optional jurisdiction filter (e.g., "ChinaMainland", "UnitedStates")
     pub jurisdiction: Option<String>,
@@ -250,7 +263,7 @@ pub async fn kb_search(
         .as_ref()
         .ok_or_else(|| ApiError::internal("RAG store not configured (requires Postgres)"))?;
 
-    let top_k = params.top_k.unwrap_or(5);
+    let top_k = params.top_k.unwrap_or(DEFAULT_KB_SEARCH_TOP_K);
 
     let results = rag_store
         .search(&tenant_id, &matter_id, &params.q, top_k, &filter)
@@ -365,6 +378,28 @@ pub async fn search_health(
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn kb_search_returns_enough_chunks_by_default() {
+        // WHY THIS EXISTS (measured 2026-11-30, live stack, matter 4ddc5f64).
+        //
+        // The default was 5. At top_k=5 the query
+        // `约定的付款或履约时间是什么` returned the same document header five
+        // times (top score 0.4219); the clause that answers it scored 2.7497
+        // and was not fetched at all. A default that makes the common question
+        // unanswerable is a defect in the default, not in the caller.
+        assert!(
+            DEFAULT_KB_SEARCH_TOP_K >= 20,
+            "the default must let the candidate window reach an answer that ranks \
+             outside the top 5, got {DEFAULT_KB_SEARCH_TOP_K}"
+        );
+        // And it must stay bounded: `MAX_CONTEXT_CHARS` caps prompt width, so a
+        // larger default trades recall against a ceiling rather than an open end.
+        assert!(
+            DEFAULT_KB_SEARCH_TOP_K <= 50,
+            "the default must stay a window, not a dump, got {DEFAULT_KB_SEARCH_TOP_K}"
+        );
+    }
 
     /// The handler body, so the assertions below read the code that runs rather
     /// than a restatement of it.

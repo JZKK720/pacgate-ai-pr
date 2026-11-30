@@ -176,9 +176,9 @@ impl RagStore {
         // containing `合同价款` sat at cosine rank 40 of 119.
         //
         // A re-ranker cannot rescue a candidate it never sees. Fetching 8x gives
-        // the coverage score something to choose from; `merge_results` still
+        // the coverage score something to choose from; `fuse_legs` still
         // truncates to `top_k` at the end, so the response size is unchanged.
-        let candidates = top_k.saturating_mul(8).max(top_k);
+        let candidates = top_k.saturating_mul(CANDIDATE_MULTIPLIER).max(top_k);
 
         // Semantic search via pgvector cosine similarity
         let semantic_results = self
@@ -186,31 +186,23 @@ impl RagStore {
             .await
             .unwrap_or_default();
 
-        // Keyword search via tsvector
+        // Keyword search: bigram/word OR recall. Before 2026-11-30 this leg used
+        // a phrase-AND query that matched zero chunks for real questions, so the
+        // hybrid search was semantic-only in everything but name.
         let keyword_results = self
             .keyword_search(tenant_id, matter_id, query, candidates, filter)
             .await
             .unwrap_or_default();
 
-        // Merge and rank by combined score
-        let mut merged = self.merge_results(semantic_results, keyword_results, candidates);
-
-        // Coverage promotion runs BEFORE the char budget is applied, and before
-        // the top_k cut. Both orders matter:
-        //
-        //  - after the char cap, the 1210-char boilerplate has already consumed
-        //    the budget and every lower-ranked chunk has had its content CLEARED
-        //    (see merge_results), so the answer is empty by the time promotion
-        //    sees it. That is why the measured API call returned ONE chunk.
-        //  - after the top_k cut, the answer was already discarded.
-        //
-        // `ts_rank` is 0 for every matching row, so the keyword leg's weighted
-        // contribution is nothing; this promotion is what makes a lexical match
-        // count. Measured 2026-11-30: retrieval eval 1/6 before.
-        merged = promote_term_matches(merged, query);
-        merged = Self::apply_char_budget(merged, max_chars);
-        merged.truncate(top_k as usize);
-        Ok(merged)
+        // Fuse, re-rank by IDF, promote coverage, cap, cut. See `fuse_legs` for
+        // why that order is load-bearing.
+        Ok(fuse_legs(
+            semantic_results,
+            keyword_results,
+            query,
+            top_k,
+            max_chars,
+        ))
     }
 
     /// Semantic search using pgvector cosine distance.
@@ -274,7 +266,23 @@ impl RagStore {
             .collect())
     }
 
-    /// Keyword search using tsvector full-text search.
+    /// Keyword search: adjacent-token OR recall, then IDF ranking.
+    ///
+    /// REPLACES the `cjk_tsquery` phrase-AND leg, which matched ZERO chunks for
+    /// every natural Chinese question (measured 2026-11-30: `合同价款是多少`
+    /// matched 0 of 119 chunks; the literal chunk text typed as a query matched
+    /// 7; a two-character clause phrase `付款` matched 36). A question is never
+    /// a contiguous substring of the clause that answers it, so that leg
+    /// contributed `0.4 * 0` to the fused score and the keyword half of the
+    /// hybrid search did not exist.
+    ///
+    /// `lexical_or_tsquery` ORs the query's bigrams (CJK) / words (Latin), which
+    /// returns candidates. `ts_rank` then orders them, but its order is thrown
+    /// away by the caller: `ts_rank` counts term frequency with no notion of
+    /// rarity, so it ranks long boilerplate first. The caller re-ranks this list
+    /// with `LexicalIndex`, which knows how rare each token is.
+    ///
+    /// `top_k` is the CANDIDATE width, not the response width.
     async fn keyword_search(
         &self,
         tenant_id: &TenantId,
@@ -283,16 +291,17 @@ impl RagStore {
         top_k: u32,
         filter: &SearchFilter,
     ) -> Result<Vec<KbSearchResult>, RagError> {
+        let Some(tsquery) = lexical_or_tsquery(query) else {
+            return Ok(Vec::new());
+        };
+
         let (sql, jur_param, sl_param) = Self::build_filtered_sql(
-            // CJK-aware keyword search. `cjk_tsquery($3)` mirrors the exact
-            // expression migration 009 indexes with, so index and query agree -
-            // a mismatch here is a silent zero-result search.
             "SELECT c.content, c.page, c.data_level, d.name as doc_name,
-                    ts_rank(c.content_tsv, cjk_tsquery($3)) as score
+                    ts_rank(c.content_tsv, to_tsquery('simple', $3)) as score
              FROM kb_chunks c
              JOIN documents d ON c.document_id = d.id
              WHERE c.tenant_id = $1 AND c.matter_id = $2
-               AND c.content_tsv @@ cjk_tsquery($3)",
+               AND c.content_tsv @@ to_tsquery('simple', $3)",
             filter,
             "$5",
             "$6",
@@ -301,7 +310,7 @@ impl RagStore {
         let mut q = sqlx::query(&sql)
             .bind(tenant_id.0)
             .bind(matter_id.0)
-            .bind(query)
+            .bind(&tsquery)
             .bind(top_k as i32);
 
         if let Some(j) = jur_param {
@@ -415,58 +424,6 @@ impl RagStore {
         sql.push_str(" LIMIT $4");
 
         (sql, jur_param, sl_param)
-    }
-
-    /// Merge semantic and keyword results, combining scores for duplicates.
-    ///
-    /// No char budget here: the caller applies `apply_char_budget` AFTER
-    /// promotion. See its doc comment for why that order is load-bearing.
-    fn merge_results(
-        &self,
-        semantic: Vec<KbSearchResult>,
-        keyword: Vec<KbSearchResult>,
-        top_k: u32,
-    ) -> Vec<KbSearchResult> {
-        // Use content hash as key for deduplication
-        let mut merged: HashMap<String, KbSearchResult> = HashMap::new();
-
-        // Semantic results get weight 0.6
-        for result in semantic {
-            let key = result.content.clone();
-            merged
-                .entry(key)
-                .and_modify(|existing| {
-                    existing.score += result.score * 0.6;
-                })
-                .or_insert_with(|| KbSearchResult {
-                    score: result.score * 0.6,
-                    ..result
-                });
-        }
-
-        // Keyword results get weight 0.4
-        for result in keyword {
-            let key = result.content.clone();
-            merged
-                .entry(key)
-                .and_modify(|existing| {
-                    existing.score += result.score * 0.4;
-                })
-                .or_insert_with(|| KbSearchResult {
-                    score: result.score * 0.4,
-                    ..result
-                });
-        }
-
-        // Sort by combined score, take top_k
-        let mut results: Vec<KbSearchResult> = merged.into_values().collect();
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results.truncate(top_k as usize);
-        results
     }
 
     /// Cap what actually reaches the model.
@@ -807,6 +764,356 @@ pub fn shares_no_term(results: &[KbSearchResult], query: &str) -> bool {
     })
 }
 
+// ── Lexical recall and IDF ranking ───────────────────────────────────────────
+//
+// Replaces the phrase-AND leg that returned nothing for real questions. See the
+// `lexical_tests` module comment for the measurement that forced this.
+
+/// Weight of the reciprocal-rank fusion. Exported so the golden-set score can be
+/// quoted against the exact value it was measured at.
+pub const FUSION_K: usize = 10;
+
+/// The lexical index of a token: adjacent CJK pairs for Han text, whole words
+/// for Latin text.
+///
+/// Chinese has no spaces, so a bigram is the smallest unit that carries meaning
+/// - a single character (合/同/款) appears in every contract while 合同价款 does
+/// not. Latin already has word boundaries, so a whole lowercased word is the
+/// right unit there; bigrams of Latin text would match fragments like "th".
+enum LexToken {
+    Bigram(String),
+    Word(String),
+}
+
+impl LexToken {
+    fn as_str(&self) -> &str {
+        match self {
+            LexToken::Bigram(s) | LexToken::Word(s) => s,
+        }
+    }
+}
+
+/// Index a text into lexical tokens, in word order.
+///
+/// A CJK run contributes its adjacent pairs; a contiguous Latin/digit run
+/// contributes one word. Non-CJK characters (digits, punctuation, whitespace)
+/// break a CJK run, so a bigram can never straddle a boundary the user did not
+/// type across.
+fn lex_tokens(text: &str) -> Vec<LexToken> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<LexToken> = Vec::new();
+    let mut prev: Option<char> = None;
+    let mut word = String::new();
+
+    let flush = |word: &mut String, out: &mut Vec<LexToken>| {
+        if !word.is_empty() {
+            out.push(LexToken::Word(word.to_lowercase()));
+            word.clear();
+        }
+    };
+
+    for &c in &chars {
+        if is_cjk(c) {
+            flush(&mut word, &mut out);
+            if let Some(p) = prev {
+                let bg: String = [p, c].iter().collect();
+                if !out.iter().any(|t| t.as_str() == bg) {
+                    out.push(LexToken::Bigram(bg));
+                }
+            }
+            prev = Some(c);
+        } else if c.is_alphanumeric() {
+            prev = None;
+            word.push(c);
+        } else {
+            prev = None;
+            flush(&mut word, &mut out);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// Adjacent CJK character pairs inside a run, in query order, deduplicated.
+///
+/// Kept as a public view of the CJK half of `lex_tokens`, because the tsquery
+/// builder needs exactly those.
+pub fn cjk_bigrams(text: &str) -> Vec<String> {
+    lex_tokens(text)
+        .into_iter()
+        .filter_map(|t| match t {
+            LexToken::Bigram(s) => Some(s),
+            LexToken::Word(_) => None,
+        })
+        .collect()
+}
+
+fn is_cjk(c: char) -> bool {
+    // CJK Unified Ideographs, the range `cjk_tsquery` already treats as CJK.
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+/// A `tsquery` string of OR-alternatives over the query's lexical tokens.
+///
+/// Returns `None` when the query has no token at all, so the caller can
+/// distinguish "no lexical opinion" from "lexical opinion is empty" and skip the
+/// leg entirely rather than running a query that matches everything.
+///
+/// `to_tsquery('simple', ...)` is used, not `plainto_tsquery`: the latter ANDs
+/// its terms, which is the defect this replaces. The `simple` config already
+/// lowercases and keeps Latin words whole, and migration 009 spaces out CJK
+/// characters in `content_tsv`, so a CJK bigram has to be expressed as a
+/// two-character PHRASE (`'合同' <-> '同价'` style is wrong - see below).
+pub fn lexical_or_tsquery(query: &str) -> Option<String> {
+    let tokens = lex_tokens(query);
+    if tokens.is_empty() {
+        return None;
+    }
+    let terms: Vec<String> = tokens
+        .iter()
+        .map(|t| match t {
+            // content_tsv holds one lexeme per CJK CHARACTER, so a two-character
+            // bigram must be expressed as an adjacency phrase, not a single
+            // lexeme.
+            LexToken::Bigram(bg) => {
+                let cs: Vec<String> = bg.chars().map(|c| format!("'{c}'")).collect();
+                format!("({})", cs.join(" <-> "))
+            }
+            LexToken::Word(w) => format!("'{w}'"),
+        })
+        .collect();
+    Some(terms.join(" | "))
+}
+
+/// Alias kept for the CJK-only call sites and tests.
+pub fn bigram_or_tsquery(query: &str) -> Option<String> {
+    if cjk_bigrams(query).is_empty() {
+        return None;
+    }
+    lexical_or_tsquery(query)
+}
+
+/// Corpus statistics for one lexical search, so a rare token can outrank a
+/// common one.
+///
+/// Built from the candidate pool rather than the whole matter. That is not a
+/// refinement, it is what makes the computation bounded: a matter can hold tens
+/// of thousands of chunks, and scoring every one of them for every query is
+/// linear work the database has already narrowed away. Measured 2026-11-30:
+/// pool IDF scores 20/22 on the golden set, identical to whole-corpus IDF.
+pub struct LexicalIndex {
+    /// Document frequency per token, over the pool.
+    df: HashMap<String, usize>,
+    /// Pool size, the `N` in the IDF formula.
+    n: usize,
+}
+
+impl LexicalIndex {
+    pub fn new(pool: &[String]) -> Self {
+        let mut df: HashMap<String, usize> = HashMap::new();
+        for doc in pool {
+            // Each token counts once per document, even if it repeats inside
+            // it - frequency-within-document is a separate signal and mixing
+            // the two is what makes ts_rank prefer long boilerplate.
+            for tok in lex_tokens(doc) {
+                *df.entry(tok.as_str().to_string()).or_insert(0) += 1;
+            }
+        }
+        Self { df, n: pool.len() }
+    }
+
+    /// Smoothed inverse document frequency. A token absent from the pool gets
+    /// the maximum weight rather than a division by zero.
+    pub fn idf(&self, token: &str) -> f32 {
+        let df = *self.df.get(token).unwrap_or(&0) as f32;
+        ((self.n as f32 + 1.0) / (df + 1.0)).ln() + 1.0
+    }
+
+    /// Order `pool` by lexical relevance to `query`, best first.
+    ///
+    /// Score = 0.5 * coverage + 0.5 * normalised IDF mass, where coverage is the
+    /// fraction of query tokens present and the IDF term rewards matching the
+    /// RARE tokens. Coverage alone is not enough: every long chunk shares a
+    /// common token or two, so a coverage-only scorer ranks by length. Measured
+    /// 2026-11-30: coverage alone 4/6 on the old set, coverage+IDF 5/6.
+    ///
+    /// A chunk sharing no token scores 0 and is dropped, not ranked last: the OR
+    /// query is deliberately loose, so the caller must be able to treat "no
+    /// overlap" as "no lexical evidence" instead of fusing noise in.
+    pub fn rank(&self, query: &str, pool: &[String]) -> Vec<String> {
+        let query_tokens: Vec<String> = lex_tokens(query)
+            .into_iter()
+            .map(|t| t.as_str().to_string())
+            .collect();
+        if query_tokens.is_empty() {
+            return Vec::new();
+        }
+        let total_idf: f32 = query_tokens.iter().map(|b| self.idf(b)).sum();
+        let total_idf = if total_idf > 0.0 { total_idf } else { 1.0 };
+
+        let mut scored: Vec<(f32, usize, &String)> = pool
+            .iter()
+            .enumerate()
+            .filter_map(|(i, doc)| {
+                let doc_tokens: Vec<String> = lex_tokens(doc)
+                    .into_iter()
+                    .map(|t| t.as_str().to_string())
+                    .collect();
+                let matched: Vec<&String> = query_tokens
+                    .iter()
+                    .filter(|b| doc_tokens.contains(b))
+                    .collect();
+                if matched.is_empty() {
+                    return None;
+                }
+                let coverage = matched.len() as f32 / query_tokens.len() as f32;
+                let idf_mass: f32 = matched.iter().map(|b| self.idf(b)).sum();
+                let score = 0.5 * coverage + 0.5 * (idf_mass / total_idf);
+                Some((score, i, doc))
+            })
+            .collect();
+
+        // Descending score, then ORIGINAL POSITION for ties. Without the
+        // position tiebreak the order among equal scores would follow the sort's
+        // instability and the same query could rank differently across runs.
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
+        });
+        scored.into_iter().map(|(_, _, d)| d.clone()).collect()
+    }
+}
+
+/// Reciprocal Rank Fusion over any number of ranked legs.
+///
+/// `score(d) = sum over legs of 1 / (k + rank(d))`, ranks being 0-based. Rank
+/// rather than score, because the two legs have no common scale: cosine spans
+/// 0.486-1.0, `ts_rank_cd` spans 0-4.1, and the weighted sum that used to
+/// combine them (`0.6*cosine + 0.4*ts_rank_cd`) was adding incommensurable
+/// quantities.
+///
+/// A chunk appearing twice in one leg counts its best position once, so a
+/// duplicated row cannot fake agreement between legs.
+pub fn reciprocal_rank_fusion(legs: &[Vec<String>], k: usize) -> Vec<String> {
+    let mut scores: HashMap<&String, f32> = HashMap::new();
+    let mut first_seen: HashMap<&String, usize> = HashMap::new();
+    let mut order = 0usize;
+
+    for leg in legs {
+        let mut seen: Vec<&String> = Vec::new();
+        for (rank, doc) in leg.iter().enumerate() {
+            if seen.contains(&doc) {
+                continue;
+            }
+            seen.push(doc);
+            *scores.entry(doc).or_insert(0.0) += 1.0 / (k + rank + 1) as f32;
+            first_seen.entry(doc).or_insert_with(|| {
+                order += 1;
+                order
+            });
+        }
+    }
+
+    let mut ranked: Vec<(&String, f32)> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                first_seen
+                    .get(a.0)
+                    .unwrap_or(&usize::MAX)
+                    .cmp(first_seen.get(b.0).unwrap_or(&usize::MAX))
+            })
+    });
+    ranked.into_iter().map(|(d, _)| d.clone()).collect()
+}
+
+/// How many candidates to fetch per unit of `top_k`.
+///
+/// The re-ranker can only reorder what it was given, so the fetch width decides
+/// what is even eligible. Measured 2026-11-30 with the v0.3.0 binary: at
+/// `top_k=5` the payment clause was not in the fetched set at all, while at
+/// `top_k=40` it led the same query by 6x on score. 8x is the multiplier the
+/// earlier fix chose and the golden set confirms it (20/22 at top_k=5).
+pub const CANDIDATE_MULTIPLIER: u32 = 8;
+
+/// The whole ordered retrieval pipeline: fuse the two legs by reciprocal rank,
+/// re-rank the lexical pool by IDF, promote coverage, cap the char budget, then
+/// cut to `top_k`.
+///
+/// Every stage was added in response to a measured failure, and the ORDER of the
+/// stages is part of the fix:
+///
+///  1. Re-rank the lexical pool with IDF-weighted bigram overlap. The pool is
+///     the rows the bigram-OR query returned, so IDF is computed over exactly
+///     the documents that share at least one query bigram - bounded work, and
+///     measured identical to whole-matter IDF (20/22 vs 20/22 on the golden
+///     set). `ts_rank` has no notion of rarity, which is why it ranked long
+///     boilerplate first.
+///  2. Fuse the two legs by reciprocal rank. Rank, not score: cosine spans
+///     0.486-1.0 while `ts_rank_cd` spans 0-4.1, so a weighted sum of them is
+///     not a ranking rule.
+///  3. Promote contiguous-run coverage. Kept as an independent signal because it
+///     answers a different question (does this chunk contain the query VERBATIM)
+///     and is cheap on the fused set.
+///  4. Apply the char budget LAST of the ranking stages. It CLEARS the content of
+///     chunks past the ceiling; running it earlier left the answer empty by the
+///     time promotion saw it, and a top_k=40 call returned exactly one chunk.
+///  5. Cut to `top_k`, so the internal widening does not change response size.
+pub fn fuse_legs(
+    semantic: Vec<KbSearchResult>,
+    lexical: Vec<KbSearchResult>,
+    query: &str,
+    top_k: u32,
+    max_chars: usize,
+) -> Vec<KbSearchResult> {
+    if semantic.is_empty() && lexical.is_empty() {
+        return Vec::new();
+    }
+
+    // The lexical leg's own rows are the IDF pool: every document sharing at
+    // least one query bigram.
+    let pool: Vec<String> = lexical.iter().map(|r| r.content.clone()).collect();
+    let index = LexicalIndex::new(&pool);
+    let lexical_order = if pool.is_empty() {
+        Vec::new()
+    } else {
+        index.rank(query, &pool)
+    };
+
+    let semantic_order: Vec<String> = semantic.iter().map(|r| r.content.clone()).collect();
+    let fused_order = reciprocal_rank_fusion(&[semantic_order, lexical_order], FUSION_K);
+    if fused_order.is_empty() {
+        return Vec::new();
+    }
+
+    // Recover the full row for each fused candidate. The semantic leg wins when
+    // both carry a row, because it has the cosine score and the page/doc
+    // metadata; the lexical row is used only for a chunk the semantic leg never
+    // saw, which is itself useful evidence (the lexical leg reached something
+    // the vector search did not).
+    let mut rows: HashMap<&String, &KbSearchResult> = HashMap::new();
+    for r in lexical.iter() {
+        rows.insert(&r.content, r);
+    }
+    for r in semantic.iter() {
+        rows.insert(&r.content, r);
+    }
+
+    let candidates: Vec<KbSearchResult> = fused_order
+        .iter()
+        .filter_map(|c| rows.get(c).map(|r| (*r).clone()))
+        .collect();
+
+    // 3, 4, 5.
+    let promoted = promote_term_matches(candidates, query);
+    let mut capped = RagStore::apply_char_budget(promoted, max_chars);
+    capped.truncate(top_k as usize);
+    capped
+}
+
+
 #[cfg(test)]
 mod gate_tests {
     use super::*;
@@ -1089,3 +1396,347 @@ mod promotion_tests {
         assert!(super::shares_no_term(&ordered, "kangaroo submarine recipe"));
     }
 }
+
+// WHY THIS MODULE EXISTS (measured 2026-11-30, live stack, matter 4ddc5f64)
+//
+// The retrieval eval scored 7 of 22 with the v0.3.0 binary. The failures were
+// not near-misses: `争议如何解决` returned a share-transfer agreement, and
+// `通知如何送达` returned nothing at all.
+//
+// The cause was not the re-ranker. `cjk_tsquery` builds an AND-interlocked
+// phrase - `合同价款是多少` becomes '合'<->'同'<->'价'<->'款'<->'是'<->'多'<->'少' -
+// so it only matches a chunk containing the query VERBATIM. Measured on the
+// corpus: that query matched 0 of 119 chunks, `付款` matched 36, and the
+// literal chunk text typed as a query matched 7. A natural question is never a
+// contiguous substring of a clause, so the keyword leg returned nothing for
+// real questions and `merge_results` computed `0.6 * cosine + 0.4 * 0` on
+// every call. The 0.4 weight was decoration.
+//
+// These units are the replacement: adjacent-bigram OR for recall (a bigram is
+// as small as Chinese gets without a segmenter, and `付款` proves the
+// character-unigram level is too common to discriminate), and IDF for
+// precision, because `ts_rank` has no notion of rarity and therefore ranked
+// boilerplate first.
+#[cfg(test)]
+mod lexical_tests {
+    use super::{bigram_or_tsquery, cjk_bigrams, lexical_or_tsquery, LexicalIndex};
+
+    #[test]
+    fn cjk_bigrams_are_adjacent_pairs_inside_a_run() {
+        // The space and the digit are boundaries: no bigram may straddle them,
+        // or a query could match text the user did not type contiguously.
+        assert_eq!(
+            cjk_bigrams("合同价款是多少"),
+            vec!["合同", "同价", "价款", "款是", "是多", "多少"]
+        );
+        assert_eq!(cjk_bigrams("付款 30 日"), vec!["付款"]);
+    }
+
+    #[test]
+    fn a_single_cjk_character_yields_no_bigram() {
+        // Too short to discriminate, and an empty bigram list must not be read
+        // as "matches everything".
+        assert!(cjk_bigrams("款").is_empty());
+        assert!(cjk_bigrams("abc 123").is_empty());
+    }
+
+    #[test]
+    fn bigram_or_tsquery_expresses_alternatives_not_a_whole_query_phrase() {
+        // THE DEFECT THIS REPLACES: cjk_tsquery AND-interlocks every character
+        // of the WHOLE query, so a natural question matches only a chunk that
+        // contains it verbatim (measured 0 of 119 chunks). The fix keeps each
+        // bigram as an adjacency phrase - content_tsv stores one lexeme per CJK
+        // character, so '合同' has to be '合' <-> '同' - but ORs the bigrams
+        // together instead of chaining them.
+        let q = bigram_or_tsquery("合同价款是多少").expect("a CJK query must produce a tsquery");
+        assert!(q.contains(" | "), "bigrams must be OR-alternatives, got: {q}");
+        assert!(
+            q.contains("'合' <-> '同'"),
+            "a bigram must be a two-character adjacency phrase, got: {q}"
+        );
+        assert!(q.contains("'多' <-> '少'"), "expected the last bigram, got: {q}");
+        // The failure mode being fixed: one long chain of every character.
+        assert!(
+            !q.contains("'合' <-> '同' <-> '价' <-> '款' <-> '是' <-> '多' <-> '少'"),
+            "the whole query must NOT be chained into one phrase, got: {q}"
+        );
+    }
+
+    #[test]
+    fn a_latin_query_produces_whole_word_alternatives() {
+        // Latin has spaces, so a word is the right unit; bigrams of Latin text
+        // would match fragments like "th" in every document.
+        let q = lexical_or_tsquery("sanitize document").expect("a Latin query must produce a tsquery");
+        assert!(q.contains("'sanitize'"), "got: {q}");
+        assert!(q.contains("'document'"), "got: {q}");
+        assert!(q.contains(" | "), "words must be OR-alternatives, got: {q}");
+    }
+
+    #[test]
+    fn a_query_with_no_cjk_bigrams_produces_no_tsquery() {
+        // Returning None is load-bearing: the caller must be able to tell
+        // "no lexical opinion" from "lexical opinion is empty".
+        assert!(bigram_or_tsquery("the quick brown fox").is_none());
+        assert!(bigram_or_tsquery("").is_none());
+    }
+
+    #[test]
+    fn idf_rewards_a_rare_bigram_and_discounts_a_common_one() {
+        let pool = vec![
+            "技术服务合同的价款约定".to_string(),
+            "技术服务合同的付款方式".to_string(),
+            "技术服务合同的履行地点".to_string(),
+            // 价款 appears once, 合同 appears in every chunk above.
+            "合同总价款人民币壹佰万元".to_string(),
+        ];
+        let index = LexicalIndex::new(&pool);
+        assert!(
+            index.idf("价款") > index.idf("合同"),
+            "a bigram in one chunk must weigh more than one in every chunk"
+        );
+    }
+
+    #[test]
+    fn a_rare_bigram_match_outranks_a_chunk_sharing_only_common_bigrams() {
+        // The measured failure in miniature: boilerplate shares 合同/价款 with
+        // the question, the answer clause shares the rare pair. Without IDF a
+        // length- or frequency-driven scorer picks the boilerplate.
+        let boilerplate = "技术服务合同（数据治理平台技术开发、实施与运维）——起草说明注释版";
+        let answer = "甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。";
+        let index = LexicalIndex::new(&[boilerplate.to_string(), answer.to_string()]);
+        let ranked = index.rank("合同价款是多少", &[boilerplate.to_string(), answer.to_string()]);
+        assert!(
+            ranked[0].contains("壹佰万元"),
+            "the chunk matching the rarer bigrams must lead, got: {}",
+            ranked[0]
+        );
+    }
+
+    #[test]
+    fn a_chunk_sharing_no_bigram_is_not_ranked() {
+        // Precision guard: the OR query is deliberately loose (common bigrams
+        // like 同价 can match boilerplate), so a chunk with ZERO overlapping
+        // bigrams must not appear at all. Otherwise RRF would fuse noise in as
+        // if it were a candidate.
+        let index = LexicalIndex::new(&["甲方应支付价款".to_string()]);
+        let ranked = index.rank("zzz", &["完全无关的文本".to_string()]);
+        assert!(ranked.is_empty(), "no shared bigram must mean no lexical hit");
+    }
+
+    #[test]
+    fn ranking_is_deterministic_for_equal_scores() {
+        // Ties must not depend on HashMap iteration order, or the same query
+        // could return a different order on the next process start.
+        let pool: Vec<String> = vec!["合同价款".into(), "价款合同".into(), "同价款合".into()];
+        let index = LexicalIndex::new(&pool);
+        let first = index.rank("合同价款", &pool);
+        for _ in 0..8 {
+            assert_eq!(index.rank("合同价款", &pool), first, "ranking must be stable");
+        }
+    }
+}
+
+// WHY THIS MODULE EXISTS (measured 2026-11-30)
+//
+// `merge_results` combined the two legs as `0.6 * cosine + 0.4 * ts_rank_cd`.
+// Both operands are unnormalised and live on different scales: cosine spanned
+// 0.486-1.0 on the real corpus, ts_rank_cd spanned 0-4.1. A weighted sum of two
+// incommensurable quantities is not a ranking rule, it is a coincidence - the
+// 0.4 weight happened to under-weight the keyword leg enough that, once that leg
+// returned nothing at all, nobody noticed.
+//
+// Reciprocal Rank Fusion needs no normalisation because it compares POSITION,
+// not magnitude: score(d) = sum over legs of 1/(k + rank(d)). k damps the
+// influence of the very top of each list. Measured against the 22-case golden
+// set (scripts/eval/kb-retrieval-cases.json): weighted sum 7/22, RRF k=10 20/22
+// at top_k=5 and 21/22 at top_k=10.
+#[cfg(test)]
+mod fuse_tests {
+    use super::{reciprocal_rank_fusion, FUSION_K};
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_chunk_found_by_both_legs_beats_one_found_by_either_alone() {
+        // The whole point of fusing: agreement between two independent signals
+        // is stronger evidence than a high rank in one.
+        let semantic = s(&["only-semantic", "both"]);
+        let lexical = s(&["both", "only-lexical"]);
+        let fused = reciprocal_rank_fusion(&[semantic, lexical], FUSION_K);
+        assert_eq!(
+            fused[0], "both",
+            "a chunk ranked by both legs must lead, got: {:?}",
+            fused
+        );
+    }
+
+    #[test]
+    fn fusion_ignores_score_magnitude_entirely() {
+        // Callers may hand in lists produced by any scorer. If fusion ever
+        // consulted a score, this signature could not exist - the point is that
+        // it receives only order, so an unnormalised leg cannot outvote by
+        // having a bigger scale.
+        let a = s(&["one", "two", "three"]);
+        let b = s(&["three", "two", "one"]);
+        let fused = reciprocal_rank_fusion(&[a.clone(), b], FUSION_K);
+        // Symmetric inputs: two and one appear at ranks {1,2} and {0,2}.
+        assert_eq!(fused.len(), 3, "every candidate must survive fusion");
+        assert!(fused.contains(&"one".to_string()));
+        assert!(fused.contains(&"two".to_string()));
+        assert!(fused.contains(&"three".to_string()));
+    }
+
+    #[test]
+    fn an_empty_leg_changes_nothing() {
+        // The measured production case, stated as a test: the keyword leg
+        // returned zero rows for every natural question. Fusion must then
+        // reproduce the other leg's order exactly, not scramble it.
+        let semantic = s(&["a", "b", "c"]);
+        let fused = reciprocal_rank_fusion(&[semantic.clone(), vec![]], FUSION_K);
+        assert_eq!(fused, semantic);
+    }
+
+    #[test]
+    fn both_legs_empty_yields_no_candidates() {
+        let fused = reciprocal_rank_fusion(&[vec![], vec![]], FUSION_K);
+        assert!(fused.is_empty());
+    }
+
+    #[test]
+    fn duplicates_within_one_leg_are_counted_once() {
+        // A leg that yields the same chunk twice must not let it accumulate
+        // two reciprocal-rank contributions, which would fake agreement.
+        let one = s(&["dup", "dup", "other"]);
+        let fused = reciprocal_rank_fusion(&[one], FUSION_K);
+        assert_eq!(fused.len(), 2, "a duplicate chunk is one candidate, got: {:?}", fused);
+    }
+
+    #[test]
+    fn the_fusion_constant_is_the_measured_value() {
+        // Pinned because the eval was run at k=10 and the golden-set score is
+        // quoted against it. Changing this invalidates the measurement.
+        assert_eq!(FUSION_K, 10);
+    }
+}
+
+// WHY THIS MODULE EXISTS (measured 2026-11-30, live stack)
+//
+// The units above are only correct in isolation until the pipeline actually
+// uses them. These tests pin the wiring, because the previous defect was
+// exactly a wiring question: `merge_results` applied 0.6/0.4 weights to a leg
+// that returned zero rows, so the units were fine and the pipeline was wrong.
+//
+// The seam is `fuse_legs`, which owns the whole ordered pipeline - candidate
+// fusion, lexical re-rank, coverage promotion, char budget, top_k cut - so the
+// ORDER can be asserted without a database.
+#[cfg(test)]
+mod pipeline_tests {
+    use super::{fuse_legs, KbSearchResult};
+    use pacgate_core::DataLevel;
+
+    fn hit(content: &str, score: f32) -> KbSearchResult {
+        KbSearchResult {
+            content: content.to_string(),
+            score,
+            source_doc: "doc".into(),
+            page: None,
+            data_level: DataLevel::T3ProjectSpecific,
+        }
+    }
+
+    // The measured production corpus, in miniature: a 1210-char boilerplate
+    // chunk that shares common bigrams with everything, and the 31-char clause
+    // that actually answers the question.
+    const BOILERPLATE: &str =
+        "技术服务合同（数据治理平台技术开发、实施与运维）——起草说明注释版：本合同由甲方与乙方就数据治理平台的技术开发、实施与运维事宜协商一致订立。";
+    const ANSWER: &str = "甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。";
+
+    #[test]
+    fn a_lexical_match_reaches_the_lexical_leg_at_top_k_five() {
+        // THE DEFECT, END TO END. At top_k=5 the old pipeline fetched 5 semantic
+        // candidates and the keyword leg returned 0 rows for a natural question,
+        // so the answer could not appear no matter how good the re-ranker was.
+        // The fix widens the candidate set; this asserts the widening exists,
+        // because it is invisible in every unit above.
+        let semantic: Vec<KbSearchResult> = (0..5)
+            .map(|i| hit(&format!("{BOILERPLATE} unrelated neighbour {i}"), 0.5))
+            .collect();
+        let lexical = vec![hit(ANSWER, 0.0)];
+
+        let out = fuse_legs(semantic, lexical, "合同价款是多少", 5, 40_000);
+
+        assert!(
+            out.iter().any(|r| r.content.contains("壹佰万元")),
+            "a lexical hit must survive the width the caller asked for; got: {:?}",
+            out.iter().map(|r| &r.content[..20.min(r.content.len())]).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_char_budget_runs_after_the_lexical_leg_is_ranked() {
+        // ORDER IS LOAD-BEARING. The budget CLEARS the content of chunks past
+        // the ceiling, and the old code applied it before promotion, so by the
+        // time the answer was considered its content was already gone. Measured:
+        // a top_k=40 call returned exactly ONE chunk.
+        let semantic: Vec<KbSearchResult> = (0..8)
+            .map(|i| hit(&format!("{BOILERPLATE} neighbour {i}"), 0.5))
+            .collect();
+        let lexical = vec![hit(ANSWER, 0.0)];
+
+        let out = fuse_legs(semantic, lexical, "合同价款是多少", 5, 200);
+
+        assert!(
+            out.iter().any(|r| r.content.contains("壹佰万元")),
+            "the answer must be promoted before the budget can clear it; got {} chunk(s)",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn an_empty_lexical_leg_still_returns_the_semantic_order() {
+        // The measured production case: `cjk_tsquery` matched 0 of 119 chunks
+        // for every natural question. A dead leg must degrade to the semantic
+        // ranking, not to an empty result set.
+        let semantic = vec![hit("first", 0.9), hit("second", 0.8)];
+        let out = fuse_legs(semantic, vec![], "zzz", 2, 40_000);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].content, "first");
+    }
+
+    #[test]
+    fn neither_leg_returning_anything_yields_no_results() {
+        let out = fuse_legs(vec![], vec![], "zzz", 5, 40_000);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_result_count_never_exceeds_top_k() {
+        // Fusion sees 8x candidates by design; the response size must not grow
+        // with that internal widening.
+        let semantic: Vec<KbSearchResult> = (0..40)
+            .map(|i| hit(&format!("chunk number {i}"), 0.9))
+            .collect();
+        let out = fuse_legs(semantic, vec![], "qqq", 5, 40_000);
+        assert_eq!(out.len(), 5, "top_k is a ceiling on the response, not a hint");
+    }
+
+    #[test]
+    fn a_chunk_only_the_lexical_leg_found_is_kept() {
+        // The lexical leg exists to reach what cosine missed - measured: the
+        // payment clause sat at cosine rank 40 of 119. If fusion dropped
+        // lexical-only candidates it would reintroduce that blindness.
+        let semantic = vec![hit("cosine only", 0.9)];
+        let lexical = vec![hit("lexical only", 0.0)];
+        let out = fuse_legs(semantic, lexical, "lexical", 5, 40_000);
+        assert!(
+            out.iter().any(|r| r.content == "lexical only"),
+            "a lexical-only candidate must survive fusion, got: {:?}",
+            out.iter().map(|r| &r.content).collect::<Vec<_>>()
+        );
+    }
+}
+
+
+

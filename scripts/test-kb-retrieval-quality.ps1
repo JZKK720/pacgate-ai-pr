@@ -167,8 +167,14 @@ foreach ($case in $frozen.cases) {
     $mk = if ($case.matter_id) { $case.matter_id } else { $MatterId }
     $results = Invoke-KbSearch $case.query $mk $token
     $hit = @($results | Where-Object { "$($_.content)" -like "*$($case.expect)*" })
+    # DIFFICULTY, not just pass/fail. An answer that exists in 23 chunks is
+    # nearly unavoidable; one that exists in a single chunk is a real test.
+    # A bare "22/22" reads as a perfect system when it may mean the returned
+    # window was wide enough to contain most of the corpus. Reporting the
+    # candidate count makes the score readable.
+    $difficulty = if ($null -ne $case.answer_chunks) { ", answer in $($case.answer_chunks) chunk(s)" } else { '' }
     if ($hit.Count -gt 0) {
-        Write-Host ("  [PASS] '{0}' -> {1} hit(s), expected text present" -f $case.query, $hit.Count) -ForegroundColor Green
+        Write-Host ("  [PASS] '{0}' -> {1} hit(s){2}" -f $case.query, $hit.Count, $difficulty) -ForegroundColor Green
         $pass++
     }
     else {
@@ -177,13 +183,13 @@ foreach ($case in $frozen.cases) {
         # retrieval regression forever.
         if ($results.Count -eq 0) {
             $unanswerable += $case
-            Write-Host ("  [MISS] '{0}' -> 0 results (expected '{1}')" -f $case.query, $case.expect) -ForegroundColor Yellow
+            Write-Host ("  [MISS] '{0}' -> 0 results (expected '{1}'{2})" -f $case.query, $case.expect, $difficulty) -ForegroundColor Yellow
         }
         else {
             $fail += $case
             $top = "$($results[0].content)"
             if ($top.Length -gt 90) { $top = $top.Substring(0, 90) }
-            Write-Host ("  [FAIL] '{0}' -> expected '{1}', got: {2}" -f $case.query, $case.expect, $top) -ForegroundColor Red
+            Write-Host ("  [FAIL] '{0}' -> expected '{1}'{2}, got: {3}" -f $case.query, $case.expect, $difficulty, $top) -ForegroundColor Red
         }
     }
 }
@@ -192,6 +198,13 @@ Write-Host ''
 $total = $frozen.cases.Count
 Write-Host ("  {0}/{1} answered, {2} returned nothing, {3} returned the wrong chunks" -f `
     $pass, $total, $unanswerable.Count, $fail.Count)
+# A hard-case score is the one worth quoting. Single-chunk answers can only be
+# found by ranking, not by a wide net, so they are reported separately.
+$hard = @($frozen.cases | Where-Object { $null -ne $_.answer_chunks -and $_.answer_chunks -le 3 })
+if ($hard.Count -gt 0) {
+    $hardPass = @($hard | Where-Object { $_.expect -and -not ($fail.expect -contains $_.expect) -and -not ($unanswerable.expect -contains $_.expect) }).Count
+    Write-Host ("  hard subset (answer in <=3 chunks): {0}/{1}" -f $hardPass, $hard.Count) -ForegroundColor DarkGray
+}
 
 if ($fail.Count -gt 0) {
     Write-Host "RESULT: $($fail.Count) case(s) returned unrelated chunks - retrieval quality regression" -ForegroundColor Red
