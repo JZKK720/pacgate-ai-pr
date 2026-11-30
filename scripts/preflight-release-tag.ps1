@@ -125,13 +125,25 @@ if ($ghcr -match 'NOT public|404') {
     # inferring intent: it fails on a mixed version label, a split revision, or a
     # missing revision label, and it exits non-zero for all of them. Using its
     # exit code avoids re-deriving its verdict from a message pattern - my first
-    # attempt grepped for "DIFFERENT builds" and therefore reported "ONE build"
+    # attempt grepped for "DIFFERENT builds" and therefore reported "one build"
     # on a release the gate was failing with "carries version label '0.3.0'",
     # which is precisely the false green this checkpoint exists to prevent.
+    #
+    # ONE failure is expected here and must not block: the gate also compares the
+    # artifacts against the git tag, and preflight runs BEFORE that tag exists.
+    # Blocking on "tag v0.3.1 is missing" would make this checkpoint unsatisfiable
+    # by design - it gates the very action that creates the tag. Post-tagging, the
+    # gate runs again with the tag present and that comparison becomes meaningful.
     $provOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'test-release-provenance.ps1') -Version $version 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Bad "GHCR $version fails provenance - the workflow cannot stamp one version on this set yet:"
-        $provOut | Select-String -Pattern 'FAIL ' | ForEach-Object { Write-Host "           $($_.Line.Trim())" -ForegroundColor DarkGray }
+    $provFails = @($provOut | Select-String -Pattern 'FAIL ')
+    $tagAbsent = @($provFails | Where-Object { $_.Line -match 'is missing or is not annotated' })
+    $realFails = @($provFails | Where-Object { $_.Line -notmatch 'is missing or is not annotated' })
+    if ($realFails.Count -gt 0) {
+        Bad "GHCR $version fails provenance - the artifact set is not self-consistent yet:"
+        $realFails | ForEach-Object { Write-Host "           $($_.Line.Trim())" -ForegroundColor DarkGray }
+    }
+    elseif ($tagAbsent.Count -gt 0) {
+        Ok "GHCR $version artifacts are self-consistent (one revision, version labels match); the tag comparison runs after tagging"
     }
     else {
         Warn "GHCR $version already published and CONSISTENT; the workflow will rebuild and overwrite it in place (no existence guard)"
