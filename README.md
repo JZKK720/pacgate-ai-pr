@@ -223,6 +223,29 @@ rejecting every revision yields the base.
 `scripts/run-all-checks.ps1` runs every gate in one pass (72 gates plus 30
 live-stack gates).
 
+### Retrieval quality is now measured, not assumed
+
+`scripts/test-kb-retrieval-quality.ps1` scores a frozen golden set
+(`scripts/eval/kb-retrieval-cases.json`, 22 cases across 18 intents) against a
+live `pacgate-api`. Each case records `answer_chunks`, how many chunks in the
+matter contain the expected text, so a bare total cannot be read as a quality
+claim: an answer present in 23 chunks is nearly unavoidable, one present in a
+single chunk is the real test. The script prints a `hard subset` line for the
+cases whose answer exists in three chunks or fewer.
+
+**Measured 2026-11-30, same corpus, same 22 cases, same `top_k=20`:**
+
+| build | score |
+| --- | --- |
+| `v0.3.0` (weighted-sum fusion, dead keyword leg) | 13/22 |
+| `0.3.1-retrieval` (bigram OR + IDF, RRF) | **20/22** |
+
+The two remaining failures are questions whose answering clause shares **no**
+bigram with the question. `约定的付款或履约时间是什么` is answered by
+`甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。` — it says 支付, not
+付款, and never says 约定, 履约 or 时间. No lexical ranker can bridge that, and
+the eval reports it honestly rather than hiding it behind a wider `top_k`.
+
 ## License
 
 Private repository. All Phase 1 deliverable copyright assigned to Pacgate. See `docs/PACGATE-AI-BUILD-PLAN-PHASE1.md` for commercial terms.
