@@ -467,6 +467,13 @@ services:
       # byte; scripts/test-adapter-mount-parity.ps1 enforces that. The package
       # copy is pacgate-adapters/python/pacgate_deerflow_adapter/virtual_path_interceptor.py.
       - ./patches/pacgate-adapter-virtual-path-interceptor.py:/app/adapters/pacgate_deerflow_adapter/virtual_path_interceptor.py:ro
+      # Extension package, on PYTHONPATH next to the adapters. Registered from
+      # the `plugins:` list in deer-flow-config.yaml; see
+      # deploy/extensions/pacgate-health/ for what it does (nothing but prove the
+      # extension platform loads and installs). Mounted rather than baked so the
+      # extension can be updated without an image rebuild, and read-only so the
+      # container cannot rewrite its own plugin code.
+      - ./extensions/pacgate_health:/app/adapters/pacgate_health:ro
       # Persist deer-flow's own SQLite state (threads/runs/admin account) across
       # container recreation. Without this, every `docker compose up -d` resets
       # the deer-flow admin account and chat history (first-boot each time).
@@ -706,6 +713,11 @@ services:
       - ./openviking:/app/.openviking
     environment:
       OPENVIKING_CONF_CONTENT: ${OPENVIKING_CONF_CONTENT}
+      # The Postgres account store (server.account_store in ov.conf) reads this
+      # through os.path.expandvars, so the credential never appears in a tracked
+      # config file. Required only while account_store.provider is postgres; inert
+      # if it reverts to file.
+      POSTGRES_PASSWORD: ${PACGATE_DB_PASSWORD}
     restart: unless-stopped
 
   nginx:
