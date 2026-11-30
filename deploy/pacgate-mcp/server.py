@@ -9,6 +9,26 @@ auth happens inside pacgate-api. The MCP server authenticates once at startup
 using `PACGATE_API_EMAIL`/`PACGATE_API_PASSWORD` (or `PACGATE_JWT_TOKEN`) and
 forwards a Bearer token on every call.
 
+Attested callers (qm)
+---------------------
+qm attests the principal behind each `callTool` with an `x-qm-actor` header plus
+an optional `x-qm-actor-aliases` JSON array of alternative ids for the same
+person. When that header is present this server acts as THAT principal instead of
+the shared service identity — otherwise an attorney-scoped sandbox would reach
+admin-only tools (e.g. `pacgate_reset_sanitization`) through an identity-laundering
+proxy, which is privilege escalation.
+
+Resolution is by credential: pacgate-api exposes no impersonation or token-minting
+route (verified live 2026-11-30 — `/api/auth/impersonate`, `/api/auth/token`,
+`/api/auth/act-as` all 404), so the only way to hold a token for a principal is to
+log in as it with its own password. Those passwords come from
+`PACGATE_MCP_ACTOR_CREDENTIALS`, a JSON object of `{"email": "password"}`. An actor
+with no provisioned credential is REFUSED — the call fails loudly. It never falls
+back to the service account: a silent fallback is the defect this exists to fix.
+
+A request with no actor header (deer-flow, stdio transports, tests) behaves
+exactly as before: the single service account.
+
 Exposed tools:
     pacgate_kb_search         — query the internal per-matter RAG store
                                (GET /api/kb/search?matter_id=&q=&top_k=&max_data_level=)
@@ -63,7 +83,8 @@ import base64
 import json
 import logging
 import os
-from typing import Any
+import threading
+from typing import Any, Sequence
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -94,32 +115,110 @@ mcp = FastMCP(
 )
 
 
-class PacgateApi:
-    """Minimal authenticated client for pacgate-api."""
+class ActorUnresolved(PermissionError):
+    """An attested caller could not be resolved to a pacgate principal.
 
-    def __init__(self) -> None:
+    Inherits PermissionError because the correct reading of "I do not know who this
+    is" is REFUSAL, not "act as the service account". Raising is the whole point: a
+    fallback to the admin identity is the privilege-escalation defect this
+    mechanism exists to prevent.
+    """
+
+
+class PacgateApi:
+    """Minimal authenticated client for pacgate-api.
+
+    `PacgateApi()` is the process-wide SERVICE identity
+    (`PACGATE_API_EMAIL`/`PACGATE_API_PASSWORD`, or `PACGATE_JWT_TOKEN`).
+    `PacgateApi.for_actor(...)` is a client authenticated as an attested caller.
+    Neither can silently become the other.
+    """
+
+    def __init__(self, *, actor: str | None = None) -> None:
         self.base_url = os.environ.get(
             "PACGATE_API_URL", "http://pacgate-api:8080"
         ).rstrip("/")
-        self.email = os.environ.get("PACGATE_API_EMAIL", "")
-        self.password = os.environ.get("PACGATE_API_PASSWORD", "")
-        self.jwt_token = os.environ.get("PACGATE_JWT_TOKEN", "")
+        self.actor = actor
+        if actor is None:
+            self.email = os.environ.get("PACGATE_API_EMAIL", "")
+            self.password = os.environ.get("PACGATE_API_PASSWORD", "")
+            self.jwt_token = os.environ.get("PACGATE_JWT_TOKEN", "")
+        else:
+            # An actor client holds its OWN principal's credential. It never
+            # inherits PACGATE_JWT_TOKEN (which is the service token) and never
+            # inherits the service email/password.
+            self.email, self.password = _actor_credential(actor)
+            self.jwt_token = ""
         self.timeout = float(os.environ.get("PACGATE_MCP_TIMEOUT", "60"))
         self._client = httpx.Client(timeout=self.timeout)
         if not self.jwt_token and self.email and self.password:
             self.jwt_token = self._login()
 
+    @classmethod
+    def for_actor(cls, actor: str, aliases: Sequence[str] = ()) -> PacgateApi:
+        """Return a client authenticated as the attested caller.
+
+        `aliases` are alternative ids for the SAME person (qm sends them as
+        `x-qm-actor-aliases`); they are tried in order after the primary id. The
+        cache is keyed on the primary id so a caller with aliases does not pay a
+        login per call.
+
+        Raises `ActorUnresolved` when no candidate resolves. It does not fall back
+        to the service account.
+        """
+        key = (actor or "").strip()
+        if not key:
+            raise ActorUnresolved("the attested caller id is empty")
+
+        with _actor_lock:
+            cached = _actor_clients.get(key)
+            if cached is not None:
+                return cached
+
+            candidates: list[str] = [key]
+            for alias in aliases:
+                candidate = str(alias or "").strip()
+                if candidate and candidate not in candidates:
+                    candidates.append(candidate)
+
+            failures: list[str] = []
+            for candidate in candidates:
+                try:
+                    client = cls(actor=candidate)
+                except ActorUnresolved as exc:
+                    failures.append(f"{candidate}: {exc}")
+                    continue
+                except Exception as exc:  # login rejected, network, bad response
+                    failures.append(f"{candidate}: {type(exc).__name__}: {exc}")
+                    continue
+
+                # First success wins; the cache entry is the caller's PRIMARY id so
+                # later calls for this caller skip resolution entirely.
+                _actor_clients[key] = client
+                return client
+
+        raise ActorUnresolved(
+            "refusing to act: the attested caller could not be resolved to a "
+            "pacgate principal, and this server will not fall back to the service "
+            "account. Attempted: " + "; ".join(failures)
+        )
+
     def _login(self) -> str:
+        token = self._login_for(self.email, self.password)
+        logger.info("Authenticated with pacgate-api as %s", self.email)
+        return token
+
+    def _login_for(self, email: str, password: str) -> str:
+        """Log in as one principal and return its bearer token."""
         resp = self._client.post(
             f"{self.base_url}/api/auth/login",
-            json={"email": self.email, "password": self.password},
+            json={"email": email, "password": password},
             headers={"Content-Type": "application/json"},
         )
         resp.raise_for_status()
         token = resp.json().get("token", "")
         if not token:
             raise ValueError("pacgate-api login did not return a token")
-        logger.info("Authenticated with pacgate-api")
         return token
 
     def _relogin(self) -> None:
@@ -247,12 +346,173 @@ class PacgateApi:
 # reachable; auth is refreshed on first tool call if needed.
 _client: PacgateApi | None = None
 
+# Actor clients, keyed by the caller's PRIMARY id. A token lives 24 h
+# (pacgate-api: `Duration::hours(24)`), so reusing it here is what keeps an
+# attested caller from paying a password login on every tool call; the 401-retry
+# in `_request` already re-logins when the cached token expires.
+#
+# Guarded by `_actor_lock` wherever it is read or written: a concurrent burst from
+# one caller must log in once, and a half-built client must never be cached.
+_actor_clients: dict[str, PacgateApi] = {}
+_actor_lock = threading.RLock()
+
+ACTOR_HEADER = "x-qm-actor"
+ACTOR_ALIASES_HEADER = "x-qm-actor-aliases"
+
+# JSON object mapping an attested caller id to that principal's pacgate-api
+# password, e.g. {"bridge@pacgate-law.com": "..."}. Deliberately an explicit
+# allow-list rather than "try the service password for every email": the actor
+# id arrives on a request header, so guessing would turn this server into an
+# oracle for which emails exist.
+ACTOR_CREDENTIALS_ENV = "PACGATE_MCP_ACTOR_CREDENTIALS"
+
+
+def _actor_credentials() -> dict[str, str]:
+    """Parse `PACGATE_MCP_ACTOR_CREDENTIALS`, tolerating a bad value at runtime.
+
+    Parsed per lookup rather than at import: the env is read once at startup in
+    the shipped container, but tests and operators can set it without a rebuild.
+    A malformed value resolves NO actor, which refuses calls instead of widening
+    access.
+    """
+    raw = os.environ.get(ACTOR_CREDENTIALS_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.error(
+            "%s is not valid JSON; no attested caller can be resolved",
+            ACTOR_CREDENTIALS_ENV,
+        )
+        return {}
+    if not isinstance(parsed, dict):
+        logger.error("%s must be a JSON object of email -> password", ACTOR_CREDENTIALS_ENV)
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if k and v}
+
+
+def _actor_credential(actor: str) -> tuple[str, str]:
+    """Return `(email, password)` for an attested caller, or refuse.
+
+    Case-insensitive on the email because pacgate-api lowercases addresses; an
+    actor id that differs only in case is the same principal.
+    """
+    wanted = actor.strip()
+    credentials = _actor_credentials()
+    if wanted in credentials:
+        return wanted, credentials[wanted]
+    lowered = wanted.lower()
+    for email, password in credentials.items():
+        if email.lower() == lowered:
+            return email, password
+    raise ActorUnresolved(
+        f"no pacgate-api credential is provisioned for {wanted!r} "
+        f"(set {ACTOR_CREDENTIALS_ENV}). Refusing rather than acting as the "
+        "service account."
+    )
+
+
+def _request_headers() -> Any | None:
+    """Headers of the current MCP request, or None outside a request.
+
+    `RequestContext.request` is a starlette Request carrying the inbound headers;
+    both actor helpers read from here so the two cannot diverge. Every failure
+    mode collapses to None deliberately - stdio transport, a direct function call
+    and the test harness all have no request, and that must be a normal state
+    (the service account) rather than an exception.
+    """
+    try:
+        context = mcp.get_context()
+        if context is None:
+            return None
+        request = context.request_context.request
+    except (ValueError, LookupError, AttributeError):
+        # `Context.request_context` raises ValueError outside a request;
+        # FastMCP.get_context may itself raise LookupError on some versions.
+        return None
+    return getattr(request, "headers", None)
+
+
+def current_actor() -> str | None:
+    """The attested caller for the current MCP request, or None.
+
+    qm sends `x-qm-actor` on every `callTool`; the request is reachable through
+    the FastMCP request context (`RequestContext.request` is a starlette Request
+    with `.headers`).
+
+    Returns None when there is no request context (stdio transport, a direct
+    function call, tests) and when the header is absent, so an ordinary
+    deer-flow call keeps its existing single-identity behaviour.
+
+    Raises `ActorUnresolved` when the header is PRESENT but blank: the caller
+    claimed an identity that cannot be honoured, and silently treating that as
+    "no actor" would hand it the service account.
+    """
+    headers = _request_headers()
+    if headers is None:
+        return None
+
+    value = headers.get(ACTOR_HEADER)
+    if value is None:
+        return None
+    actor = value.strip()
+    if not actor:
+        raise ActorUnresolved(
+            f"{ACTOR_HEADER} was sent but is empty; refusing rather than acting "
+            "as the service account."
+        )
+    return actor
+
+
+def current_actor_aliases() -> list[str]:
+    """Alternative ids for the current attested caller, in the order sent.
+
+    `x-qm-actor-aliases` is a JSON array. A malformed value yields no aliases
+    rather than failing the call: aliases only ever WIDEN resolution for an
+    actor that was already attested by the primary header, and a broken alias
+    list must not turn a legitimate call into an error.
+    """
+    headers = _request_headers()
+    if headers is None:
+        return []
+    raw = headers.get(ACTOR_ALIASES_HEADER)
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("%s is not valid JSON; ignoring aliases", ACTOR_ALIASES_HEADER)
+        return []
+    if isinstance(parsed, str):
+        return [parsed]
+    if not isinstance(parsed, list):
+        return []
+    return [str(item).strip() for item in parsed if str(item or "").strip()]
+
 
 def get_client() -> PacgateApi:
+    """The client a tool should use for THIS call.
+
+    Attested caller present -> a client authenticated as that principal.
+    No actor header        -> the process-wide service account (unchanged
+                              behaviour for deer-flow and every non-qm caller).
+
+    The ~29 tool handlers all call this, so routing identity here fixes them all
+    without touching a single call site.
+
+    An actor header that cannot be resolved raises `ActorUnresolved`. That is
+    deliberate and is the entire point of the mechanism: falling back to the
+    admin service account is exactly the identity laundering being fixed.
+    """
     global _client
-    if _client is None:
-        _client = PacgateApi()
-    return _client
+    actor = current_actor()
+    if actor is None:
+        with _actor_lock:
+            if _client is None:
+                _client = PacgateApi()
+            return _client
+    return PacgateApi.for_actor(actor, current_actor_aliases())
 
 
 def _handle_error(resp: httpx.Response) -> None:
