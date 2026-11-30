@@ -294,6 +294,46 @@ $v = Invoke-BatchesRoundTrip
 $s = Split-FeatureVerdict $v
 Add-FeatureResult 'subagent batches' $s.Status $s.Detail | Out-Null
 
+function Invoke-PluginRoundTrip {
+    $cfg = Get-DeerFlowConfig
+    if ($cfg -notmatch '(?m)^plugins:') { return 'FAIL no plugins list in config' }
+    # The `deerflow` console script in this image is the AGENT, not the extension
+    # CLI, so it must not be used to list extensions (measured: it answered as a
+    # chat prompt). What is observable is that the loader RESOLVES the entry point
+    # from config alone and CALLS install() exactly once. That is the whole
+    # contract, and it is stronger than an inventory string.
+    #
+    # `LoadedExtensions.plugins` is NOT the loaded-spec list (measured: empty after
+    # a successful load), so this asserts the install counter instead of a field
+    # whose meaning was a guess.
+    $probe = docker exec deer-flow /app/backend/.venv/bin/python -c @'
+import sys
+sys.path.insert(0, "/app/backend/packages/harness")
+sys.path.insert(0, "/app/backend")
+import pacgate_health
+from deerflow.extensions.loader import ExtensionSpec, load_extensions
+before = pacgate_health.install_count
+spec = ExtensionSpec(use="pacgate_health:install", name="pacgate-health", enabled=True, required=False)
+loaded, diags = load_extensions([spec])
+after = pacgate_health.install_count
+errs = [d for d in diags if getattr(d, "level", "") == "error"]
+print("installs=%d errors=%d" % (after - before, len(errs)))
+'@
+    $probe = ($probe -join "`n").Trim()
+    if ($probe -notmatch 'installs=1 ') {
+        return "FAIL the loader did not install the extension exactly once: $probe"
+    }
+    if ($probe -match 'errors=[1-9]') { return "FAIL the loader reported errors: $probe" }
+    # And prove the RUNNING gateway loaded it, which a fresh interpreter cannot show.
+    $ran = docker logs deer-flow 2>&1 | Select-String -Pattern 'Extensions loaded:.*pacgate' -CaseSensitive:$false
+    if (-not $ran) { return 'FAIL the running gateway never logged this extension as loaded' }
+    return 'PASS loader resolves the entry point, install ran exactly once, the gateway logged it loaded'
+}
+
+$v = Invoke-PluginRoundTrip
+$s = Split-FeatureVerdict $v
+Add-FeatureResult 'plugin platform' $s.Status $s.Detail | Out-Null
+
 # A gate that cannot fail proves nothing. Assert the harness can record FAIL,
 # then drop the probe so it does not count toward the verdict.
 Add-FeatureResult 'harness self-check' 'PASS' 'a result can be recorded'

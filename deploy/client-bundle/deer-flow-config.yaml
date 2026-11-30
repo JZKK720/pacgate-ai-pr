@@ -907,6 +907,23 @@ subagent_batches:
   default_max_running_items: 3
   max_attempts: 3
 
+# Extensions, loaded from `plugins:` at startup, in list order.
+#
+# Startup-only on purpose: importing a Python entry point is an operator-controlled
+# code-execution boundary, so it must not be reachable through the Gateway's
+# writable extensions_config.json. `required: false` means a load failure is
+# skipped with an attributed diagnostic rather than aborting the Gateway - the
+# right default for a health check, and the opposite of what a data-path plugin
+# would want.
+#
+# The package lives on PYTHONPATH at /app/adapters/pacgate_health (see the
+# pacgate-health mount in compose.prod.yaml), the same way the adapters ship.
+plugins:
+  - name: pacgate-health
+    use: "pacgate_health:install"
+    enabled: true
+    required: false
+
 # Pacgate: DEFER MCP tool loading to cut system-prompt size dramatically.
 # When tool_search is enabled, MCP tool schemas are NOT bound directly into the
 # model's context. Instead they are listed by NAME in <available-deferred-tools>

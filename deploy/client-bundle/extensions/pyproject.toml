@@ -1,0 +1,18 @@
+[project]
+name = "pacgate-health"
+version = "0.0.1"
+description = "Minimal extension that proves the deer-flow extension platform loads and installs a contribution."
+requires-python = ">=3.12"
+
+# deer-flow discovers extensions through this entry-point group. The name on the
+# left is the operator-facing name `deerflow extension list` shows; the value is
+# the `module:install` the loader resolves by dotted import.
+[project.entry-points."deerflow.extensions"]
+pacgate-health = "pacgate_health:install"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["pacgate_health*"]
