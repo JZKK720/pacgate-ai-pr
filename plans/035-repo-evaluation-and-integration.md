@@ -1,14 +1,25 @@
 # 035 — Ten-Repo Evaluation and Integration Plan (pacgate-ai e2e)
 
-Status: **PROPOSED (re-evaluated 2026-11-22)** · Scope: pacgate-ai bundle stack
-(deer-flow + qm + pacgate-mcp), **not** the VS Code agent host.
+Status: **ADJUDICATED 2026-11-22, released v0.2.36** · Scope: pacgate-ai bundle
+stack (deer-flow + qm + pacgate-mcp), **not** the VS Code agent host.
+
+> **Reading this file today.** The sections below are the evaluation *as argued*
+> on 2026-11-22, when Univer `engine-formula` was still listed as "worth
+> adopting". The verdicts that actually shipped are in
+> [`plans/README.md`](README.md#L129) and supersede the reasoning here: of ten
+> candidate repos, exactly **one** was adopted (`docx-scalpel` for redline).
+> Univer - both as editor **and** as `engine-formula` - is **REJECTED** there,
+> because OfficeCLI already computes `SORT`/`XLOOKUP`/`LET`/`CONCATENATE`/`TEXT`/
+> `SUMIF` including CJK, so there was no gap to fill. Do not read the
+> "overturned conclusions" paragraph below as the current decision.
 
 This document was revised after the user pushed back on four points: (1) Univer
 is more than redline, (2) re-consider DataFlow-WebUI / AG-UI / OpenIntelligentUI
 plus UI-animation repos, (3) billion-context had no implementation verdict, and
 (4) qm's `pi` is model-wired to Ollama so should be re-examined. All four are
-answered below, and **two of the answers overturned earlier conclusions**: Univer
-`engine-formula` is worth adopting, and DOCX redlines are a **solved problem** —
+answered below. At this stage **two of the answers overturned earlier
+conclusions**: Univer `engine-formula` was thought worth adopting (later
+reversed - see the note above), and DOCX redlines are a **solved problem** —
 not via Univer, and not via hand-rolled OOXML, but via `docx-scalpel`
 (Docxodus), whose CJK accept/reject contract was proven exactly on this machine.
 
