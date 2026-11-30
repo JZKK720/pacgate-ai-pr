@@ -15,6 +15,7 @@ Set-Location (Split-Path -Parent $PSScriptRoot)
 $fail = 0
 function Ok($m)   { Write-Host "  [ok]   $m" -ForegroundColor Green }
 function Bad($m)  { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:fail++ }
+function Warn($m) { Write-Host "  [warn] $m" -ForegroundColor Yellow }
 
 # 0. Resolve the version being released, from the single source of truth.
 $cargoLine = (Select-String -Path 'pacgate-ai/Cargo.toml' -Pattern '^version\s*=' | Select-Object -First 1).Line
@@ -97,13 +98,44 @@ if ($lt) {
 # in fact unpublished. Same defect the tag check above was already fixed for.
 # Now: an unreadable answer is reported as UNVERIFIED and stops the release
 # without claiming the images exist.
+#
+# HOWEVER, "already published" is NOT by itself a reason to refuse the tag, and
+# 2026-12-01 proved it. The workflow pushes `:${tag}` with no existence guard, so
+# it REBUILDS AND OVERWRITES that tag from a single github.sha. A tag that is
+# already populated is therefore not a duplicate-release risk - it is the state
+# the workflow resolves.
+#
+# What the check exists to catch is a version that would publish WITHOUT being
+# rebuilt, i.e. a release whose artifacts nobody regenerated. The distinguishing
+# fact is whether the published images agree on one revision. If they do, the
+# release is consistent and re-tagging is a no-op or a safe overwrite. If they do
+# not, the pins are pointing at a mixture and tagging would stamp one version on
+# several different builds - which is exactly what
+# scripts/test-release-provenance.ps1 refuses, and it does so from the artifacts
+# themselves rather than from a guess about intent.
 $ghcr = python scripts/check-ghcr-anon.py $version 2>&1 | Select-Object -Last 1
 if ($ghcr -match 'NOT public|404') {
     Ok "GHCR $version not published yet ($($ghcr.Trim()))"
 } elseif ($ghcr -match 'UNKNOWN|transport error|no token') {
     Bad "GHCR $version publication state UNVERIFIED (network): $($ghcr.Trim())"
 } else {
-    Bad "GHCR $version already has images: $ghcr"
+    # Published. The question is not "does it exist" but "is it CONSISTENT".
+    #
+    # Delegate to the gate that reads the artifacts themselves rather than
+    # inferring intent: it fails on a mixed version label, a split revision, or a
+    # missing revision label, and it exits non-zero for all of them. Using its
+    # exit code avoids re-deriving its verdict from a message pattern - my first
+    # attempt grepped for "DIFFERENT builds" and therefore reported "ONE build"
+    # on a release the gate was failing with "carries version label '0.3.0'",
+    # which is precisely the false green this checkpoint exists to prevent.
+    $provOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'test-release-provenance.ps1') -Version $version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Bad "GHCR $version fails provenance - the workflow cannot stamp one version on this set yet:"
+        $provOut | Select-String -Pattern 'FAIL ' | ForEach-Object { Write-Host "           $($_.Line.Trim())" -ForegroundColor DarkGray }
+    }
+    else {
+        Warn "GHCR $version already published and CONSISTENT; the workflow will rebuild and overwrite it in place (no existence guard)"
+    }
 }
 
 # 7. the workflow must still trigger on THIS release's tag pattern
