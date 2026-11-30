@@ -193,6 +193,29 @@ cd pacgate-adapters/typescript
 npm test
 ```
 
+### End-to-end journeys against a running stack
+
+Two commands worth knowing, because "the unit gates pass" is not "the product
+works":
+
+```powershell
+pwsh -File scripts/test-legal-journey.ps1        # matter -> upload -> OCR -> sanitize
+                                                 #   -> review gate -> search -> deer-flow
+                                                 #   -> qm -> OpenViking recall
+pwsh -File scripts/test-review-loop-journey.ps1  # convert -> clause triage (laya)
+                                                 #   -> redline -> resolve
+```
+
+Both are live-stack gates and both exit **2 (CANNOT CHECK)** rather than 1 when
+the stack or credentials are absent, so a machine without a deployment is not a
+false red. `test-review-loop-journey` prints any step it could not exercise under
+"not exercised" — the redline resolve step is one today, and
+`deploy/defects/DEFECT-word-redline-unreachable.md` says why rather than leaving
+it as a blank.
+
+`scripts/run-all-checks.ps1` runs every gate in one pass (71 gates plus 28
+live-stack gates).
+
 ## License
 
 Private repository. All Phase 1 deliverable copyright assigned to Pacgate. See `docs/PACGATE-AI-BUILD-PLAN-PHASE1.md` for commercial terms.

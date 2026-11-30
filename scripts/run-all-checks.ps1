@@ -736,6 +736,22 @@ $liveStackGates = @(
     # absent, exit 1 only on a real broken step. It names the first failing step
     # rather than collecting them, because once step N fails the rest is noise.
     'scripts/test-legal-journey.ps1'
+    # REVIEW LOOP, registered 2026-11-30. The gap test-legal-journey.ps1 leaves:
+    # convert, clause triage, redline and resolve were each unit-gated but never
+    # walked as one loop by any single command.
+    #
+    # It is a LIVE gate and it is deliberately HONEST about two boundaries it
+    # measured rather than assumed:
+    #   - the redline comes back in 'text' mode even from two real .docx uploads,
+    #     because pacgate-api never releases the original package for a sanitized
+    #     document and no route sets the "never" decision that would;
+    #   - therefore there is no Word redline for accept/reject to resolve, and the
+    #     script asserts the REFUSAL SHAPE and names the skip instead of printing a
+    #     green line for a step that did not run.
+    # Exit 2 when the stack, credentials or pacgate-mcp are absent; exit 1 only on a
+    # real broken step. -RequireLaya turns a missing laya into a failure for
+    # deployments that opted in.
+    'scripts/test-review-loop-journey.ps1'
     # AGENT -> MCP END TO END, registered 2026-10-31. smoke-full-stack.ps1 said so
     # itself: "agent->MCP invocation NOT exercised ... there is no committed
     # agent-run E2E". Every other MCP gate proves advertisement or argument

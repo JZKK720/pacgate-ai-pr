@@ -33,11 +33,16 @@ by anything live were moved to [`../archive/`](../archive/).
 | [DEFECT-summarization-recovery](DEFECT-summarization-recovery.md) | - | Fixed in `deer-flow-summarization-recovery.py` |
 | [DEFECT-summarization-treadmill](DEFECT-summarization-treadmill.md) | HIGH | Fixed in `deer-flow-config.yaml` |
 | [DEFECT-workflow-mount-wrong-service](DEFECT-workflow-mount-wrong-service.md) | - | Resolved 2026-09-22/23 |
+| [DEFECT-word-redline-unreachable](DEFECT-word-redline-unreachable.md) | MEDIUM | **Open** - by design of the egress gate |
 
-Two records are deliberately still open, and neither is a release blocker:
+Three records are deliberately still open, and none is a release blocker:
 `DEFECT-incomplete-extraction-500` documents a knowingly-deferred client-visible
-status-code change, and `DEFECT-ps51-argumentlist-null` covers a gate that cannot
-run under Windows PowerShell 5.1.
+status-code change, `DEFECT-ps51-argumentlist-null` covers a gate that cannot run
+under Windows PowerShell 5.1, and `DEFECT-word-redline-unreachable` records a
+capability the egress gate deliberately withholds — a Word redline needs the
+original `.docx` package, which a sanitized document never releases. The last one
+is a policy question (who may mark a document `never`), not a defect to patch in
+passing.
 
 ## Why this directory exists
 
