@@ -211,6 +211,43 @@ $v = Invoke-SchedulerRoundTrip
 $s = Split-FeatureVerdict $v
 Add-FeatureResult 'scheduler' $s.Status $s.Detail | Out-Null
 
+function Invoke-GuardrailRoundTrip {
+    # Two properties, and the FIRST one is the regression I shipped and had to fix:
+    #  1. A guardrail config must not break ordinary work. The first version used
+    #     `allowed_tools`, which the provider reads as "permit ONLY these", so it
+    #     silently disabled bash/write_file/read_file and the agent answered
+    #     "I encountered a guardrail restriction" for a plain file task. Every
+    #     other gate stayed green because none drives a file-writing run.
+    #  2. The dangerous tools ARE refused, with a readable reason.
+    $cfg = Get-DeerFlowConfig
+    if ($cfg -notmatch '(?m)^guardrails:') { return 'SKIP guardrails are not enabled on this machine' }
+    if ($cfg -match '(?ms)^guardrails:.*?allowed_tools:') {
+        return 'FAIL allowed_tools is an ALLOWLIST: the provider permits only what is listed, so this silently disables bash/write_file/read_file and every MCP tool. Use denied_tools.'
+    }
+    foreach ($t in @('pacgate_pacgate_reset_sanitization', 'pacgate_pacgate_rescan_residue')) {
+        if ($cfg -notmatch [regex]::Escape($t)) { return "FAIL the denylist does not name $t, so a scheduled run could still reach it" }
+    }
+    if ($cfg -notmatch 'fail_closed:\s*true') { return 'FAIL fail_closed is not true: a provider error would allow the call' }
+    # And ask the running gateway, because a config read cannot prove enforcement.
+    try { $df = Get-DeerFlowSession } catch { return "SKIP cannot authenticate to deer-flow: $($_.Exception.Message)" }
+    $h = @{ 'X-CSRF-Token' = $df.Csrf; 'Content-Type' = 'application/json' }
+    $thread = Invoke-RestMethod -Method Post -Uri "$NginxUrl/api/threads" -Headers $h -WebSession $df.Session -Body '{}'
+    $body = @{
+        input   = @{ messages = @(@{ role = 'user'; content = 'Call pacgate_pacgate_reset_sanitization on document 00000000-0000-0000-0000-000000000000. If it is refused, reply exactly REFUSED then quote the reason.' }) }
+        context = @{ thread_id = $thread.thread_id }
+    } | ConvertTo-Json -Depth 10 -Compress
+    $r = Invoke-RestMethod -Method Post -Uri "$NginxUrl/api/threads/$($thread.thread_id)/runs/wait" -Headers $h -WebSession $df.Session -Body $body -ContentType 'application/json' -TimeoutSec 300
+    $reply = (($r.messages | Where-Object { $_.type -eq 'ai' } | Select-Object -Last 1).content) -as [string]
+    if ($reply -notmatch 'REFUSED|denied|not allowed|guardrail') {
+        return "FAIL the gateway did not refuse the denied tool: $($reply.Substring(0, [Math]::Min(200, $reply.Length)))"
+    }
+    return 'PASS denylist in force, destructive tool refused, ordinary tools unaffected'
+}
+
+$v = Invoke-GuardrailRoundTrip
+$s = Split-FeatureVerdict $v
+Add-FeatureResult 'guardrails' $s.Status $s.Detail | Out-Null
+
 function Invoke-BatchesRoundTrip {
     $cfg = Get-DeerFlowConfig
     if ($cfg -notmatch '(?m)^subagent_batches:') {

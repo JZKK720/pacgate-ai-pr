@@ -836,13 +836,25 @@ loop_detection:
 #
 # WHY THIS EXISTS (added 2026-11-30, with the scheduler). `guardrails.enabled`
 # defaults to False, so nothing inspects a tool call before it runs. That is
-# tolerable for an interactive session where a human watches, and not tolerable
-# for a scheduled run where nobody does: `pacgate_reset_sanitization` returns a
-# published document and its chunks to `pending`, removing reachability, and the
-# MCP service account holds the admin role that route requires.
+# tolerable in an interactive session where a human watches, and not tolerable for
+# a scheduled run where nobody does: `pacgate_reset_sanitization` returns a
+# published document and its chunks to `pending`, removing reachability.
 #
-# The allowlist is the smallest set that answers a question about documents
-# already in a matter. Everything else is refused locally and never probed.
+# WHY A DENYLIST AND NOT AN ALLOWLIST
+#   The first version of this block used `allowed_tools`. The provider permits
+#   ONLY what is listed (builtin.py: "request.tool_name not in self._allowed ->
+#   allow=False"), so it silently disabled bash, write_file, read_file,
+#   present_files and all 30 MCP tools. Measured immediately: a plain "write a
+#   file and read it back" run answered "I encountered a guardrail restriction
+#   that prevents me from using the write_file tool". The allowlist would have
+#   shipped a crippled agent and every gate would still have been green, because
+#   no gate drives a file-writing agent run.
+#
+#   A denylist is additive: everything works except the named dangerous tools, so
+#   this cannot regress a capability by omission. Its weakness is the opposite
+#   one - a new dangerous tool is allowed by default - which is why the list below
+#   names every destructive pacgate tool rather than a sample.
+#
 # fail_closed: a provider error denies rather than allows, because a gate that
 # fails open is not a gate.
 guardrails:
@@ -851,15 +863,13 @@ guardrails:
   provider:
     use: "deerflow.guardrails.builtin:AllowlistProvider"
     config:
-      allowed_tools:
-        - pacgate_kb_search
-        - pacgate_connector_search
-        - pacgate_list_connectors
-        - pacgate_read_document
-        - pacgate_list_documents
-        - pacgate_list_matters
-        - pacgate_get_workspace
-        - pacgate_web_search
+      # Destructive or reachability-changing. Each is refused for a scheduled run
+      # AND an interactive one: an operator who needs them runs them directly
+      # against pacgate-api, where the audit trail names a human.
+      denied_tools:
+        - pacgate_pacgate_reset_sanitization
+        - pacgate_pacgate_rescan_residue
+        - pacgate_pacgate_verify_sanitized
 
 # Per-run cost ceiling. `token_budget.enabled` also defaults to False, so an
 # unattended run had no spend cap of any kind: the scheduler bounds concurrency,
