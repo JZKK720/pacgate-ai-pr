@@ -1,0 +1,35 @@
+{
+  "matter_id": "4ddc5f64-4b80-4510-928b-a6038d486e2c",
+  "cases": [
+    {
+      "query": "约定的付款或履约时间是什么",
+      "expect": "2026年11月20日",
+      "why": "date taken from a real chunk; REVIEW before freezing"
+    },
+    {
+      "query": "约定的付款或履约时间是什么",
+      "expect": "2026年11月30日",
+      "why": "date taken from a real chunk; REVIEW before freezing"
+    },
+    {
+      "query": "约定的付款或履约时间是什么",
+      "expect": "2026年12月31日",
+      "why": "date taken from a real chunk; REVIEW before freezing"
+    },
+    {
+      "query": "合同价款是多少",
+      "expect": "人民币壹佰万元整",
+      "why": "amount taken from a real chunk; REVIEW before freezing"
+    },
+    {
+      "query": "合同价款是多少",
+      "expect": "人民币捌佰万元整（¥8,000",
+      "why": "amount taken from a real chunk; REVIEW before freezing"
+    },
+    {
+      "query": "合同价款是多少",
+      "expect": "人民币贰佰万元整",
+      "why": "amount taken from a real chunk; REVIEW before freezing"
+    }
+  ]
+}

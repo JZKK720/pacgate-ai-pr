@@ -992,6 +992,22 @@ $liveStackGates = @(
 
 
 $measurements = @(
+    # RETRIEVAL QUALITY, registered 2026-11-30. The bundle review calls this "the
+    # weakest link in the plan": every other gate proves plumbing, and none asked
+    # whether the chunk that came back is the chunk that answers the question. So
+    # a retrieval change had no way to be judged and a regression no way to be
+    # caught.
+    #
+    # It lives in MEASUREMENTS, not $gates, on purpose: it reports a quality
+    # score, and a score is a baseline to compare against, not a pass/fail line
+    # that should block a build. Its FIRST baseline is 1/6 - which is the point.
+    # The failure it catches is real and currently shipping: a query whose answer
+    # sits in one chunk of 119 returns the neighbouring contract's boilerplate.
+    #
+    # Cases are frozen in scripts/eval/kb-retrieval-cases.json, derived from the
+    # corpus by `-Derive`. Deriving them at run time from what search returns
+    # would make the eval agree with the thing it grades.
+    'scripts/test-kb-retrieval-quality.ps1'
     'scripts/audit-aipc-update-coverage.ps1'
 
     # IS THE CONTEXT-PRESSURE HINT ACTUALLY HELPING? Registered 2026-11-08.
