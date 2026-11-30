@@ -901,6 +901,25 @@ scheduler:
   max_concurrent_runs_per_user: 1
   queue_timeout_seconds: 3600
 
+# Durable batch mode for many independent subagent items.
+#
+# This IS the multi-agent capability. There is no `agent_teams` symbol upstream;
+# what ships is native subagent delegation (live at max_total_per_run=6) plus
+# this durable batch layer that adds a queue, per-item lease/retry, and a
+# resumable history. `enabled` defaults to False, and with it off the batch
+# routes still answer 200 while no worker drains anything - a submission would
+# queue forever and read as a hang.
+#
+# Requires database.backend sqlite or postgres; it raises at startup otherwise,
+# which is the correct failure direction (a silently disabled worker would be
+# worse than a refused boot).
+subagent_batches:
+  enabled: true
+  poll_interval_seconds: 1.0
+  lease_seconds: 120
+  default_max_running_items: 3
+  max_attempts: 3
+
 # Pacgate: DEFER MCP tool loading to cut system-prompt size dramatically.
 # When tool_search is enabled, MCP tool schemas are NOT bound directly into the
 # model's context. Instead they are listed by NAME in <available-deferred-tools>

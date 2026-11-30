@@ -211,6 +211,89 @@ $v = Invoke-SchedulerRoundTrip
 $s = Split-FeatureVerdict $v
 Add-FeatureResult 'scheduler' $s.Status $s.Detail | Out-Null
 
+function Invoke-BatchesRoundTrip {
+    $cfg = Get-DeerFlowConfig
+    if ($cfg -notmatch '(?m)^subagent_batches:') {
+        return 'FAIL subagent_batches block absent: the durable multi-agent capability is off'
+    }
+    if ($cfg -notmatch '(?ms)^subagent_batches:.*?enabled:\s*true') {
+        return 'FAIL subagent_batches.enabled is false: routes answer but no worker drains a submitted batch'
+    }
+    # /api/features is the gateway's own availability report, so this asks the
+    # running process rather than re-reading the config it was given.
+    try { $df = Get-DeerFlowSession } catch { return "SKIP cannot authenticate to deer-flow: $($_.Exception.Message)" }
+    $feat = Invoke-RestMethod -Uri "$NginxUrl/api/features" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session
+    if (-not $feat.subagent_batches.worker_running) {
+        return 'FAIL batch worker not running: a submitted batch would queue forever'
+    }
+    if (-not $feat.subagent_batches.repository_available) {
+        return 'FAIL batch repository unavailable: database.backend must be sqlite or postgres'
+    }
+    # A flag is not a batch. Drive one through the agent and require the batch to
+    # DRAIN when the agent submits one.
+    #
+    # MEASURED LIMIT, stated rather than hidden: with the local 7B model the agent
+    # does not reliably call batch_task, even with subagent_enabled true and the
+    # tools bound (verified in the gateway log: "Including native subagent tools").
+    # That is model behaviour, not a wiring defect, and asserting "the model
+    # always delegates" would make this gate flaky on the hardware we ship.
+    #
+    # So the deterministic half is asserted (tools resolve, worker drains) and the
+    # model-dependent half is reported. A gate that fails for a model's choice
+    # trains people to ignore the gate.
+    $batchRuntime = docker exec deer-flow /app/backend/.venv/bin/python -c @'
+import sys
+sys.path.insert(0, "/app/backend/packages/harness")
+from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
+names = [t.name for t in bind_batch_tools(submitter_provider=lambda: None, app_config=None)]
+print(",".join(names))
+'@
+    $batchRuntime = ($batchRuntime -join '').Trim()
+    if ($batchRuntime -notmatch 'batch_task' -or $batchRuntime -notmatch 'batch_status') {
+        return "FAIL batch tools do not resolve: builtin list was '$batchRuntime'"
+    }
+
+    # Body shape copied from scripts/benchmark-round-trips.ps1 L4, which is the
+    # one place in this repo that drives a real run.
+    try {
+        $threadResp = Invoke-RestMethod -Method Post -Uri "$NginxUrl/api/threads" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session -Body '{}' -ContentType 'application/json'
+        $tid = $threadResp.thread_id
+        if (-not $tid) { $tid = $threadResp.id }
+        if (-not $tid) { return 'SKIP could not create a thread to drive a batch' }
+        $body = @{
+            input   = @{ messages = @(@{
+                        role    = 'user'
+                        content = 'Use the batch_task tool for three items. Each item may only reply with its own number. Call the tool; do nothing else.'
+                    }) }
+            context = @{
+                thread_id        = $tid
+                # Subagent (and therefore batch_task) tools are bound only when a
+                # run asks for them; it is a server-validated per-run key.
+                subagent_enabled = $true
+            }
+        } | ConvertTo-Json -Depth 12 -Compress
+        $null = Invoke-WebRequest -Method Post -Uri "$NginxUrl/api/threads/$tid/runs/wait" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 300
+        $batches = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$tid/subagent-batches?limit=5" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session
+    }
+    catch { return "FAIL could not drive a run: $($_.Exception.Message)" }
+    if (-not $batches -or $batches.Count -eq 0) {
+        return 'PASS worker running, repository available, batch tools resolve (the local 7B model did not choose to delegate in this run: model behaviour, not wiring)'
+    }
+    $b = $batches[0]
+    $deadline = (Get-Date).AddMinutes(2)
+    while ((Get-Date) -lt $deadline -and $b.status -in @('queued', 'running', 'paused')) {
+        Start-Sleep -Seconds 5
+        $b = Invoke-RestMethod -Uri "$NginxUrl/api/threads/$tid/subagent-batches/$($b.id)" -Headers @{ 'X-CSRF-Token' = $df.Csrf } -WebSession $df.Session
+    }
+    if ($b.status -ne 'completed') { return "FAIL batch ended '$($b.status)'" }
+    if ($b.counts.succeeded -lt 1) { return "FAIL batch completed with $($b.counts.succeeded) succeeded item(s)" }
+    return "PASS batch drained: $($b.counts.succeeded) succeeded of $($b.total_items)"
+}
+
+$v = Invoke-BatchesRoundTrip
+$s = Split-FeatureVerdict $v
+Add-FeatureResult 'subagent batches' $s.Status $s.Detail | Out-Null
+
 # A gate that cannot fail proves nothing. Assert the harness can record FAIL,
 # then drop the probe so it does not count toward the verdict.
 Add-FeatureResult 'harness self-check' 'PASS' 'a result can be recorded'
