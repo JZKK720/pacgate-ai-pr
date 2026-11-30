@@ -764,6 +764,19 @@ $liveStackGates = @(
     # real broken step. -RequireLaya turns a missing laya into a failure for
     # deployments that opted in.
     'scripts/test-review-loop-journey.ps1'
+    # UPSTREAM FEATURE REACHABILITY, registered 2026-11-30. Every other gate here
+    # answers "does what we built still work?". None answers "is what we paid for
+    # actually reachable?", which is exactly why v0.3.0 could bump three upstream
+    # versions, adopt nothing, and still report a green suite.
+    #
+    # Each check performs a ROUND TRIP through the product's own surface and
+    # asserts an observed result rather than reading a config value. A block that
+    # is present but inert is PASS to a grep and nothing to a user.
+    #
+    # Exits 2 when no opt-in profile is enabled on this machine; the printed
+    # reason names the switch. See
+    # docs/superpowers/specs/2026-11-30-upstream-feature-adoption-design.md.
+    'scripts/test-upstream-features.ps1'
     # AGENT -> MCP END TO END, registered 2026-10-31. smoke-full-stack.ps1 said so
     # itself: "agent->MCP invocation NOT exercised ... there is no committed
     # agent-run E2E". Every other MCP gate proves advertisement or argument
