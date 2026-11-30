@@ -17,6 +17,7 @@ by anything live were moved to [`../archive/`](../archive/).
 | [DEFECT-agent-loop-max-rounds](DEFECT-agent-loop-max-rounds.md) | - | Fixed, shipped in 0.1.29 |
 | [DEFECT-agent-mcp-gate-name-qualification](DEFECT-agent-mcp-gate-name-qualification.md) | - | Fixed in `scripts/test-agent-mcp-e2e.ps1` |
 | [DEFECT-block-verdict-has-no-reason](DEFECT-block-verdict-has-no-reason.md) | HIGH | Fixed in `pacgate-redact` and `pacgate-api` |
+| [DEFECT-deer-flow-wal-regrows](DEFECT-deer-flow-wal-regrows.md) | MEDIUM | **Open** - needs a scheduled checkpoint |
 | [DEFECT-docx-tracked-edit-nesting](DEFECT-docx-tracked-edit-nesting.md) | - | Fixed, shipped in 0.1.27 |
 | [DEFECT-frontend-proxy-timeout](DEFECT-frontend-proxy-timeout.md) | - | Fixed 2026-10-13 (no image rebuild needed) |
 | [DEFECT-gate-body-inside-a-comment](DEFECT-gate-body-inside-a-comment.md) | HIGH | Fixed 2026-11-29 |
@@ -35,13 +36,15 @@ by anything live were moved to [`../archive/`](../archive/).
 | [DEFECT-workflow-mount-wrong-service](DEFECT-workflow-mount-wrong-service.md) | - | Resolved 2026-09-22/23 |
 | [DEFECT-word-redline-unreachable](DEFECT-word-redline-unreachable.md) | MEDIUM | **Resolved in source** - needs an image rebuild to reach a deployment |
 
-Two records are deliberately still open, and neither is a release blocker:
+Three records are deliberately still open, and none is a release blocker:
 `DEFECT-incomplete-extraction-500` documents a knowingly-deferred client-visible
-status-code change, and `DEFECT-ps51-argumentlist-null` covers a gate that cannot
-run under Windows PowerShell 5.1. `DEFECT-word-redline-unreachable` is resolved in
-source — pacgate-api now renders the tracked-change redline from sanitized text —
-but no published image carries the route yet, so a deployment still falls back to
-the text redline until the next rebuild.
+status-code change, `DEFECT-ps51-argumentlist-null` covers a gate that cannot
+run under Windows PowerShell 5.1, and `DEFECT-deer-flow-wal-regrows` needs a
+scheduled WAL checkpoint — an installation decision, not a code fix.
+`DEFECT-word-redline-unreachable` is resolved in source — pacgate-api now renders
+the tracked-change redline from sanitized text — but no published image carries
+the route yet, so a deployment still falls back to the text redline until the next
+rebuild.
 
 ## Why this directory exists
 

@@ -820,7 +820,7 @@ if ($Update -and -not $SkipRepoPull) {
                         # destroy-my-work outcome this pre-check exists to prevent.
                         # Measured 2026-11-25: the gate's non-ASCII case failed while every
                         # ASCII case passed, because ASCII names are never quoted.
-                        $untracked = Invoke-WithNativeStderr { @(git -c core.quotepath=false ls-files --others --exclude-standard 2>$null | Where-Object { $_ }) }
+                        $untracked = Invoke-WithNativeStderr { @(git ls-files --others --exclude-standard 2>$null | Where-Object { $_ }) }
                         $collisions = @()
                         if ($untracked.Count -gt 0) {
                             $incoming = Invoke-WithNativeStderr { @(git -c core.quotepath=false diff --name-only --diff-filter=A "$before" "$remoteRef" 2>$null | Where-Object { $_ }) }
@@ -828,7 +828,7 @@ if ($Update -and -not $SkipRepoPull) {
                         }
 
                         if ($collisions.Count -gt 0) {
-                            Write-Host "[WARN] Refreshing anyway: $($collisions.Count) untracked file(s) would be overwritten." -ForegroundColor Yellow
+                            Write-Host "[WARN] Cannot refresh the repo: $($collisions.Count) untracked file(s) would be overwritten." -ForegroundColor Yellow
                             Write-Host "  The incoming update adds files with the same names. Git will not" -ForegroundColor Yellow
                             Write-Host "  destroy untracked work, and neither will this installer. Files:" -ForegroundColor Yellow
                             $collisions | Select-Object -First 10 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkYellow }

@@ -123,6 +123,16 @@ document and memory flows, so the MCP adapter buys tool-catalogue parity rather
 than a missing capability. Record the verdict; revisit if a concrete workflow
 needs it.
 
+**Escalated 2026-11-30 by measurement.** The question above was framed as a
+network-boundary trade-off. It is not: `pacgate-mcp` authenticates with one
+shared service identity that holds the **admin** role, and forwards that Bearer
+token on every call without carrying the caller's identity. The sandbox's own
+credentials are `bridge@pacgate-law.com`, an **attorney**. Attaching the sandbox
+to the MCP server would therefore let attorney-scope code invoke admin-scope
+tooling through an identity-laundering proxy, bypassing the role gates in
+pacgate-api. See answer 2 in "Open questions" below. C is not merely the cheaper
+option; A is unsafe until per-caller identity passthrough exists.
+
 ## Approaches for `entity_links`
 
 **A. Build it now** exactly as the earlier programme sketched it: one migration,
@@ -158,22 +168,115 @@ This is the missing guard. The suite could not previously detect a non-delivery
 because every gate asked "does what we built still work", never "is what we paid
 for actually reachable".
 
+## Open questions for the owner
+
+Answered below by measurement on 2026-11-30, because the owner was unavailable
+and each answer is observable rather than a preference. Each records what would
+overturn it.
+
+### 1. Are unattended scheduled runs acceptable against matter data?
+
+**Verdict: not with the current configuration.** Three measured facts decide it.
+
+- `guardrails.enabled` defaults to **False** and we have no `guardrails:` block.
+  There is no pre-execution risk gate: nothing inspects a tool call before it
+  runs. The `typesafe` provider exists and fails closed, but it is unwired.
+- `token_budget.enabled` defaults to **False** and we set nothing. An unattended
+  run has **no spend cap**. The scheduler bounds concurrency
+  (`max_concurrent_runs=3`, `max_concurrent_runs_per_user=2`), queue wait
+  (`queue_timeout_seconds=3600`) and runs-per-owner, but nothing bounds cost per
+  run.
+- The scheduler dispatches **ordinary runs**. It does not consult the
+  sanitize/egress layer, and `pacgate_reset_sanitization` is reachable and
+  destructive: it returns a published document and its chunks to `pending`,
+  removing reachability for the duration. It is role-gated to admin/partner, and
+  the MCP service account is `admin@pacgate-law.com`, so a scheduled run
+  reaching that tool would succeed.
+
+What that means in practice: an unattended run can burn unbounded tokens on a
+single-node box with one Ollama runner slot, and can un-publish a document with
+no human in the loop. Neither is catastrophic (reset is recoverable by
+re-sanitizing, and it fails closed on access), but both are policy choices that
+belong to the firm, not defaults.
+
+**What would make it acceptable**, and therefore the guardrails to require
+before enabling:
+
+1. `guardrails.enabled: true` with `fail_closed: true` and a provider whose
+   `allowed_tools` excludes `pacgate_reset_sanitization` and
+   `pacgate_rescan_residue`. The denial reason should read as policy, not error.
+2. `token_budget.enabled: true` with a `max_tokens` sized to the measured
+   per-run cost on this hardware. Warn at 0.8, hard stop at 1.0.
+3. Scope scheduled tasks to matters whose owner has opted in, not "any matter".
+
+Until those three exist, the profile stays off by default.
+
+### 2. May the qm sandbox ever call `pacgate-mcp` directly?
+
+**Verdict: no, and the network boundary is the wrong thing to be arguing about.**
+
+The decisive measurement: `pacgate-mcp` authenticates with **one shared service
+identity**, `admin@pacgate-law.com`. Its docstring says so directly: it logs in
+with `PACGATE_API_EMAIL`/`PACGATE_API_PASSWORD` and forwards that Bearer token on
+**every** call. It does not carry the caller's identity.
+
+The sandbox runs as `bridge@pacgate-law.com`, an **attorney**. Admin-only
+operations are role-gated in pacgate-api (`role_may_restore`, `role_may_approve`,
+and the sanitize-reset gate all require `admin` or `partner`). So today the
+sandbox's own calls are correctly refused for those operations.
+
+Connecting the sandbox to pacgate-mcp would not give it a new network path. It
+would give it **privilege escalation through an identity-laundering proxy**: the
+sandbox would invoke MCP tools that run as admin. The entire attorney/admin
+separation that pacgate-api enforces would be bypassed by one network attach.
+
+That is why this is not a "trust statement" decision. It is a defect waiting for
+a trigger, and the answer is to keep the boundary and, separately, to fix the
+identity model if MCP parity is ever wanted (per-caller token passthrough rather
+than a shared service account).
+
+Note for the record: the sandbox already reaches pacgate-api through
+`pacgate-qm` as itself, which is the correct shape. It does not need MCP.
+
+### 3. Is there a retrieved-answer failure today that `entity_links` would fix?
+
+**Verdict: no, and the two ideas address different errors.**
+
+The measured retrieval failure is **precision**: pgvector returns `top_k`
+least-distant chunks for any query, so a gibberish query came back looking like
+an answer. That was fixed on 2026-11-09 by `shares_no_term()`, which suppresses a
+result set in which no chunk contains a query term, making the caller's
+`no_match` branch reachable. A gate pins that behaviour, including that the branch
+returns an empty list rather than merely existing.
+
+`entity_links` proposes **recall through entity expansion**: 1-hop traversal from
+an entity the query mentions. Different error, opposite direction. Adopting it
+would not have prevented the failure we measured. The corpus is small enough that
+recall is not yet the binding constraint (382 chunks, 224 documents on this box),
+so there is also no volume argument for it.
+
+There is, however, a **recall risk the graph would have masked**: `shares_no_term`
+requires at least one chunk to share a literal term with the query. A
+semantically correct answer that shares no term ("termination for convenience"
+against a clause reading "may end this agreement at will") is suppressed by that
+guard. That is a real, testable limitation, and the honest fix is a lexical
+fallback when the vector path is suppressed, not a graph layer.
+
+**Closes as deferred-by-evidence.** It reopens when either is demonstrated:
+(a) a query where the correct chunk exists and ranks below `top_k` (a recall
+failure), or (b) a matter large enough that exhaustive similarity stops being
+adequate. Neither is shown today.
+
 ## What is left to the builder
 
-- Exact profile name and switch spelling for the scheduler.
-- Whether `tool_enabled` follows `enabled` or is separately opt-in per client.
+- The exact profile name and switch spelling for the scheduler, and whether
+  `tool_enabled` follows `enabled` or is separately opt-in per client.
 - The gate's exit semantics on a machine where a profile was never enabled
   (2 = CANNOT CHECK is the house convention; SKIP with a printed reason may fit
   better for an opt-in capability).
-- Whether the OpenViking `account_store` switch belongs in this release at all.
-  Its only current benefit is shared key state across replicas, and we run one.
-  It is listed here for a verdict, not because it earns one.
+- Whether `entity_links` is dropped from the plan entirely or kept as a recorded
+  design behind the two reopening conditions above.
+- Whether per-caller identity passthrough for pacgate-mcp is worth building. It
+  is the only route to giving qm MCP parity without laundering admin authority,
+  and it is a change to the MCP server, not to qm.
 
-## Open questions for the owner
-
-1. Are unattended scheduled runs acceptable against matter data, and under what
-   guardrails (which tools, which matters, what spend cap)?
-2. Is the qm sandbox ever allowed to call pacgate-mcp directly, accepting the
-   network-boundary change?
-3. Is there a retrieved-answer failure today that `entity_links` would fix? If
-   not, item `entity_links` closes as deferred-by-evidence.
