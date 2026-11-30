@@ -36,7 +36,10 @@ USAGE
 EXIT CODES
     0 = every measured round trip completed
     1 = a round trip failed at HTTP level (not a latency opinion, a real failure)
-    2 = CANNOT CHECK - the stack is not up
+     2 = CANNOT CHECK - the stack is not up, OR a lane was not measured (L3 with no
+         pacgate-api credential). An incomplete run is not a passing run: the whole
+         point of the L3 note above is that a report which silently omits a lane
+         reads as if that lane had been measured.
 #>
 [CmdletBinding()]
 param(
@@ -67,6 +70,11 @@ Set-Location $repoRoot
 $QmUrl = Get-QmEndpoint -RepoRoot $repoRoot -QmUrl $QmUrl
 
 $results = [System.Collections.Generic.List[object]]::new()
+# Lanes the run could not measure, named. Declared here, before the first skip
+# site, because `+=` on an undefined variable silently creates an $null that
+# makes the count check below always false - the same class of "it looks wired"
+# failure this list exists to prevent.
+$script:NotMeasured = @()
 
 function Record([string]$Layer, [string]$Name, [double]$Ms, [string]$Note = '') {
     $results.Add([pscustomobject]@{ Layer = $Layer; Name = $Name; Ms = [math]::Round($Ms, 1); Note = $Note })
@@ -314,6 +322,12 @@ if ($script:apiEmail -and $script:apiPassword) {
 
 if (-not $l3Token) {
     Write-Host 'L3  document round trip - SKIPPED (no pacgate-api credential in .env)' -ForegroundColor Yellow
+    # Recorded, not just printed. The header of this script says L3 was listed for
+    # a year without being implemented, and every report "read as if the sanitizer
+    # lane had been measured". A skip that only prints recreates that: the run
+    # still exits 0 and still says "every measured round trip completed", which is
+    # true only because the unmeasured one was quietly excluded from the count.
+    $script:NotMeasured += 'L3 document round trip (no pacgate-api credential in .env)'
 } else {
     Write-Host 'L3  document round trip (upload -> sanitize -> download)' -ForegroundColor Cyan
     $l3H = @{ Authorization = "Bearer $l3Token" }
@@ -444,6 +458,15 @@ Write-Host ''
 if ($failed.Count -gt 0) {
     Write-Host "RESULT: $($failed.Count) round trip(s) FAILED at HTTP level" -ForegroundColor Red
     exit 1
+}
+if ($script:NotMeasured.Count -gt 0) {
+    # Exit 2, not 0: this run is INCOMPLETE, which is different from both
+    # "everything worked" and "something broke". The house convention already
+    # uses 2 for CANNOT CHECK and the runner treats it accordingly.
+    Write-Host 'RESULT: incomplete - these lanes were NOT measured:' -ForegroundColor Yellow
+    $script:NotMeasured | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow }
+    Write-Host ("  {0} probe(s) did complete; the counts above exclude the lanes listed here." -f $results.Count) -ForegroundColor Yellow
+    exit 2
 }
 Write-Host "RESULT: every measured round trip completed ($($results.Count) probes)" -ForegroundColor Green
 exit 0
