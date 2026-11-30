@@ -220,20 +220,26 @@ identity**, `admin@pacgate-law.com`. Its docstring says so directly: it logs in
 with `PACGATE_API_EMAIL`/`PACGATE_API_PASSWORD` and forwards that Bearer token on
 **every** call. It does not carry the caller's identity.
 
-The sandbox runs as `bridge@pacgate-law.com`, an **attorney**. Admin-only
-operations are role-gated in pacgate-api (`role_may_restore`, `role_may_approve`,
-and the sanitize-reset gate all require `admin` or `partner`). So today the
-sandbox's own calls are correctly refused for those operations.
+The sandbox runs as `bridge@pacgate-law.com`, verified in the live container env,
+whose role is **attorney**. This is deliberate and already documented: an earlier
+fix reverted an attempt to make the bridge reuse the deployment identity, with the
+reasoning that "the sandbox runs model-directed tool calls, so it gets its own
+attorney-scoped credential rather than the deployment's own principal".
+
+Admin-only operations are role-gated in pacgate-api. `role_may_restore` (restore),
+`role_may_approve` (approve), and the sanitize-reset gate all require `admin` or
+`partner`. Today the sandbox's own calls to those are correctly refused.
 
 Connecting the sandbox to pacgate-mcp would not give it a new network path. It
 would give it **privilege escalation through an identity-laundering proxy**: the
-sandbox would invoke MCP tools that run as admin. The entire attorney/admin
-separation that pacgate-api enforces would be bypassed by one network attach.
+attorney-scope sandbox would invoke MCP tools that execute as admin. The entire
+attorney/admin separation that pacgate-api enforces, and that the bridge account
+exists to preserve, would be bypassed by one network attach.
 
-That is why this is not a "trust statement" decision. It is a defect waiting for
-a trigger, and the answer is to keep the boundary and, separately, to fix the
-identity model if MCP parity is ever wanted (per-caller token passthrough rather
-than a shared service account).
+That is why this is not a "trust statement" decision. It is a latent defect with
+a known trigger, and the answer is to keep the boundary and, separately, to fix
+the identity model if MCP parity is ever wanted: per-caller token passthrough
+rather than one shared service account.
 
 Note for the record: the sandbox already reaches pacgate-api through
 `pacgate-qm` as itself, which is the correct shape. It does not need MCP.
