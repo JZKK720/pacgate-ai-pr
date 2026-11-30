@@ -34,7 +34,13 @@ services:
     restart: unless-stopped
 
   pacgate-api:
-    image: ghcr.io/jzkk720/pacgate-api:0.3.0
+    # 0.3.1-retrieval: the bigram-OR + IDF retrieval fix (commit 44321f3).
+    # Built and deployed 2026-11-30 to measure the golden set end to end. The
+    # previous image is preserved as `0.3.0-pre-retrieval` for rollback:
+    #   docker tag ghcr.io/jzkk720/pacgate-api:0.3.0-pre-retrieval \
+    #              ghcr.io/jzkk720/pacgate-api:0.3.0
+    #   docker compose -f deploy/client-bundle/compose.prod.yaml up -d pacgate-api
+    image: ghcr.io/jzkk720/pacgate-api:0.3.1-retrieval
     healthcheck:
       # No curl and no wget in this image (measured 2026-10-14), so the probe
       # uses bash's /dev/tcp. /health is the one route that needs no auth

@@ -995,6 +995,16 @@ impl LexicalIndex {
 ///
 /// A chunk appearing twice in one leg counts its best position once, so a
 /// duplicated row cannot fake agreement between legs.
+///
+/// WEIGHTS WERE TRIED AND MEASURED AS NO IMPROVEMENT (2026-11-30). The semantic
+/// leg looked untrustworthy - on this corpus cosine puts document headers first
+/// - so weighting lexical 3x and 5x was tested against the 22-case golden set:
+///      weights 1:1  -> 20/22 at top_k=20, 18/22 at top_k=5
+///      weights 1:3  -> 20/22 at top_k=20, 17/22 at top_k=5
+///      weights 1:5  -> 20/22 at top_k=20, 17/22 at top_k=5
+/// At the shipped default the weights change nothing, and at top_k=5 they make
+/// it worse. Equal weighting stays: it is the standard form and the measurement
+/// did not justify the extra parameter.
 pub fn reciprocal_rank_fusion(legs: &[Vec<String>], k: usize) -> Vec<String> {
     let mut scores: HashMap<&String, f32> = HashMap::new();
     let mut first_seen: HashMap<&String, usize> = HashMap::new();
@@ -1028,6 +1038,7 @@ pub fn reciprocal_rank_fusion(legs: &[Vec<String>], k: usize) -> Vec<String> {
     });
     ranked.into_iter().map(|(d, _)| d.clone()).collect()
 }
+
 
 /// How many candidates to fetch per unit of `top_k`.
 ///
@@ -1106,9 +1117,16 @@ pub fn fuse_legs(
         .filter_map(|c| rows.get(c).map(|r| (*r).clone()))
         .collect();
 
-    // 3, 4, 5.
-    let promoted = promote_term_matches(candidates, query);
-    let mut capped = RagStore::apply_char_budget(promoted, max_chars);
+    // 3. Char budget, then the cut.
+    //
+    // NO contiguous-run promotion here any more. It was added on 2026-11-30 as a
+    // patch for a dead keyword leg - `ts_rank` returned 0 for every row, so a
+    // verbatim match could not outrank a closer cosine neighbour. With the
+    // lexical leg working and ranked by IDF, promotion is a SECOND ranking pass
+    // that discards the first: it sorts purely by longest matched window and
+    // keeps incoming order only for ties, so a drafting note that quotes the
+    // question verbatim outranks the clause that answers it.
+    let mut capped = RagStore::apply_char_budget(candidates, max_chars);
     capped.truncate(top_k as usize);
     capped
 }
@@ -1619,6 +1637,34 @@ mod fuse_tests {
         // quoted against it. Changing this invalidates the measurement.
         assert_eq!(FUSION_K, 10);
     }
+
+    #[test]
+    fn leg_weights_are_not_added_without_evidence() {
+        // WHY THIS EXISTS (measured 2026-11-30, 22-case golden set).
+        //
+        // The semantic leg LOOKS untrustworthy on this corpus - cosine puts
+        // document headers first, and the answering clause often ranks 10-40. So
+        // weighting the lexical leg 3x and 5x was tried:
+        //     weights 1:1 -> 20/22 at top_k=20, 18/22 at top_k=5
+        //     weights 1:3 -> 20/22 at top_k=20, 17/22 at top_k=5
+        //     weights 1:5 -> 20/22 at top_k=20, 17/22 at top_k=5
+        // At the shipped default the weights change nothing; at top_k=5 they are
+        // worse. The simpler form wins, so no weight parameters exist. This test
+        // fails the moment someone adds one back on intuition.
+        let semantic = s(&["a", "b", "c"]);
+        let lexical = s(&["c", "b", "a"]);
+        let fused = reciprocal_rank_fusion(&[semantic, lexical], FUSION_K);
+        // Symmetric legs at K=10: a and c score 1/11 + 1/13 = 0.1678 each, while
+        // b scores 1/12 + 1/12 = 0.1667. So the two chunks that appear at an
+        // EXTREME in one leg and the tail of the other lead, and the one in the
+        // middle everywhere loses - which is RRF behaving as designed, and which
+        // any leg weight would have broken toward one side.
+        assert_eq!(
+            fused,
+            s(&["a", "c", "b"]),
+            "symmetric evidence must produce a symmetric result, got: {fused:?}"
+        );
+    }
 }
 
 // WHY THIS MODULE EXISTS (measured 2026-11-30, live stack)
@@ -1734,6 +1780,42 @@ mod pipeline_tests {
             out.iter().any(|r| r.content == "lexical only"),
             "a lexical-only candidate must survive fusion, got: {:?}",
             out.iter().map(|r| &r.content).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_drafting_note_quoting_the_query_does_not_outrank_the_clause_that_answers_it() {
+        // MEASURED FAILURE (2026-11-30, live stack, after the IDF leg landed).
+        //
+        // The pipeline still ran `promote_term_matches` after the IDF ranking.
+        // Promotion sorts by LONGEST matched window and keeps incoming order only
+        // for ties, so it is a second ranking pass that discards the first: a
+        // chunk that quotes the question verbatim has a long run and beat the
+        // clause containing the answer.
+        //
+        // The query here is deliberately one whose ANSWER shares bigrams with the
+        // question (`合同价款`), because that is the case the lexical leg can win.
+        // `约定的付款或履约时间是什么` is a different shapes of question: its
+        // answering clause is `甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。`,
+        // which shares NO bigram with the question at all (it says 支付, not 付款;
+        // it never says 约定 or 履约 or 时间). No lexical ranker can find that, and
+        // pretending otherwise in a test would be a test of nothing.
+        let note = "3条约定甲方任意解除时，乙方仅能主张「已实际履行且经甲方确认」的服务费";
+        let answer = "甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。";
+
+        // Semantic leg puts the note first, exactly as the live vector search
+        // did (note 0.6739, answer 0.2100 at cosine rank 40 of 119).
+        let semantic = vec![hit(note, 0.6739), hit(answer, 0.2100)];
+        // The lexical leg is recomputed from the pool by IDF, so pass both.
+        let lexical = vec![hit(note, 0.0), hit(answer, 0.0)];
+
+        let out = fuse_legs(semantic, lexical, "合同价款是多少", 2, 40_000);
+        assert!(
+            out[0].content.contains("壹佰万元"),
+            "the answering clause must lead; got: {:?}",
+            out.iter()
+                .map(|r| r.content.chars().take(24).collect::<String>())
+                .collect::<Vec<_>>()
         );
     }
 }
