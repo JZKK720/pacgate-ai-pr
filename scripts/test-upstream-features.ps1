@@ -334,6 +334,25 @@ $v = Invoke-PluginRoundTrip
 $s = Split-FeatureVerdict $v
 Add-FeatureResult 'plugin platform' $s.Status $s.Detail | Out-Null
 
+function Invoke-LeaseRoundTrip {
+    # Delegated to its own script so the round trip can be run directly while
+    # debugging, and so the gate does not grow another hundred lines of inline
+    # Python. Its exit code is the verdict: 0 pass, 1 broken, 2 cannot check.
+    $script = Join-Path $PSScriptRoot 'test-lease-contention.ps1'
+    $out = & pwsh -NoProfile -File $script 2>&1
+    $code = $LASTEXITCODE
+    $tail = ($out | Where-Object { $_ -match 'RESULT:|\[FAIL\]' } | Select-Object -Last 2) -join '; '
+    switch ($code) {
+        0 { return "PASS $tail" }
+        2 { return "SKIP ${tail}" }
+        default { return "FAIL ${tail}" }
+    }
+}
+
+$v = Invoke-LeaseRoundTrip
+$s = Split-FeatureVerdict $v
+Add-FeatureResult 'lease mechanism' $s.Status $s.Detail | Out-Null
+
 # A gate that cannot fail proves nothing. Assert the harness can record FAIL,
 # then drop the probe so it does not count toward the verdict.
 Add-FeatureResult 'harness self-check' 'PASS' 'a result can be recorded'
