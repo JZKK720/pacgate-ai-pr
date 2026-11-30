@@ -183,6 +183,18 @@ $gates = @(    'scripts/test-install-render.ps1'
     # stack is down, and a gate that goes red on a clean machine is the exact
     # failure mode this runner's header warns about.
     'scripts/test-workflow-compose-wiring.ps1'
+    # ADAPTER MOUNT PARITY, registered 2026-11-30. The four pacgate_deerflow_adapter
+    # modules are bind-mounted from deploy/client-bundle/patches/ over the ones baked
+    # into the deer-flow image, so the mounted copy is the code that actually runs.
+    # A mounted file that drifts from pacgate-adapters/python/ (an edit to the
+    # package that never reaches the mount, or a stale mount left behind) means the
+    # tested code and the running code are different files - and NOTHING else in
+    # this suite compares them.
+    #
+    # It was written during the 2.2.0 upgrade and then never added here, so it had
+    # been passing on demand and guarding nothing. Same defect this file already
+    # documents for test-laya-tools: a working guard that no suite invokes.
+    'scripts/test-adapter-mount-parity.ps1'
     # Runs immediately after, and proves the guard above can actually FAIL. The
     # injection harness found two real defects a human review did not: a
     # case-insensitive -match that let a COMMENT satisfy the env check (so the
