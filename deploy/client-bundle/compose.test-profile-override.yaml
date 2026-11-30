@@ -1,0 +1,33 @@
+# Compose override that runs the gateway against the generated test profile.
+#
+# NOT for client deployment. It exists so scripts/test-upstream-features.ps1 can
+# prove the scheduler round trip: the scheduler is off in the client bundle on
+# purpose (launching runs with nobody watching is a firm policy decision), and a
+# capability that is never exercised is not a delivered capability.
+#
+# WHY AN EXTRA MOUNT AND AN ENV VAR, NOT A REPLACED MOUNT
+#   The first version of this file used `volumes: !override` to swap
+#   /app/backend/config.yaml in place. That REPLACES the whole volume list, so the
+#   adapters, patches and data dirs vanished and the container crash-looped
+#   (measured: "restarting, wait until the container is running"). The base
+#   `volumes:` list is load-bearing.
+#
+#   So this ADDS a mount at a second path and points DEER_FLOW_CONFIG_PATH at it.
+#   The config loader honours that variable (app_config.py: "If provided
+#   DEER_FLOW_CONFIG_PATH environment variable, use it"), and the production
+#   mount stays exactly where it is.
+#
+# Usage (from deploy/client-bundle):
+#   pwsh -File ../../scripts/render-test-profile.ps1
+#   docker compose -p pacgate-ai-bundle -f compose.prod.yaml -f compose.test-profile-override.yaml \
+#       up -d --force-recreate --no-deps deer-flow
+#   ... run the gate ...
+#   docker compose -p pacgate-ai-bundle -f compose.prod.yaml up -d --force-recreate --no-deps deer-flow
+
+services:
+  deer-flow:
+    environment:
+      DEER_FLOW_CONFIG_PATH: /app/backend/config.test-profile.yaml
+    # Appends to the base list. Do NOT add !override here.
+    volumes:
+      - ./deer-flow-config.test-profile.yaml:/app/backend/config.test-profile.yaml:ro

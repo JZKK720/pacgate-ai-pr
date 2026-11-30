@@ -832,6 +832,62 @@ loop_detection:
       warn: 100
       hard_limit: 150
 
+# Pre-execution authorization for every tool call.
+#
+# WHY THIS EXISTS (added 2026-11-30, with the scheduler). `guardrails.enabled`
+# defaults to False, so nothing inspects a tool call before it runs. That is
+# tolerable for an interactive session where a human watches, and not tolerable
+# for a scheduled run where nobody does: `pacgate_reset_sanitization` returns a
+# published document and its chunks to `pending`, removing reachability, and the
+# MCP service account holds the admin role that route requires.
+#
+# The allowlist is the smallest set that answers a question about documents
+# already in a matter. Everything else is refused locally and never probed.
+# fail_closed: a provider error denies rather than allows, because a gate that
+# fails open is not a gate.
+guardrails:
+  enabled: true
+  fail_closed: true
+  provider:
+    use: "deerflow.guardrails.builtin:AllowlistProvider"
+    config:
+      allowed_tools:
+        - pacgate_kb_search
+        - pacgate_connector_search
+        - pacgate_list_connectors
+        - pacgate_read_document
+        - pacgate_list_documents
+        - pacgate_list_matters
+        - pacgate_get_workspace
+        - pacgate_web_search
+
+# Per-run cost ceiling. `token_budget.enabled` also defaults to False, so an
+# unattended run had no spend cap of any kind: the scheduler bounds concurrency,
+# queue wait and runs-per-owner, but nothing bounded a single run.
+# 200k is the middleware default; warn at 80%, hard-stop at 100% by stripping
+# tool calls and forcing a final answer.
+subagents:
+  token_budget:
+    enabled: true
+    max_tokens: 200000
+    warn_threshold: 0.8
+    hard_stop_threshold: 1.0
+
+# Scheduled runs. OFF by default in the client bundle: launching runs with nobody
+# watching is a policy decision for the firm, not a technical default, and it
+# differs between a dev box and a client AIPC. The gate suite enables it through
+# deer-flow-config.test-profile.yaml.
+#
+# It must never be enabled before guardrails and token_budget above; both are in
+# this file so they cannot land separately.
+scheduler:
+  enabled: false
+  tool_enabled: false
+  poll_interval_seconds: 5
+  max_concurrent_runs: 2
+  max_concurrent_runs_per_user: 1
+  queue_timeout_seconds: 3600
+
 # Pacgate: DEFER MCP tool loading to cut system-prompt size dramatically.
 # When tool_search is enabled, MCP tool schemas are NOT bound directly into the
 # model's context. Instead they are listed by NAME in <available-deferred-tools>
