@@ -24,13 +24,28 @@
 # PROVEN 2026-11-30: with this layer built and init.sql applied to a scratch
 # database, OpenViking started healthy and wrote its default account
 # (`default` / `openviking-server`) into `ov_accounts` in Postgres.
+#
+# WHY THE BASE IS PINNED BY DIGEST, NOT BY THE `0.3.1` RELEASE TAG
+#    openviking is a THIRD-PARTY image; no Pacgate release publishes it. Pinning
+#    the digest is what makes this layer reproducible, and re-deriving it from a
+#    moving tag would silently change what the client runs. Verified 2026-12-01
+#    that this digest is the one the 0.3.1 bundle runs
+#    (`docker inspect openviking` -> 121dc552743b).
 
 FROM ghcr.io/volcengine/openviking@sha256:121dc552743bb4cdf1db9782b9662dd0ef2cea128362f0d1a4b3e19ad9e07b38
 
-# The venv has no pip (it was built by uv), so install through the system pip into
+# The venv is built by uv and has no pip, so install through the system pip into
 # the venv's site-packages. `--no-cache-dir` keeps the layer from carrying wheels
 # the runtime never reads.
-RUN /usr/local/bin/pip3 install --no-cache-dir --target /app/.venv/lib/python3.13/site-packages "psycopg[binary]>=3.1"
+#
+# The interpreter path is probed rather than hardcoded (2026-12-01: assuming 3.13
+# meant assuming a directory name, and a wrong one installs the driver where the
+# runtime cannot import it while the build still succeeds).
+RUN set -eux; \
+    PYVENV="$(ls -d /app/.venv/lib/python* | head -1)/site-packages"; \
+    test -d "$PYVENV" || { echo "no site-packages under /app/.venv/lib"; exit 1; }; \
+    /usr/local/bin/pip3 install --no-cache-dir --target "$PYVENV" "psycopg[binary]>=3.1"; \
+    echo "installed into $PYVENV"
 
 # Fail the BUILD, not the boot, if the driver does not import: a Dockerfile that
 # succeeds and a container that crash-loops is the failure this line prevents.
