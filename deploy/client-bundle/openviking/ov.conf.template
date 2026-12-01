@@ -4,7 +4,15 @@
     "port": 1933,
     "root_api_key": "${OPENVIKING_ROOT_API_KEY}",
     "account_store": {
-      "provider": "file"
+      "provider": "postgres",
+      "params": {
+        "user": "pacgate",
+        "password": "${POSTGRES_PASSWORD}",
+        "database": "pacgate",
+        "host": "pacgate-db",
+        "port": 5432,
+        "sslmode": "disable"
+      }
     }
   },
   "storage": {

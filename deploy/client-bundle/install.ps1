@@ -2072,6 +2072,42 @@ function Invoke-Bootstrap {
         return $false
     }
 
+    # (0) The OpenViking ACCOUNT-STORE schema, before OpenViking first starts.
+    #
+    # The shipped ov.conf now selects `account_store.provider: postgres`, and that
+    # store "never creates or migrates tables" (its own init.sql header): startup
+    # FAILS - crash-loop, not a fallback - when the tables are absent. Provisioning
+    # is therefore a hard precondition of the compose file, not an optional step.
+    #
+    # Idempotent by the to_regclass check: a re-run on a provisioned box does
+    # nothing, and init.sql itself is a single transaction that must not be applied
+    # twice.
+    $ovSchema = (Invoke-WithNativeStderr { (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c "select to_regclass('public.ov_accounts') is not null;" 2>$null | Out-String).Trim() })
+    if ($ovSchema -eq 't') {
+        Write-Host "  [OK] OpenViking account-store schema present" -ForegroundColor Green
+    }
+    else {
+        $initSql = Join-Path $PSScriptRoot '..\openviking-postgres\init.sql'
+        if (Test-Path $initSql) {
+            # Pipe the DDL in rather than redirecting the file: `<` is reserved in
+            # PowerShell and fails at PARSE time, which would break the whole
+            # installer before any step ran.
+            Get-Content $initSql -Raw | docker exec -i pacgate-db psql -U pacgate -d pacgate -v ON_ERROR_STOP=1 2>&1 | Out-Null
+            $after = (Invoke-WithNativeStderr { (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c "select to_regclass('public.ov_accounts') is not null;" 2>$null | Out-String).Trim() })
+            if ($after -eq 't') {
+                Write-Host "  [OK] OpenViking account-store schema applied" -ForegroundColor Green
+            }
+            else {
+                Write-Host "  [WARN] OpenViking account-store schema could not be applied." -ForegroundColor Yellow
+                Write-Host "         The openviking container will crash-loop until it is: run scripts/provision-openviking-store.ps1 on the client." -ForegroundColor Yellow
+            }
+        }
+        else {
+            Write-Host "  [WARN] openviking-postgres\init.sql is not staged, so the account-store schema cannot be applied." -ForegroundColor Yellow
+            Write-Host "         OpenViking will crash-loop until it is provisioned." -ForegroundColor Yellow
+        }
+    }
+
     # (1) The tenant. Created via the API when possible so the row matches what
     # the API expects; falls back to the documented psql path because the tenant
     # lookup is what registration needs, and a first-run API may not expose a

@@ -706,7 +706,7 @@ services:
     restart: unless-stopped
 
   openviking:
-    image: ghcr.io/volcengine/openviking@sha256:121dc552743bb4cdf1db9782b9662dd0ef2cea128362f0d1a4b3e19ad9e07b38
+    image: ghcr.io/jzkk720/openviking-postgres:0.3.6
     container_name: openviking
     ports:
       - "1933:1933"

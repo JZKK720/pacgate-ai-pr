@@ -395,7 +395,18 @@ function Invoke-OpenVikingStoreRoundTrip {
     if (-not (Test-Path $confPath)) { return 'SKIP no ov.conf on this machine' }
     $cfg = Get-Content $confPath -Raw | ConvertFrom-Json
     $provider = $null
-    if ($cfg.PSObject.Properties.Name -contains 'account_store') { $provider = $cfg.account_store.provider }
+    # The store lives under `server` in ov.conf, which is where upstream reads it
+    # (openviking/server/config.py: server.account_store). This gate looked for a
+    # TOP-LEVEL `account_store`, so it read $null no matter what the file said and
+    # could never pass - a gate that cannot observe its own subject. Both shapes
+    # are accepted so an older file is still read rather than silently reported as
+    # a missing provider.
+    if ($cfg.PSObject.Properties.Name -contains 'account_store') {
+        $provider = $cfg.account_store.provider
+    }
+    elseif ($cfg.server -and ($cfg.server.PSObject.Properties.Name -contains 'account_store')) {
+        $provider = $cfg.server.account_store.provider
+    }
     if ($provider -ne 'postgres') {
         return "FAIL account store provider is '$provider', not postgres: keys live in a file that a lost volume takes with it"
     }
