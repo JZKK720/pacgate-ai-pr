@@ -50,18 +50,6 @@ fn resolve_assignable_role(requested: Option<&str>) -> Result<&'static str, ApiE
         })
 }
 
-/// Tenant from the VERIFIED token, never from a request body.
-///
-/// Matches `claims_to_tenant_id` in chat.rs / workflows.rs; kept local rather
-/// than shared because those are private to their modules and a fourth copy is
-/// cheaper than widening one of them into a public util for this.
-fn claims_to_tenant_id(claims: &Claims) -> Result<TenantId, ApiError> {
-    claims
-        .tenant_id
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))
-}
-
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
     pub email: String,

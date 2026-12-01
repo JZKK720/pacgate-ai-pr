@@ -34,14 +34,6 @@ fn row_to_document(row: &sqlx::postgres::PgRow) -> Document {
     }
 }
 
-pub(crate) async fn fetch_document_for_tenant(
-    state: &AppState,
-    tenant_id: &TenantId,
-    doc_id: &DocumentId,
-) -> Result<Document, ApiError> {
-    fetch_document_for_principal(state, None, tenant_id, doc_id).await
-}
-
 /// Fetch a document, enforcing the caller's matter scope when one is supplied.
 ///
 /// THE CHOKEPOINT FOR SCOPE. Every document route already resolves through this

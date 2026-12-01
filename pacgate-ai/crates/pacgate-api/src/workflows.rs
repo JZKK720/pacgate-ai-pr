@@ -2,7 +2,7 @@ use axum::{
     extract::{Extension, Path, Query, State},
     Json,
 };
-use pacgate_core::{MatterId, SoulPersona, TenantId};
+use pacgate_core::{MatterId, SoulPersona};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::ApiError, state::AppState};

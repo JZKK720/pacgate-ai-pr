@@ -8,7 +8,7 @@
 //! The vault never leaves pacgate-api. Only this module reads the mapping
 //! column; restore is an API endpoint, never an MCP tool (design 3.5).
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use pacgate_core::{DataLevel, DocumentId, MatterId, TenantId, UserId};
 use pacgate_redact::detect;
 use pacgate_redact::MappingVersion;

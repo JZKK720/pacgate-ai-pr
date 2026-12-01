@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Query, State},
-    Extension, Json,
+    Json,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;

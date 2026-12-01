@@ -6,7 +6,7 @@
 
 use axum::{
     extract::State,
-    http::{header, request::Parts, StatusCode},
+    http::header,
     response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
     Json,
 };
