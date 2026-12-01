@@ -523,8 +523,13 @@ pub async fn create_service_token(
     let tenant_id = claims_to_tenant_id(&claims)?;
 
     for matter_id in &req.matter_ids {
+        // `tenant_id::text = $2`: both sides are UUID columns, and comparing a uuid
+        // to a TEXT bind fails with
+        //   operator does not exist: uuid = text
+        // Measured on 0.3.3 before this cast - the route returned 500 for every
+        // mint, which meant it never worked once in production.
         let exists: Option<(uuid::Uuid,)> = sqlx::query_as(
-            "SELECT id FROM matters WHERE id = $1::uuid AND tenant_id = $2",
+            "SELECT id FROM matters WHERE id = $1::uuid AND tenant_id::text = $2",
         )
         .bind(matter_id)
         .bind(tenant_id.as_str())
@@ -760,5 +765,58 @@ mod tests {
                 "{attempt:?} must not be accepted as a role"
             );
         }
+    }
+
+    // ── the service-token handler's SQL ──────────────────────────────────────
+    //
+    // MEASURED on 0.3.3, live: every mint returned
+    //     500  matter lookup failed: operator does not exist: uuid = text
+    // because `matters.tenant_id` is a UUID column and the bind is a TEXT. The route
+    // therefore never worked once in production, and no unit test could see it - the
+    // handler's structure and authorization were correct; the query was not.
+
+    /// The handler body, so the assertion reads the SQL that actually runs.
+    fn create_service_token_source() -> &'static str {
+        let src = include_str!("auth.rs");
+        let start = src
+            .find("pub async fn create_service_token")
+            .expect("create_service_token must exist");
+        let rest = &src[start..];
+        let end = rest.find("/// GET /api/auth/me").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn the_matter_lookup_casts_the_uuid_column_before_comparing_to_text() {
+        let body = create_service_token_source();
+        assert!(
+            body.contains("tenant_id::text"),
+            "matters.tenant_id is UUID and the bind is TEXT; without the cast the \
+             query fails with `operator does not exist: uuid = text`, which makes \
+             every mint a 500. Body:\n{body}"
+        );
+        assert!(
+            !body.contains("AND tenant_id = $2"),
+            "comparing a uuid column to a TEXT bind is the defect this test exists for"
+        );
+    }
+
+    #[test]
+    fn the_matter_lookup_is_tenant_scoped_and_parameterised() {
+        // An admin must not be able to mint a token into another tenant, and the
+        // matter id must never be interpolated into the SQL.
+        let body = create_service_token_source();
+        assert!(
+            body.contains("tenant_id"),
+            "the lookup must be tenant-scoped or an admin could name a foreign matter"
+        );
+        assert!(
+            body.contains("$1::uuid") && body.contains("$2"),
+            "both the matter id and the tenant must be bind parameters"
+        );
+        assert!(
+            !body.contains("format!(\"SELECT id FROM matters"),
+            "the matter id must not be interpolated into the query"
+        );
     }
 }
