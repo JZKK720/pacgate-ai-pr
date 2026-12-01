@@ -183,6 +183,19 @@ pub fn build_router(state: AppState) -> Router {
         // install step. Requires a verified admin JWT: unlike /api/auth/register
         // it sits on the protected router, below the auth middleware.
         .route("/api/auth/users", post(auth::create_user))
+        // Mint a SCOPED, short-lived token for a non-human caller (a qm worker).
+        //
+        // ON THE PROTECTED ROUTER, beside /api/auth/users, and that placement is the
+        // whole security property. Measured the hard way on 0.3.2: registered on the
+        // PUBLIC router instead, this handler received no `Extension<Claims>` and
+        // axum answered `Missing request extension: Extension of type Claims` as a
+        // HTTP 500 - not a 401. A 500 for an unauthenticated request is a defect in
+        // its own right (it leaks that a route exists and skips the middleware that
+        // was supposed to guard it), and every other guarded route returns 401.
+        .route(
+            "/api/auth/service-tokens",
+            post(auth::create_service_token),
+        )
         // Apply auth middleware (verifies JWT, injects Claims)
         // then SOUL resolver (resolves soul_id → SoulPersona, injects into extensions)
         .layer(middleware::from_fn_with_state(
@@ -233,14 +246,6 @@ pub fn build_router(state: AppState) -> Router {
         // Auth endpoints (no auth required for login/register)
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/register", post(auth::register))
-        // Mint a SCOPED, short-lived token for a non-human caller (a qm worker).
-        // Admin-only, and authority comes from the token's matter allow-list rather
-        // than from an unsigned `x-qm-actor` header. See the handler for why the
-        // alternative - a pacgate password per worker - was rejected.
-        .route(
-            "/api/auth/service-tokens",
-            post(auth::create_service_token),
-        )
         // Merge protected routes
         .merge(protected)
         .layer(
@@ -249,4 +254,89 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(cors),
         )
         .with_state(state)
+}
+
+#[cfg(test)]
+mod router_placement_tests {
+    //! A route on the PUBLIC router never receives `Extension<Claims>`, so any
+    //! handler that asks for it fails at the axum extractor with
+    //! `Missing request extension ... Claims`, which surfaces as **HTTP 500** - not
+    //! 401. Measured on 0.3.2: `/api/auth/service-tokens` was registered on the
+    //! public router and answered 500 for an unauthenticated POST while every other
+    //! guarded route answered 401.
+    //!
+    //! That failure mode is invisible to a compile check and to the unit tests of the
+    //! handler itself, so it is pinned here by reading the assembled router source.
+    //! A source assertion is crude, but it is the only way to catch "the handler is
+    //! correct and the route is in the wrong layer".
+
+    const SRC: &str = include_str!("lib.rs");
+
+    /// The `build_router` function body ONLY.
+    ///
+    /// Scoped to the function on purpose: the first version of these tests counted
+    /// occurrences in the whole file and matched its own string literals, reporting
+    /// 4 registrations of a route that appears once. A gate that counts its own
+    /// text is a gate that measures nothing.
+    fn router_fn() -> &'static str {
+        let start = SRC.find("pub fn build_router").expect("build_router");
+        let rest = &SRC[start..];
+        let end = rest.find("#[cfg(test)]").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// The PROTECTED router's own body: from `let protected = Router::new()` to the
+    /// layer that installs the auth middleware. Everything registered here gets
+    /// `Extension<Claims>`; anything outside it does not.
+    fn protected_router_routes() -> &'static str {
+        let router = router_fn();
+        let start = router.find("let protected = Router::new()").expect("protected router");
+        let rest = &router[start..];
+        let end = rest
+            .find("pacgate_auth::auth_middleware")
+            .expect("auth middleware must be installed on the protected router");
+        &rest[..end]
+    }
+
+    #[test]
+    fn the_service_token_route_is_registered_once_on_the_protected_router() {
+        let router = router_fn();
+        let occurrences = router.matches("\"/api/auth/service-tokens\"").count();
+        assert_eq!(
+            occurrences, 1,
+            "the route must be registered exactly once, found {occurrences}"
+        );
+        assert!(
+            protected_router_routes().contains("/api/auth/service-tokens"),
+            "a Claims-taking handler on the public router answers 500, not 401; \
+             the route belongs beside /api/auth/users on the protected router"
+        );
+    }
+
+    #[test]
+    fn login_and_register_stay_public() {
+        // The counterpart mistake: moving these onto the protected router would make
+        // logging in require being logged in. Asserted so a future sweep that
+        // "protects everything" fails here rather than at the client.
+        let router = router_fn();
+        assert!(router.contains("\"/api/auth/login\""));
+        assert!(router.contains("\"/api/auth/register\""));
+        assert!(
+            !protected_router_routes().contains("/api/auth/login"),
+            "login must stay on the public router, or it needs a token to obtain one"
+        );
+    }
+
+    #[test]
+    fn every_route_taking_claims_is_after_the_middleware() {
+        // Any handler that names `Claims` must live inside the protected body, or the
+        // extractor fails and axum answers 500.
+        let protected = protected_router_routes();
+        for handler in ["auth::me", "auth::create_user", "auth::create_service_token"] {
+            assert!(
+                protected.contains(handler),
+                "{handler} takes Claims and must be routed on the protected layer"
+            );
+        }
+    }
 }
