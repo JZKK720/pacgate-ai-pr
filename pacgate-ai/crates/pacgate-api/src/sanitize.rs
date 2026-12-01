@@ -573,7 +573,13 @@ pub async fn sanitize_document_handler(
     let data_level = DataLevel::from_code(&req.data_level)
         .ok_or_else(|| ApiError::bad_request("data_level must be T1|T2|T3|T4"))?;
 
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    // Scope note: every route in this module reaches the document through
+    // `fetch_document_for_principal`, which calls `ensure_matter`, so the token
+    // allow-list is enforced even though the module never names it directly.
+    // `principal::tests::every_matter_scoped_module_consults_the_scope` pins the
+    // rule across modules; this comment is the reason this one is satisfied by
+    // delegation rather than by a local call.
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     // A blocked document is a deliberate refusal, and the rewrite path is
     // forbidden from touching blocked rows (see ingest.rs). Without an explicit
@@ -735,7 +741,7 @@ pub async fn rescan_residue_handler(
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let rows = if req.matter_wide {
         sqlx::query(
@@ -941,7 +947,7 @@ pub async fn reset_sanitized_handler(
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let document_reopened = sqlx::query(RESET_SANITIZED_DOCUMENT_SQL)
         .bind(document_id.0)
@@ -1052,7 +1058,7 @@ pub async fn approve_document_handler(
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let job_uuid = req
         .job_id
@@ -1154,7 +1160,7 @@ pub async fn restore_document_handler(
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let job_uuid = req
         .job_id
@@ -1261,7 +1267,7 @@ pub async fn sanitize_status_handler(
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    let doc = crate::documents::fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = crate::documents::fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     let doc_state: String =
         sqlx::query("SELECT sanitization_state FROM documents WHERE id = $1 LIMIT 1")

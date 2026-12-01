@@ -226,6 +226,8 @@ pub async fn get_matter(
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
     let (tenant_id, _) = claims_to_ids(&principal)?;
+    // A scoped worker may only reach the matters its token names.
+    principal.ensure_matter(&matter_id)?;
     let matter = state
         .matter_store
         .get(&tenant_id, &matter_id)
@@ -288,6 +290,8 @@ pub async fn patch_matter(
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
     let (tenant_id, _) = claims_to_ids(&principal)?;
+    // A scoped worker may only reach the matters its token names.
+    principal.ensure_matter(&matter_id)?;
 
     // Trim, and treat an all-whitespace key as an explicit clear rather than
     // storing "   " as an identity.
@@ -323,6 +327,8 @@ pub async fn delete_matter(
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
     let (tenant_id, _) = claims_to_ids(&principal)?;
+    // A scoped worker may only reach the matters its token names.
+    principal.ensure_matter(&matter_id)?;
     state
         .matter_store
         .delete(&tenant_id, &matter_id)
@@ -340,6 +346,8 @@ pub async fn get_matter_memory(
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
     let (tenant_id, _) = claims_to_ids(&principal)?;
+    // A scoped worker may only reach the matters its token names.
+    principal.ensure_matter(&matter_id)?;
 
     state
         .matter_store
@@ -395,6 +403,8 @@ pub async fn save_matter_memory(
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
     let (tenant_id, _) = claims_to_ids(&principal)?;
+    // A scoped worker may only reach the matters its token names.
+    principal.ensure_matter(&matter_id)?;
 
     state
         .matter_store
@@ -459,6 +469,9 @@ pub async fn list_matter_documents(
     let matter_id: MatterId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
+
+    // A scoped worker may only list the matters its token names.
+    principal.ensure_matter(&matter_id)?;
 
     state
         .matter_store

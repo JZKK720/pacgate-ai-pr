@@ -9,19 +9,13 @@ use axum::{
 use futures::stream;
 use futures::StreamExt;
 use pacgate_agent::AgentEvent;
-use pacgate_auth::Claims;
+
 use pacgate_core::{AgentMessage, MatterId, SoulPersona, TenantId};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 
 use crate::{error::ApiError, state::AppState};
 
-fn claims_to_tenant_id(claims: &Claims) -> Result<TenantId, ApiError> {
-    claims
-        .tenant_id
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))
-}
 
 fn sse_error_response(message: impl Into<String>) -> Response {
     let payload = SsePayload::Error {
@@ -232,15 +226,18 @@ fn compose_persona_prompt(soul: Option<&SoulPersona>, persona_id: Option<&str>) 
 
 pub async fn chat_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Extension(soul): Extension<Option<SoulPersona>>,
     Json(req): Json<ChatRequest>,
 ) -> Result<Json<ChatResponse>, ApiError> {
-    let tenant_id = claims_to_tenant_id(&claims)?;
+    let tenant_id = principal.tenant()?;
     let matter_id: MatterId = req
         .matter_id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
+
+    // A scoped worker may only converse about the matters it names.
+    principal.ensure_matter(&matter_id)?;
 
     state
         .matter_store
@@ -328,11 +325,11 @@ pub enum SsePayload {
 
 pub async fn chat_stream_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Extension(soul): Extension<Option<SoulPersona>>,
     Json(req): Json<ChatRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match claims_to_tenant_id(&claims) {
+    let tenant_id = match principal.tenant() {
         Ok(value) => value,
         Err(error) => return sse_error_response(error.message),
     };
@@ -341,6 +338,10 @@ pub async fn chat_stream_handler(
         Ok(value) => value,
         Err(error) => return sse_error_response(format!("invalid matter id: {error}")),
     };
+
+    if let Err(error) = principal.ensure_matter(&matter_id) {
+        return sse_error_response(error.message);
+    }
 
     if state
         .matter_store

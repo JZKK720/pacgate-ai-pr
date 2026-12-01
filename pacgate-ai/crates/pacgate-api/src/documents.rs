@@ -122,6 +122,13 @@ pub async fn upload_document(
     let matter_id = matter_id.ok_or_else(|| ApiError::bad_request("matter_id is required"))?;
     let (filename, bytes) = upload.ok_or_else(|| ApiError::bad_request("no file field in multipart upload"))?;
 
+    // SCOPE BEFORE THE TENANT LOOKUP. The tenant check alone let a scoped worker
+    // upload into any matter of its tenant - reads went through
+    // `fetch_document_for_principal`, but this write path resolved the matter
+    // directly, so the scope was never consulted. Checked first so a refused
+    // upload has not even confirmed the matter exists.
+    principal.ensure_matter(&matter_id)?;
+
     state
         .matter_store
         .get(&tenant_id, &matter_id)

@@ -257,9 +257,38 @@ mod tests {
         assert_eq!(human().role().expect("humans have a role"), "attorney");
     }
 
+    /// THE REGRESSION THIS MODULE EXISTS FOR, as a coverage gate.
+    ///
+    /// The first version of this change converted the handlers to the new
+    /// principal and stopped there: reads went through `ensure_matter`, but
+    /// uploads, chat, workflows, sanitize jobs and every matter route still
+    /// resolved the matter directly. A scoped worker could therefore reach ANY
+    /// matter of its tenant - the token's allow-list was never consulted.
+    ///
+    /// This is a source-level check because the omission is precisely a missing
+    /// call, and a missing call cannot fail a behavioural test that never
+    /// exercises that route with a service token. Every module that accepts a
+    /// matter id must consult the scope.
     #[test]
-    fn a_service_token_without_a_user_cannot_own_a_document() {
-        let anonymous = Caller::Service(ServiceToken {
+    fn every_matter_scoped_module_consults_the_scope() {
+        for (name, source) in [
+            ("documents.rs", include_str!("documents.rs")),
+            ("matters.rs", include_str!("matters.rs")),
+            ("sanitize.rs", include_str!("sanitize.rs")),
+            ("search.rs", include_str!("search.rs")),
+            ("chat.rs", include_str!("chat.rs")),
+            ("workflows.rs", include_str!("workflows.rs")),
+            ("workspace.rs", include_str!("workspace.rs")),
+            ("agui.rs", include_str!("agui.rs")),
+        ] {
+            assert!(
+                source.contains("ensure_matter"),
+                "{name} accepts a matter id but never consults the token scope"
+            );
+        }
+    }
+    #[test]
+    fn a_service_token_without_a_user_cannot_own_a_document() {        let anonymous = Caller::Service(ServiceToken {
             user_id: None,
             ..match service(&["m"]) {
                 Caller::Service(s) => s,

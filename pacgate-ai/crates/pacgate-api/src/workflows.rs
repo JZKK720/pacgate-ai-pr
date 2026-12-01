@@ -2,18 +2,10 @@ use axum::{
     extract::{Extension, Path, Query, State},
     Json,
 };
-use pacgate_auth::Claims;
 use pacgate_core::{MatterId, SoulPersona, TenantId};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::ApiError, state::AppState};
-
-fn claims_to_tenant_id(claims: &Claims) -> Result<TenantId, ApiError> {
-    claims
-        .tenant_id
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkflowSummary {
@@ -216,7 +208,7 @@ pub struct ExecuteStepResult {
 /// Body: { "matter_id": "...", "persona_id": "optional-uuid", "dd_domain": "optional-domain" }
 pub async fn execute_workflow(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Extension(soul): Extension<Option<SoulPersona>>,
     Path(id): Path<String>,
     Json(req): Json<ExecuteWorkflowRequest>,
@@ -228,11 +220,14 @@ pub async fn execute_workflow(
     let workflow_id: pacgate_core::WorkflowId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid workflow id: {e}")))?;
-    let tenant_id = claims_to_tenant_id(&claims)?;
+    let tenant_id = principal.tenant()?;
     let matter_id: MatterId = req
         .matter_id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
+
+    // A scoped worker may only execute a workflow against a matter it names.
+    principal.ensure_matter(&matter_id)?;
 
     state
         .matter_store
