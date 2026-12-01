@@ -171,6 +171,18 @@ pub async fn create_matter(
         return Err(ApiError::bad_request("matter name must not be empty"));
     }
 
+    // A matter-scoped worker may not CREATE matters, and this is not a formality:
+    // the token's authority is a fixed allow-list of existing matters. Letting it
+    // create one would let it mint the very scope it is restricted to, and then
+    // act in it. Creating a matter is a human act - the person accountable for
+    // the engagement opens it.
+    if principal.system_role().is_none() {
+        return Err(ApiError::forbidden(
+            "a scoped service token cannot create a matter; its authority is the \
+             allow-list of matters that already exist",
+        ));
+    }
+
     let (tenant_id, created_by) = claims_to_ids(&principal)?;
     let external_key = req
         .external_key

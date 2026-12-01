@@ -269,6 +269,29 @@ mod tests {
     /// call, and a missing call cannot fail a behavioural test that never
     /// exercises that route with a service token. Every module that accepts a
     /// matter id must consult the scope.
+    /// A scoped worker must not be able to mint its own scope.
+    ///
+    /// The token authority is a fixed allow-list of EXISTING matters. If it
+    /// could create one, it could widen its own reach and then act in it, which
+    /// turns a bounded credential into an unbounded one in two calls.
+    #[test]
+    fn a_scoped_worker_cannot_create_a_matter() {
+        let source = include_str!("matters.rs");
+        let start = source.find("pub async fn create_matter").expect("create_matter");
+        let rest = &source[start..];
+        let end = rest.find("pub async fn list_matters").unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("system_role().is_none()"),
+            "create_matter must refuse a principal with no human system role"
+        );
+        assert!(
+            body.contains("ApiError::forbidden"),
+            "creating a matter with a service token is a refusal, not a silent allow"
+        );
+    }
+
     #[test]
     fn every_matter_scoped_module_consults_the_scope() {
         for (name, source) in [
