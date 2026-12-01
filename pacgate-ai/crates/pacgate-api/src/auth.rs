@@ -4,7 +4,6 @@ use axum::{
     extract::State,
     Json,
 };
-use pacgate_auth::Claims;
 use pacgate_core::TenantId;
 use serde::{Deserialize, Serialize};
 
