@@ -120,6 +120,121 @@ if ($p -eq '401' -or $p -eq '403') { Ok "protected route refuses anon ($p)" }
 elseif ($p -eq '200') { Bad 'protected route served ANONYMOUSLY (auth regression)' }
 else { Bad "protected route -> $p (expected 401/403)" }
 
+# ── Service-token lane: the route that shipped broken TWICE ────────────────
+#
+# WHY THIS LANE EXISTS. `/api/auth/service-tokens` was published broken in 0.3.2
+# and again in 0.3.3, and each defect was invisible to the whole Rust suite:
+#
+#   0.3.2  registered on the PUBLIC router -> `500 Missing request extension:
+#          Claims` for an unauthenticated caller, where every sibling route
+#          answers 401. The handler was correct; the route was in the wrong layer.
+#   0.3.3  moved to the protected router, but the SQL compared a UUID column to a
+#          TEXT bind -> `500 operator does not exist: uuid = text` on EVERY mint.
+#          The route had never worked once.
+#
+# Both were found by calling the endpoint and by nothing else. Neither `cargo
+# test` nor a code review could see them: one is a router placement, the other is
+# a Postgres type resolution. This lane is the missing check, and it asserts the
+# three properties those two failures violated.
+$svcUrl = 'http://localhost:8089/pacgate/api/auth/service-tokens'
+$svcAnon = (& curl.exe -s -o NUL -w '%{http_code}' --max-time 15 -X POST $svcUrl `
+    -H 'Content-Type: application/json' -d '{"subject":"probe","matter_ids":["x"]}' 2>&1 | Out-String).Trim()
+
+if ($svcAnon -eq '401' -or $svcAnon -eq '403') {
+    Ok "service-token route refuses anon with $svcAnon (guarded like its siblings)"
+}
+elseif ($svcAnon -eq '500') {
+    # The 0.3.2 shape, stated as its own failure so the message names the cause.
+    Bad "service-token route returned 500 for an anonymous POST - a Claims-taking handler on the public router does exactly this (the 0.3.2 defect)"
+}
+elseif ($svcAnon -eq '404') {
+    Bad 'service-token route is 404 - the route is absent from the RUNNING image (stale image, or the route was dropped)'
+}
+else { Bad "service-token route -> $svcAnon for anon (expected 401/403)" }
+
+# Now the part that only a real mint can prove. An admin token is needed, and the
+# credentials live in the bundle .env; without them this is CANNOT-CHECK, not a
+# pass - a route that refuses callers must never be reported as working.
+$envPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/client-bundle/.env'
+$adminEmail = $null; $adminPassword = $null
+if (Test-Path $envPath) {
+    $adminEmail = (Select-String -Path $envPath -Pattern '^\s*PACGATE_API_EMAIL=(.+)$' | Select-Object -First 1)
+    $adminPassword = (Select-String -Path $envPath -Pattern '^\s*PACGATE_API_PASSWORD=(.+)$' | Select-Object -First 1)
+    if ($adminEmail) { $adminEmail = $adminEmail.Matches[0].Groups[1].Value.Trim() }
+    if ($adminPassword) { $adminPassword = $adminPassword.Matches[0].Groups[1].Value.Trim() }
+}
+
+if (-not $adminEmail -or -not $adminPassword) {
+    Skip 'service-token mint (no PACGATE_API_EMAIL/PASSWORD in the bundle .env)'
+}
+else {
+    # The matter id is taken from the deployment, not invented: a mint against a
+    # matter that does not exist is a 400 by design, which would look like a
+    # broken route.
+    $matterId = (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c `
+        "SELECT matter_id FROM kb_chunks GROUP BY matter_id ORDER BY count(*) DESC LIMIT 1;" 2>&1 | Out-String).Trim()
+
+    $loginBody = @{ email = $adminEmail; password = $adminPassword } | ConvertTo-Json -Compress
+    $loginRaw = (& curl.exe -s --max-time 20 -X POST 'http://localhost:8089/pacgate/api/auth/login' `
+        -H 'Content-Type: application/json' -d $loginBody 2>&1 | Out-String)
+    $adminToken = $null
+    try { $adminToken = ($loginRaw | ConvertFrom-Json).token } catch { }
+    if (-not $adminToken) {
+        Skip "service-token mint (admin login did not return a token; body: $($loginRaw.Substring(0, [Math]::Min(80, $loginRaw.Length))) )"
+    }
+    elseif (-not $matterId) {
+        Skip 'service-token mint (no matter with chunks to scope the token to)'
+    }
+    else {
+        $mintBody = @{ subject = 'smoke-probe@pacgate'; matter_ids = @($matterId) } | ConvertTo-Json -Compress
+        $mintRaw = (& curl.exe -s --max-time 30 -X POST $svcUrl `
+            -H 'Content-Type: application/json' -H "Authorization: Bearer $adminToken" `
+            -d $mintBody 2>&1 | Out-String)
+        $mint = $null
+        try { $mint = $mintRaw | ConvertFrom-Json } catch { }
+
+        if (-not $mint -or -not $mint.token) {
+            if ($mintRaw -match 'uuid = text') {
+                # The 0.3.3 shape, named so the message is actionable.
+                Bad 'service-token mint 500s with `operator does not exist: uuid = text` - matters.tenant_id is UUID, the bind is TEXT (the 0.3.3 defect)'
+            }
+            else {
+                Bad "service-token mint failed (`$($mintRaw.Substring(0, [Math]::Min(160, $mintRaw.Length)))`)"
+            }
+        }
+        else {
+            Ok "admin minted a scoped token (ttl $($mint.expires_in_seconds)s, $($mint.matter_ids.Count) matter(s))"
+
+            # The token must carry scope and NOT carry a role, or it is a
+            # full-privilege credential wearing a scope's clothes.
+            $parts = "$($mint.token)".Split('.')
+            $claims = $null
+            if ($parts.Count -eq 3) {
+                $pad = $parts[1].Replace('-', '+').Replace('_', '/')
+                while ($pad.Length % 4) { $pad += '=' }
+                try { $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pad)) | ConvertFrom-Json } catch { }
+            }
+            if (-not $claims) { Bad 'minted token is not a parseable JWT' }
+            else {
+                if ($claims.token_kind -eq 'service') { Ok "token_kind=service (distinguishes it from a user token)" }
+                else { Bad "token_kind='$($claims.token_kind)' (expected 'service')" }
+                if (-not $claims.PSObject.Properties.Name.Contains('role')) { Ok 'token carries NO role claim (authority is its scope only)' }
+                else { Bad "token carries role='$($claims.role)' - a service token must not be a full principal" }
+                if ($claims.matter_ids -and @($claims.matter_ids).Count -ge 1) { Ok "token scope names $((@($claims.matter_ids)).Count) matter(s)" }
+                else { Bad 'token carries no matter_ids - the scope is empty' }
+            }
+
+            # A service token must not be able to mint another: that is the
+            # escalation this whole mechanism exists to prevent.
+            $selfMint = (& curl.exe -s -o NUL -w '%{http_code}' --max-time 20 -X POST $svcUrl `
+                -H 'Content-Type: application/json' -H "Authorization: Bearer $($mint.token)" `
+                -d $mintBody 2>&1 | Out-String).Trim()
+            if ($selfMint -eq '401' -or $selfMint -eq '403') { Ok "a service token cannot mint another ($selfMint)" }
+            else { Bad "a service token minted another token ($selfMint) - privilege escalation" }
+        }
+    }
+}
+
 # ── Lane 2: pacgate-mcp (the 0.1.21 fix) ────────────────────────────────────
 Lane 'pacgate-mcp'
 # Tool count. The hardcoded '16' went stale at 5fc63e1 (workspace + present_files
