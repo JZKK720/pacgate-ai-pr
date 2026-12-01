@@ -186,7 +186,23 @@ else {
         Skip 'service-token mint (no matter with chunks to scope the token to)'
     }
     else {
-        $mintBody = @{ subject = 'smoke-probe@pacgate'; matter_ids = @($matterId) } | ConvertTo-Json -Compress
+        # The actor user id is read from the SAME database the API trusts, rather
+        # than invented: a mint now requires a provisioned account, because the
+        # token's claims carry that id into documents.owner_id and audit_log.
+        $actorUserId = (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c `
+            "SELECT id FROM users WHERE email = '$adminEmail' LIMIT 1;" 2>&1 | Out-String).Trim()
+        if (-not $actorUserId) {
+            Skip 'service-token mint (could not resolve the admin user id for the token actor)'
+            $mintBody = $null
+        }
+        else {
+            $mintBody = @{
+                subject    = 'smoke-probe@pacgate'
+                user_id    = $actorUserId
+                matter_ids = @($matterId)
+            } | ConvertTo-Json -Compress
+        }
+        if ($mintBody) {
         $mintRaw = (& curl.exe -s --max-time 30 -X POST $svcUrl `
             -H 'Content-Type: application/json' -H "Authorization: Bearer $adminToken" `
             -d $mintBody 2>&1 | Out-String)
@@ -231,6 +247,7 @@ else {
                 -d $mintBody 2>&1 | Out-String).Trim()
             if ($selfMint -eq '401' -or $selfMint -eq '403') { Ok "a service token cannot mint another ($selfMint)" }
             else { Bad "a service token minted another token ($selfMint) - privilege escalation" }
+        }
         }
     }
 }

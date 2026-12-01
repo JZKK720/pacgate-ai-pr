@@ -141,7 +141,9 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), TenantError> {
         sqlx::raw_sql(document_extractions)
             .execute(&mut *conn)
             .await
-            .map_err(|e| TenantError::Migration(e.to_string()))
+            .map_err(|e| TenantError::Migration(e.to_string()))?;
+
+        Ok::<(), TenantError>(())
     }
     .await;
 

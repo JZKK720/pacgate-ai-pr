@@ -53,20 +53,38 @@ pub async fn auth_middleware(
         }
     };
 
-    // Verify token
-    match auth.verify_token(token) {
-        Ok(claims) => {
+    // Try the scoped service-token shape first. It must never be decoded as a
+    // human Claims value: a service token carries no role and an explicit matter
+    // allow-list, so accepting it as a user principal would bypass route policy.
+    match auth.verify_service_token(token) {
+        Ok(Some(service)) => {
             debug!(
-                "auth middleware: verified user={} tenant={} role={}",
-                claims.sub, claims.tenant_id, claims.role
+                "auth middleware: verified service subject={} tenant={} matters={}",
+                service.subject,
+                service.tenant_id,
+                service.matter_ids.len()
             );
-            // Inject claims into request extensions
             let mut request = request;
-            request.extensions_mut().insert(claims);
+            request.extensions_mut().insert(service);
             Ok(next.run(request).await)
         }
+        Ok(None) => match auth.verify_token(token) {
+            Ok(claims) => {
+                debug!(
+                    "auth middleware: verified user={} tenant={} role={}",
+                    claims.sub, claims.tenant_id, claims.role
+                );
+                let mut request = request;
+                request.extensions_mut().insert(claims);
+                Ok(next.run(request).await)
+            }
+            Err(e) => {
+                debug!("auth middleware: token verification failed: {}", e);
+                Err(StatusCode::UNAUTHORIZED)
+            }
+        },
         Err(e) => {
-            debug!("auth middleware: token verification failed: {}", e);
+            debug!("auth middleware: service-token verification failed: {}", e);
             Err(StatusCode::UNAUTHORIZED)
         }
     }
@@ -108,4 +126,35 @@ pub async fn soul_resolver_middleware(
     let mut request = request;
     request.extensions_mut().insert(soul);
     Ok(next.run(request).await)
+}
+
+#[cfg(test)]
+mod middleware_tests {
+    fn auth_middleware_source() -> &'static str {
+        include_str!("middleware.rs")
+    }
+
+    #[test]
+    fn service_tokens_are_verified_before_user_claims() {
+        let source = auth_middleware_source();
+        let service_at = source
+            .find("verify_service_token(token)")
+            .expect("middleware must try service-token verification");
+        let claims_at = source
+            .find("verify_token(token)")
+            .expect("middleware must retain user-token verification");
+        assert!(
+            service_at < claims_at,
+            "a service token must be verified before the user Claims shape"
+        );
+        assert!(
+            source.contains("request.extensions_mut().insert(service)"),
+            "service-token scope must be injected separately, not as Claims"
+        );
+        assert!(
+            source.contains("Ok(None) => match auth.verify_token(token)")
+                && source.contains("Ok(Some(service))"),
+            "service verification must branch as Some(service) then None -> user verification"
+        );
+    }
 }

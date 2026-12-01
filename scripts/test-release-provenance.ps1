@@ -169,6 +169,17 @@ $pins = @([regex]::Matches((Get-Content 'deploy/client-bundle/compose.prod.yaml'
     'ghcr\.io/(?<ns>[A-Za-z0-9._-]+)/(?<repo>[A-Za-z0-9._-]+):(?<tag>\d+\.\d+\.\d+)') |
     ForEach-Object { [pscustomobject]@{ Ns = $_.Groups['ns'].Value; Repo = $_.Groups['repo'].Value; Tag = $_.Groups['tag'].Value } } |
     Sort-Object Ns, Repo -Unique)
+if ($pins.Count -gt 0) {
+    $derivedRepos = @('openviking-postgres','qm-pacgate-sandbox-local')
+    foreach ($repo in $derivedRepos) {
+        $pins += [pscustomobject]@{
+            Ns = 'jzkk720'
+            Repo = $repo
+            Tag = $Version
+        }
+    }
+    $pins = @($pins | Sort-Object Ns, Repo -Unique)
+}
 if ($pins.Count -eq 0) {
     Fail 'could not derive any first-party image pins from compose.prod.yaml'
     Write-Host ''

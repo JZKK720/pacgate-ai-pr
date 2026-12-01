@@ -159,6 +159,8 @@ async fn main() -> anyhow::Result<()> {
     // Migrations — tenant schema, then RAG schema (kb_chunks + pgvector).
     pacgate_tenant::run_migrations(&pool).await?;
     pacgate_rag::RagStore::run_migrations(&pool).await?;
+    let lineage_sql = include_str!("../../../../migrations/010_document_lineage.sql");
+    sqlx::raw_sql(lineage_sql).execute(&pool).await?;
 
     let tenant_store = TenantStore::new(pool.clone());
     let matter_store = MatterStore::new(pool.clone());

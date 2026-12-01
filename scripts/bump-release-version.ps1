@@ -552,7 +552,7 @@ try {
     # NAMESPACE: jzkk720 is the release authority and the only namespace clients pull
     # from. This line named the retired `pacgate-ai` mirror, so following it verbatim
     # checked the wrong namespace and reported 404s that looked like a broken release.
-    Write-Output "  3. python scripts/check-ghcr-anon.py $To pacgate-api pacgate-mcp ocr-service deer-flow-pacgate deer-flow-frontend-pacgate laya-serve"
+    Write-Output "  3. python scripts/check-ghcr-anon.py $To pacgate-api pacgate-mcp ocr-service deer-flow-pacgate deer-flow-frontend-pacgate laya-serve openviking-postgres qm-pacgate-sandbox-local"
     Write-Output "  4. pwsh -File scripts/test-release-provenance.ps1 -Version $To   # the objective done-signal"
 }
 finally {

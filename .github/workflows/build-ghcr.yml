@@ -462,6 +462,41 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
 
+      # ── OpenViking Postgres-derived account store ───────────────────────
+      # This image is separate from the upstream OpenViking digest. It adds the
+      # psycopg v3 driver and ships init.sql for an explicit account-store cutover.
+      - name: Build & push openviking-postgres
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/openviking-postgres
+          file: deploy/openviking-postgres/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.ns.outputs.prefix }}/openviking-postgres:${{ steps.tag.outputs.tag }}
+            ${{ steps.ns.outputs.prefix }}/openviking-postgres:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+
+      # ── QM sandbox local exec-daemon wrapper ──────────────────────────
+      # The upstream sandbox base is not itself a Pacgate release. This wrapper
+      # is first-party and must be pullable on fresh AIPCs.
+      - name: Build & push qm-pacgate-sandbox-local
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/qm-pacgate/sandbox-local
+          file: deploy/qm-pacgate/sandbox-local/Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:${{ steps.tag.outputs.tag }}
+            ${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+
       - name: Verify image manifest (anonymous HEAD)
         run: |
           # Two things this step must get right, both learned the hard way:
@@ -477,7 +512,7 @@ jobs:
           ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
 
           echo "Verifying ghcr.io/${PREFIX#ghcr.io/}/*:$TAG"
-          for img in pacgate-api pacgate-mcp ocr-service laya-serve deer-flow-pacgate deer-flow-frontend-pacgate; do
+          for img in pacgate-api pacgate-mcp ocr-service laya-serve deer-flow-pacgate deer-flow-frontend-pacgate openviking-postgres qm-pacgate-sandbox-local; do
             # laya-serve is OPT-IN (compose profile "laya") and its build step is
             # continue-on-error, so its absence is a legitimate outcome that must not
             # fail the run. Measured 2026-11-09 on run 42593956222: all five required

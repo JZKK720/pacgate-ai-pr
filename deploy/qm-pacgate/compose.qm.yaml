@@ -145,7 +145,7 @@ services:
       # REQUIRED: 0.1.18 refuses a custom provider whose baseUrl is a private address
       # (an SSRF control) and logs "resolves to a private network address" otherwise.
       # Without this every session turn fails with a bare "Connection error."
-      PRIVATE_NETWORK_ALLOWED_ORIGINS: http://host.docker.internal:11434
+      PRIVATE_NETWORK_ALLOWED_ORIGINS: http://host.docker.internal:11434,http://pacgate-mcp:8000
       PI_MODEL: ${PI_MODEL:-minimax-m3.1-flash:cloud}
       PI_DETECT_MODEL: ${PI_DETECT_MODEL:-minimax-m3.1-flash:cloud}
       PI_TITLE_MODEL: ${PI_TITLE_MODEL:-minimax-m3.1-flash:cloud}
@@ -170,9 +170,15 @@ services:
       SANDBOX_BACKEND: local
       QM_CORE_CONTAINER: qm-pacgate-core
       DEPLOYMENT_LAYER: /layer
-      # The local backend boots this image for the exec daemon. Machine-local tag,
-      # built from deploy/qm-pacgate/sandbox-local/.
-      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-qm-pacgate-sandbox-local:latest}
+      # The local backend boots this image for the exec daemon.
+      #
+      # IT IS PUBLISHED BY CI NOW. It used to be a machine-local tag built by
+      # `setup-qm.ps1`, which meant a fresh AIPC had to compile it before its
+      # first sandbox call and no other machine could pull it. `build-ghcr.yml`
+      # publishes `ghcr.io/jzkk720/qm-pacgate-sandbox-local:<release>`, so the pin
+      # below is what a client actually runs. The installer still builds a local
+      # fallback for a machine that is offline.
+      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.4}
       FLY_SANDBOX_APP_NAME: pacgate-sandboxes
       # nginx routes the metadata API under /pacgate/; sandbox tools follow suit.
       #

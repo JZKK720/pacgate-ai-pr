@@ -788,25 +788,33 @@ QM_PUBLIC_URL=$qmPublicUrl
 
     # 8a-2. The LOCAL sandbox backend's exec-daemon wrapper image
     # (plan 025, live E2E 2026-10-05). SANDBOX_BACKEND=local reads
-    # LOCAL_SANDBOX_IMAGE=qm-pacgate-sandbox-local:latest: the published
-    # pacgate-sandboxes image only carries the TOOLING (its CMD is an idle
-    # sleep loop) while the local backend requires an exec daemon (microvm-
-    # agent on :8080). Nothing else builds this image, so a fresh AIPC would
-    # fail preflight with "image not found" at the first sandbox call. Build it
-    # from the tracked wrapper (deploy/qm-pacgate/sandbox-local/). The build is
-    # idempotent; a re-run reuses cached layers.
-    if (Test-Path 'sandbox-local\Dockerfile') {
-        Write-Host "`nBuilding the sandbox exec-daemon wrapper (qm-pacgate-sandbox-local:latest)..." -ForegroundColor Cyan
+    # LOCAL_SANDBOX_IMAGE: the published pacgate-sandboxes image only carries the
+    # TOOLING (its CMD is an idle sleep loop) while the local backend requires an
+    # exec daemon (microvm-agent on :8080).
+    #
+    # PULL FIRST, BUILD AS FALLBACK. This image used to exist only as a
+    # machine-local tag, which is why the sandbox lane was the one thing a fresh
+    # AIPC could not get from the registry. `build-ghcr.yml` now publishes it, so
+    # the installer pulls the release tag and only compiles when the pull fails
+    # (air-gapped machine, or a release that did not publish it).
+    $sandboxImage = if ($env:LOCAL_SANDBOX_IMAGE) { $env:LOCAL_SANDBOX_IMAGE } else { 'ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.4' }
+    Write-Host "`nResolving the sandbox exec-daemon wrapper ($sandboxImage)..." -ForegroundColor Cyan
+    docker pull $sandboxImage 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[OK] Wrapper image pulled from GHCR" -ForegroundColor Green
+    }
+    elseif (Test-Path 'sandbox-local\Dockerfile') {
+        Write-Host "[WARN] Pull failed - building the wrapper locally from sandbox-local\." -ForegroundColor Yellow
         docker buildx build --platform linux/amd64 --provenance=false --load `
-            -t qm-pacgate-sandbox-local:latest sandbox-local
+            -t $sandboxImage sandbox-local
         if ($LASTEXITCODE -ne 0) {
             Write-Host "ERROR: sandbox-local wrapper build failed - the SANDBOX_BACKEND=local lane will not boot." -ForegroundColor Red
             exit 1
         }
-        Write-Host "[OK] Wrapper image built" -ForegroundColor Green
+        Write-Host "[OK] Wrapper image built locally" -ForegroundColor Green
     }
     else {
-        Write-Host "[WARN] sandbox-local\Dockerfile not staged - cannot build the exec-daemon wrapper." -ForegroundColor Yellow
+        Write-Host "[WARN] Wrapper image unavailable (pull failed, no sandbox-local\Dockerfile staged)." -ForegroundColor Yellow
         Write-Host "       The sandbox lane will fail preflight until this image exists." -ForegroundColor Yellow
     }
 

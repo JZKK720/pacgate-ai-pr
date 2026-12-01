@@ -1,26 +1,22 @@
 use axum::{
-    extract::{Extension, Multipart, Path, Query, State},
+    extract::{Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::Response,
     Json,
 };
-use pacgate_auth::Claims;
 use pacgate_core::{Document, DocumentFormat, DocumentId, MatterId, TenantId, UserId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use crate::{error::ApiError, state::AppState};
 
-pub(crate) fn claims_to_ids(claims: &Claims) -> Result<(TenantId, UserId), ApiError> {
-    let tenant_id: TenantId = claims
-        .tenant_id
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))?;
-    let user_id: UserId = claims
-        .sub
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid user_id in token: {e}")))?;
-    Ok((tenant_id, user_id))
+pub(crate) fn claims_to_ids(
+    principal: &crate::principal::MatterPrincipal,
+) -> Result<(TenantId, UserId), ApiError> {
+    // Derived from the PRINCIPAL, not from a synthesized `Claims`. A service
+    // token has no role and a mandatory matter list, so projecting it into the
+    // human claims struct would be the escalation this split exists to prevent.
+    Ok((principal.tenant()?, principal.actor()?))
 }
 
 fn row_to_document(row: &sqlx::postgres::PgRow) -> Document {
@@ -43,6 +39,24 @@ pub(crate) async fn fetch_document_for_tenant(
     tenant_id: &TenantId,
     doc_id: &DocumentId,
 ) -> Result<Document, ApiError> {
+    fetch_document_for_principal(state, None, tenant_id, doc_id).await
+}
+
+/// Fetch a document, enforcing the caller's matter scope when one is supplied.
+///
+/// THE CHOKEPOINT FOR SCOPE. Every document route already resolves through this
+/// lookup, so enforcing here means a route added later inherits the check instead
+/// of silently omitting it - the same argument that produced `egress`.
+///
+/// `None` is for internal callers (ingest, sanitize jobs, seed) that have already
+/// resolved the tenant from a verified principal or from the job itself and never
+/// had a service token to honour.
+pub(crate) async fn fetch_document_for_principal(
+    state: &AppState,
+    principal: Option<&crate::principal::MatterPrincipal>,
+    tenant_id: &TenantId,
+    doc_id: &DocumentId,
+) -> Result<Document, ApiError> {
     let row = sqlx::query(
         "SELECT id, matter_id, tenant_id, name, format, version, storage_path, owner_id, created_at, updated_at
          FROM documents WHERE id = $1 AND tenant_id = $2 LIMIT 1",
@@ -56,7 +70,13 @@ pub(crate) async fn fetch_document_for_tenant(
         other => ApiError::internal(other.to_string()),
     })?;
 
-    Ok(row_to_document(&row))
+    let document = row_to_document(&row);
+
+    if let Some(principal) = principal {
+        principal.ensure_matter(&document.matter_id)?;
+    }
+
+    Ok(document)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -65,10 +85,10 @@ pub(crate) async fn fetch_document_for_tenant(
 
 pub async fn upload_document(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     mut multipart: Multipart,
 ) -> Result<Json<Document>, ApiError> {
-    let (tenant_id, user_id) = claims_to_ids(&claims)?;
+    let (tenant_id, user_id) = claims_to_ids(&principal)?;
     let mut matter_id: Option<MatterId> = None;
     let mut upload: Option<(String, Vec<u8>)> = None;
 
@@ -123,29 +143,29 @@ pub async fn upload_document(
 
 pub async fn get_document(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):     Path<String>,
 ) -> Result<Json<Document>, ApiError> {
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     let doc_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
-    Ok(Json(fetch_document_for_tenant(&state, &tenant_id, &doc_id).await?))
+    Ok(Json(fetch_document_for_principal(&state, Some(&principal), &tenant_id, &doc_id).await?))
 }
 
 pub async fn extract_document_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
 ) -> Result<Json<crate::extract::ExtractedDocument>, ApiError> {
-    let (tenant_id, user_id) = claims_to_ids(&claims)?;
+    let (tenant_id, user_id) = claims_to_ids(&principal)?;
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
 
     // The document's matter scopes the call; fetch it to enforce the tenant
     // boundary before extracting.
-    let doc = fetch_document_for_tenant(&state, &tenant_id, &document_id).await?;
+    let doc = fetch_document_for_principal(&state, Some(&principal), &tenant_id, &document_id).await?;
 
     // THE EGRESS CHOKEPOINT. This handler used to check the tenant and nothing
     // else, so it returned the body text of a `pending` or `blocked` document -
@@ -161,7 +181,7 @@ pub async fn extract_document_handler(
             matter_id: &doc.matter_id,
             document_id: &document_id,
             purpose: crate::egress::ReadPurpose::Extract,
-            role: &claims.role,
+            role: principal.audit_role(),
         },
     )
     .await?;
@@ -248,15 +268,15 @@ async fn redacted_extraction(
 
 pub async fn delete_document(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):     Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     let doc_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
 
-    fetch_document_for_tenant(&state, &tenant_id, &doc_id).await?;
+    fetch_document_for_principal(&state, Some(&principal), &tenant_id, &doc_id).await?;
 
     state
         .doc_store
@@ -269,15 +289,15 @@ pub async fn delete_document(
 
 pub async fn list_versions(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):     Path<String>,
 ) -> Result<Json<Vec<Document>>, ApiError> {
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     let doc_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
 
-    fetch_document_for_tenant(&state, &tenant_id, &doc_id).await?;
+    fetch_document_for_principal(&state, Some(&principal), &tenant_id, &doc_id).await?;
 
     let documents = state
         .doc_store
@@ -342,12 +362,12 @@ fn download_body_for(state: &str, format: &DocumentFormat) -> DownloadBody {
 /// revision yields this one's.
 async fn readable_document_text(
     state: &AppState,
-    claims: &Claims,
+    principal: &crate::principal::MatterPrincipal,
     tenant_id: &TenantId,
     user_id: &UserId,
     document_id: &DocumentId,
 ) -> Result<(Document, String), ApiError> {
-    let doc = fetch_document_for_tenant(state, tenant_id, document_id).await?;
+    let doc = fetch_document_for_principal(state, Some(principal), tenant_id, document_id).await?;
 
     let admission = crate::egress::assert_readable(
         state,
@@ -361,7 +381,7 @@ async fn readable_document_text(
             // deliberately state-identical across purposes so either would do -
             // naming the honest one keeps the audit row meaningful.
             purpose: crate::egress::ReadPurpose::Download,
-            role: &claims.role,
+            role: principal.audit_role(),
         },
     )
     .await?;
@@ -397,10 +417,10 @@ async fn readable_document_text(
 
 pub async fn redline_documents(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path((id, other_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let (tenant_id, user_id) = claims_to_ids(&claims)?;
+    let (tenant_id, user_id) = claims_to_ids(&principal)?;
     let base_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
@@ -411,9 +431,9 @@ pub async fn redline_documents(
     // Read both sides through the same two steps every body-returning path uses:
     // tenant-scoped fetch, then the egress chokepoint.
     let (base_doc, base_text) =
-        readable_document_text(&state, &claims, &tenant_id, &user_id, &base_id).await?;
+        readable_document_text(&state, &principal, &tenant_id, &user_id, &base_id).await?;
     let (_, revised_text) =
-        readable_document_text(&state, &claims, &tenant_id, &user_id, &revised_id).await?;
+        readable_document_text(&state, &principal, &tenant_id, &user_id, &revised_id).await?;
 
     let bytes = pacgate_docx::diff_documents_with(
         &base_text,
@@ -421,7 +441,7 @@ pub async fn redline_documents(
         &pacgate_docx::RedlineOptions {
             // The acting principal, not a fixed string: an unattributed tracked
             // change is not a legal deliverable.
-            author: claims.sub.clone(),
+            author: principal.actor()?.as_str(),
             ..Default::default()
         },
     )
@@ -470,6 +490,147 @@ impl ResolveMode {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct LinkLineageRequest {
+    pub base_document_id: String,
+    pub revised_document_id: String,
+    pub matter_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LinkLineageResponse {
+    pub base_document_id: String,
+    pub revised_document_id: String,
+    pub relation_type: &'static str,
+}
+
+pub async fn link_document_lineage(
+    State(state): State<AppState>,
+    principal: crate::principal::MatterPrincipal,
+    Json(req): Json<LinkLineageRequest>,
+) -> Result<Json<LinkLineageResponse>, ApiError> {
+    let tenant_id = principal.tenant()?;
+    let matter_id: MatterId = req
+        .matter_id
+        .parse()
+        .map_err(|e| ApiError::bad_request(format!("invalid matter_id: {e}")))?;
+    principal.ensure_matter(&matter_id)?;
+    let base_id: DocumentId = req
+        .base_document_id
+        .parse()
+        .map_err(|e| ApiError::bad_request(format!("invalid base_document_id: {e}")))?;
+    let revised_id: DocumentId = req
+        .revised_document_id
+        .parse()
+        .map_err(|e| ApiError::bad_request(format!("invalid revised_document_id: {e}")))?;
+
+    if base_id == revised_id {
+        return Err(ApiError::bad_request(
+            "base_document_id and revised_document_id must be distinct",
+        ));
+    }
+
+    // A supersession edge is a DAG, and every edge must join two live documents
+    // of one matter. The PK and the distinct-documents CHECK cannot express
+    // either rule, so both are decided here, before the write.
+    //
+    // The reverse check is the one that matters for retrieval: if `revised`
+    // already supersedes `base`, adding the opposite edge makes BOTH documents
+    // stale and the matter loses the clause entirely.
+    let reverse: Option<(uuid::Uuid,)> = sqlx::query_as(
+        "SELECT base_document_id FROM document_lineage
+         WHERE tenant_id = $1 AND matter_id = $2
+           AND base_document_id = $3 AND revised_document_id = $4
+         LIMIT 1",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(revised_id.0)
+    .bind(base_id.0)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(format!("lineage reverse lookup failed: {e}")))?;
+
+    if reverse.is_some() {
+        return Err(ApiError::conflict(format!(
+            "{} already supersedes {}; the opposite edge would make both stale",
+            revised_id.as_str(),
+            base_id.as_str()
+        )));
+    }
+
+    // Cycle check: refuse the edge when `base` is already reachable FROM
+    // `revised` through existing supersession edges.
+    let creates_cycle: Option<(uuid::Uuid,)> = sqlx::query_as(
+        "WITH RECURSIVE reachable(id) AS (
+             SELECT revised_document_id FROM document_lineage
+              WHERE tenant_id = $1 AND matter_id = $2 AND base_document_id = $3
+             UNION
+             SELECT dl.revised_document_id FROM document_lineage dl
+               JOIN reachable r ON dl.base_document_id = r.id
+              WHERE dl.tenant_id = $1 AND dl.matter_id = $2
+         )
+         SELECT id FROM reachable WHERE id = $4 LIMIT 1",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(revised_id.0)
+    .bind(base_id.0)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(format!("lineage cycle check failed: {e}")))?;
+
+    if creates_cycle.is_some() {
+        return Err(ApiError::conflict(format!(
+            "{} is already downstream of {}; this edge would create a supersession cycle",
+            base_id.as_str(),
+            revised_id.as_str()
+        )));
+    }
+
+    let scope_row: Option<(uuid::Uuid,)> = sqlx::query_as(
+        "SELECT b.id FROM documents b
+         JOIN documents r ON r.matter_id = b.matter_id
+                        AND r.tenant_id = b.tenant_id
+         WHERE b.id = $1 AND r.id = $2
+           AND b.tenant_id = $3 AND b.matter_id = $4
+           AND r.tenant_id = $3 AND r.matter_id = $4",
+    )
+    .bind(base_id.0)
+    .bind(revised_id.0)
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(format!("lineage scope lookup failed: {e}")))?;
+
+    if scope_row.is_none() {
+        return Err(ApiError::not_found(
+            "one or both documents are not in this tenant/matter",
+        ));
+    }
+
+    sqlx::query(
+        "INSERT INTO document_lineage
+             (tenant_id, matter_id, base_document_id, revised_document_id, relation_type)
+         VALUES ($1, $2, $3, $4, 'supersedes')
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(base_id.0)
+    .bind(revised_id.0)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(format!("lineage insert failed: {e}")))?;
+
+    Ok(Json(LinkLineageResponse {
+        base_document_id: base_id.as_str(),
+        revised_document_id: revised_id.as_str(),
+        relation_type: "supersedes",
+    }))
+}
+
 /// `POST /api/documents/:id/redline/:other_id/resolve/:mode` -> the resolved text.
 ///
 /// WHY A SERVER-SIDE RESOLVE (measured 2026-11-30, live stack)
@@ -492,10 +653,10 @@ impl ResolveMode {
 /// anything is generated.
 pub async fn resolve_redline_documents(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path((id, other_id, mode)): Path<(String, String, String)>,
 ) -> Result<Response, ApiError> {
-    let (tenant_id, user_id) = claims_to_ids(&claims)?;
+    let (tenant_id, user_id) = claims_to_ids(&principal)?;
     let Some(mode) = ResolveMode::from_path(&mode) else {
         return Err(ApiError::bad_request(format!(
             "resolve mode must be 'accept' or 'reject', got '{mode}'"
@@ -509,9 +670,9 @@ pub async fn resolve_redline_documents(
         .map_err(|e| ApiError::bad_request(format!("invalid other document id: {e}")))?;
 
     let (base_doc, base_text) =
-        readable_document_text(&state, &claims, &tenant_id, &user_id, &base_id).await?;
+        readable_document_text(&state, &principal, &tenant_id, &user_id, &base_id).await?;
     let (_, revised_text) =
-        readable_document_text(&state, &claims, &tenant_id, &user_id, &revised_id).await?;
+        readable_document_text(&state, &principal, &tenant_id, &user_id, &revised_id).await?;
 
     // Build the redline, then resolve it. Building is not wasted work: it is the
     // only way to guarantee the resolved text matches the document a reviewer was
@@ -520,7 +681,7 @@ pub async fn resolve_redline_documents(
         &base_text,
         &revised_text,
         &pacgate_docx::RedlineOptions {
-            author: claims.sub.clone(),
+            author: principal.actor()?.as_str(),
             ..Default::default()
         },
     )
@@ -561,16 +722,16 @@ pub async fn resolve_redline_documents(
 /// the other: the caller gets text only if BOTH calls succeed.
 pub async fn download_document(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):     Path<String>,
     Query(query): Query<DownloadQuery>,
 ) -> Result<Response, ApiError> {
-    let (tenant_id, user_id) = claims_to_ids(&claims)?;
+    let (tenant_id, user_id) = claims_to_ids(&principal)?;
     let doc_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
 
-    let doc = fetch_document_for_tenant(&state, &tenant_id, &doc_id).await?;
+    let doc = fetch_document_for_principal(&state, Some(&principal), &tenant_id, &doc_id).await?;
 
     // Egress gate (design 5.1): export/download refuses anything that is not
     // 'sanitized' or explicitly 'never'. 'pending' is the default state, so a
@@ -590,7 +751,7 @@ pub async fn download_document(
             matter_id: &doc.matter_id,
             document_id: &doc_id,
             purpose: crate::egress::ReadPurpose::Download,
-            role: &claims.role,
+            role: principal.audit_role(),
         },
     )
     .await?;
@@ -747,16 +908,16 @@ pub struct EditDocumentRequest {
 
 pub async fn edit_document(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):      Path<String>,
     Json(req):     Json<EditDocumentRequest>,
 ) -> Result<Json<Document>, ApiError> {
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     let doc_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
 
-    fetch_document_for_tenant(&state, &tenant_id, &doc_id).await?;
+    fetch_document_for_principal(&state, Some(&principal), &tenant_id, &doc_id).await?;
 
     let document = state
         .doc_store
@@ -775,15 +936,15 @@ pub async fn edit_document(
 
 pub async fn accept_changes(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):     Path<String>,
 ) -> Result<Json<Document>, ApiError> {
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     let doc_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
 
-    fetch_document_for_tenant(&state, &tenant_id, &doc_id).await?;
+    fetch_document_for_principal(&state, Some(&principal), &tenant_id, &doc_id).await?;
 
     let document = state
         .doc_store
@@ -857,7 +1018,7 @@ mod resolve_tests {
     //! return the RESULTING TEXT. Text, not a package, so this route does not become
     //! the binary exit the egress gate exists to prevent.
 
-    use super::ResolveMode;
+    use super::{LinkLineageRequest, ResolveMode};
 
     #[test]
     fn resolve_mode_accepts_and_rejects_from_the_path_spelling() {
@@ -872,6 +1033,18 @@ mod resolve_tests {
         assert!(ResolveMode::from_path("accepted").is_none());
         assert!(ResolveMode::from_path("").is_none());
         assert!(ResolveMode::from_path("ACCEPT").is_none());
+    }
+
+    #[test]
+    fn lineage_request_round_trips_all_scope_fields() {
+        let req: LinkLineageRequest = serde_json::from_value(serde_json::json!({
+            "base_document_id": "550e8400-e29b-41d4-a716-446655440000",
+            "revised_document_id": "550e8400-e29b-41d4-a716-446655440001",
+            "matter_id": "550e8400-e29b-41d4-a716-446655440002"
+        }))
+        .expect("valid lineage payload");
+        assert_ne!(req.base_document_id, req.revised_document_id);
+        assert!(!req.matter_id.is_empty());
     }
 }
 

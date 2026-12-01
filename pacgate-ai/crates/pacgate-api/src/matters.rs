@@ -1,9 +1,8 @@
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Path, State},
     http::HeaderMap,
     Json,
 };
-use pacgate_auth::Claims;
 use pacgate_core::{DocumentStore, Matter, MatterId, TenantId, UserId};
 use pacgate_tenant::TenantError;
 use serde::Deserialize;
@@ -18,17 +17,9 @@ pub struct CreateMatterRequest {
     pub persona_id:  Option<String>,
 }
 
-/// Parse tenant_id and user_id from JWT Claims.
-fn claims_to_ids(claims: &Claims) -> Result<(TenantId, UserId), ApiError> {
-    let tenant_id: TenantId = claims
-        .tenant_id
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))?;
-    let user_id: UserId = claims
-        .sub
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid user_id in token: {e}")))?;
-    Ok((tenant_id, user_id))
+/// Tenant and actor, from the caller principal (human or scoped service token).
+fn claims_to_ids(principal: &crate::principal::MatterPrincipal) -> Result<(TenantId, UserId), ApiError> {
+    Ok((principal.tenant()?, principal.actor()?))
 }
 
 fn matter_memory_path(
@@ -173,14 +164,14 @@ fn check_revision(current: &serde_json::Value, expected: Option<u64>) -> Result<
 }
 pub async fn create_matter(
     State(state):      State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Json(req):         Json<CreateMatterRequest>,
 ) -> Result<Json<Matter>, ApiError> {
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("matter name must not be empty"));
     }
 
-    let (tenant_id, created_by) = claims_to_ids(&claims)?;
+    let (tenant_id, created_by) = claims_to_ids(&principal)?;
     let external_key = req
         .external_key
         .as_deref()
@@ -215,9 +206,9 @@ pub async fn create_matter(
 
 pub async fn list_matters(
     State(state):      State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
 ) -> Result<Json<Vec<Matter>>, ApiError> {
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     let matters = state
         .matter_store
         .list(&tenant_id)
@@ -228,13 +219,13 @@ pub async fn list_matters(
 
 pub async fn get_matter(
     State(state):      State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):          Path<String>,
 ) -> Result<Json<Matter>, ApiError> {
     let matter_id: MatterId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     let matter = state
         .matter_store
         .get(&tenant_id, &matter_id)
@@ -275,14 +266,19 @@ pub struct PatchMatterRequest {
 /// re-persona are separate concerns with their own audit requirements.
 pub async fn patch_matter(
     State(state):      State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):          Path<String>,
     Json(req):         Json<PatchMatterRequest>,
 ) -> Result<Json<Matter>, ApiError> {
     // Admin only: the key is what qm and the sync tool bind a matter to, so any
     // attorney could otherwise capture another matter's inbound integration
     // traffic by claiming its key.
-    if claims.system_role != crate::auth::PLATFORM_ADMIN_ROLE {
+    //
+    // A SERVICE TOKEN CANNOT PASS THIS. `system_role` lives on the human claims
+    // struct only, so a scoped worker has no role to compare - and granting one
+    // by default here would let a matter-scoped credential rewrite the external
+    // identity other integrations bind to.
+    if principal.system_role() != Some(crate::auth::PLATFORM_ADMIN_ROLE) {
         return Err(ApiError::forbidden(
             "Setting a matter external key requires the admin role.",
         ));
@@ -291,7 +287,7 @@ pub async fn patch_matter(
     let matter_id: MatterId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
 
     // Trim, and treat an all-whitespace key as an explicit clear rather than
     // storing "   " as an identity.
@@ -321,12 +317,12 @@ pub async fn patch_matter(
 
 pub async fn delete_matter(
     State(state):      State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):          Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {    let matter_id: MatterId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     state
         .matter_store
         .delete(&tenant_id, &matter_id)
@@ -337,13 +333,13 @@ pub async fn delete_matter(
 
 pub async fn get_matter_memory(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let matter_id: MatterId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
 
     state
         .matter_store
@@ -366,7 +362,7 @@ pub async fn get_matter_memory(
 
 pub async fn save_matter_memory(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(memory): Json<serde_json::Value>,
@@ -398,7 +394,7 @@ pub async fn save_matter_memory(
     let matter_id: MatterId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
 
     state
         .matter_store
@@ -456,10 +452,10 @@ pub async fn save_matter_memory(
 
 pub async fn list_matter_documents(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id):     Path<String>,
 ) -> Result<Json<Vec<pacgate_core::Document>>, ApiError> {
-    let (tenant_id, _) = claims_to_ids(&claims)?;
+    let (tenant_id, _) = claims_to_ids(&principal)?;
     let matter_id: MatterId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;

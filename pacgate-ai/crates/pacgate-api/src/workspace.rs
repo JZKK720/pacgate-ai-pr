@@ -21,11 +21,10 @@
 //! tenant-scoped like every other matter route.
 
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Path, State},
     Json,
 };
-use pacgate_auth::Claims;
-use pacgate_core::{MatterId, TenantId};
+use pacgate_core::MatterId;
 use serde::Serialize;
 use sqlx::Row;
 
@@ -83,16 +82,14 @@ fn workspace_query_error(e: sqlx::Error, what: &str) -> ApiError {
 
 pub async fn get_matter_workspace(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
 ) -> Result<Json<MatterWorkspace>, ApiError> {
     let matter_id: MatterId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid matter id: {e}")))?;
-    let tenant_id: TenantId = claims
-        .tenant_id
-        .parse()
-        .map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))?;
+    let tenant_id = principal.tenant()?;
+    principal.ensure_matter(&matter_id)?;
 
     // Tenant boundary first: a matter from another tenant reads as 404,
     // mirroring get_matter.

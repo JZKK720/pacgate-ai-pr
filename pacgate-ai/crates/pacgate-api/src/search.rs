@@ -5,6 +5,7 @@ use axum::{
     Extension, Json,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
 use crate::{error::ApiError, state::AppState};
 
@@ -73,6 +74,14 @@ pub struct KbSearchResultResponse {
     pub source_doc: String,
     pub page: Option<u32>,
     pub data_level: String,
+    /// Other documents that carried this same text verbatim and were collapsed into
+    /// this hit. Empty when the text is unique to one document.
+    ///
+    /// Reported rather than silently dropped: "one document says this" and "four
+    /// documents say this identically" are different answers to a due-diligence
+    /// question, and the caller cannot tell them apart otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub also_in_documents: Vec<String>,
 }
 
 /// A search result in the API response format.
@@ -205,7 +214,7 @@ pub(crate) fn resolve_max_data_level(
 /// - T4: all, including special sensitive
 pub async fn kb_search(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Query(params): Query<KbSearchQueryParams>,
 ) -> Result<Json<Vec<KbSearchResultResponse>>, ApiError> {
     if params.q.trim().is_empty() {
@@ -220,7 +229,12 @@ pub async fn kb_search(
     // Scope to the caller's tenant, like every other matter-scoped handler.
     // Resolving `PACGATE_DEFAULT_TENANT` instead meant a token from tenant A
     // searched tenant B's chunks whenever the deployment was not single-tenant.
-    let (tenant_id, _user_id) = crate::documents::claims_to_ids(&claims)?;
+    let (tenant_id, _user_id) = crate::documents::claims_to_ids(&principal)?;
+
+    // A service token's scope is the matter allow-list, and it is enforced before
+    // any query runs: fetching and then discarding is a scope check that already
+    // paid for the disclosure.
+    principal.ensure_matter(&matter_id)?;
 
     // Build SearchFilter from query params
     let mut filter = pacgate_rag::SearchFilter::new();
@@ -270,6 +284,78 @@ pub async fn kb_search(
         .await
         .map_err(|e| ApiError::internal(format!("RAG search failed: {e}")))?;
 
+    let mut results = results;
+    if matches!(
+        std::env::var("PACGATE_GRAPH_RETRIEVAL")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    ) {
+        let tokens = pacgate_rag::extract_placeholder_tokens(&params.q);
+        if !tokens.is_empty() {
+            let sibling_rows = sqlx::query(
+                "SELECT el.token, c.content
+                 FROM entity_links el
+                 JOIN kb_chunks c
+                   ON c.id = el.chunk_id
+                  AND c.tenant_id = el.tenant_id
+                  AND c.matter_id = el.matter_id
+                 WHERE el.tenant_id = $1 AND el.matter_id = $2
+                   AND el.token = ANY($3)
+                   AND c.sanitization_state IN ('sanitized', 'never')
+                   AND c.data_level IN ('T1', 'T2', 'T3')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM document_lineage dl
+                       WHERE dl.tenant_id = c.tenant_id
+                         AND dl.matter_id = c.matter_id
+                         AND dl.base_document_id = c.document_id
+                         AND dl.relation_type = 'supersedes'
+                   )",
+            )
+            .bind(tenant_id.0)
+            .bind(matter_id.0)
+            .bind(&tokens)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %error,
+                    "entity-link expansion unavailable; keeping baseline retrieval"
+                );
+                Vec::new()
+            });
+
+            let sibling_rows: Vec<(String, String)> = sibling_rows
+                .iter()
+                .filter_map(|row| {
+                    let token: String = row.try_get("token").ok()?;
+                    let content: String = row.try_get("content").ok()?;
+                    Some((token, content))
+                })
+                .collect();
+            let query_tokens: Vec<String> = tokens.clone();
+            let sibling_refs: Vec<(&str, &str)> = sibling_rows
+                .iter()
+                .map(|(token, content)| (token.as_str(), content.as_str()))
+                .collect();
+            let expanded = pacgate_rag::expand_by_tokens(&sibling_refs, &query_tokens);
+            for content in expanded {
+                if !results.iter().any(|r| r.content == content) {
+                    results.push(pacgate_rag::KbSearchResult {
+                        content,
+                        score: 0.0,
+                        source_doc: "entity-link".to_string(),
+                        page: None,
+                        data_level: pacgate_core::DataLevel::T3ProjectSpecific,
+                        also_in_documents: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
     // pgvector returns the `top_k` least-distant chunks for ANY query, so on a
     // populated matter this is never empty - a query sharing no term with the
     // corpus still comes back looking like an answer. Cosine score cannot
@@ -290,8 +376,8 @@ pub async fn kb_search(
         return Ok(Json(Vec::new()));
     }
 
-    let response: Vec<KbSearchResultResponse> = results
-        .iter()
+    let response: Vec<KbSearchResultResponse> = pacgate_rag::dedupe_across_documents(results)
+        .into_iter()
         .map(|r| KbSearchResultResponse {
             content: r.content.clone(),
             score: r.score,
@@ -300,6 +386,7 @@ pub async fn kb_search(
             // The chunk's own level, not the filter ceiling. Echoing `max_dl`
             // labelled a T1 chunk as T3 whenever the caller widened the filter.
             data_level: r.data_level.code().to_string(),
+            also_in_documents: r.also_in_documents.clone(),
         })
         .collect();
 
@@ -422,16 +509,48 @@ mod gate_tests {
         // searched tenant B's chunks in any multi-tenant deployment.
         let body = kb_search_source();
         assert!(
-            body.contains("Extension(claims): Extension<pacgate_auth::Claims>"),
-            "kb_search must take the caller's claims"
+            body.contains("crate::principal::MatterPrincipal"),
+            "kb_search must take the caller principal, which is what carries scope"
         );
         assert!(
-            body.contains("claims_to_ids(&claims)"),
-            "kb_search must derive the tenant from the JWT"
+            body.contains("claims_to_ids(&principal)"),
+            "kb_search must derive the tenant from the verified caller"
         );
         assert!(
             !body.contains("default_tenant"),
             "kb_search must not fall back to the configured default tenant"
+        );
+    }
+
+    #[test]
+    fn graph_retrieval_is_explicitly_flagged_and_scope_safe() {
+        let body = kb_search_source();
+        assert!(
+            body.contains("PACGATE_GRAPH_RETRIEVAL"),
+            "graph expansion must be opt-in"
+        );
+        assert!(
+            body.contains("el.tenant_id = $1") && body.contains("el.matter_id = $2"),
+            "entity expansion must remain tenant/matter scoped"
+        );
+        assert!(
+            body.contains("c.sanitization_state IN ('sanitized', 'never')")
+                && body.contains("c.data_level IN ('T1', 'T2', 'T3')")
+                && body.contains("NOT EXISTS"),
+            "entity expansion must inherit the RAG safety and lineage gates"
+        );
+    }
+
+    #[test]
+    fn graph_retrieval_does_not_replace_the_existing_ranker() {
+        let body = kb_search_source();
+        assert!(
+            body.contains("let expanded = pacgate_rag::expand_by_tokens"),
+            "graph retrieval must expand candidates, not replace the ranker"
+        );
+        assert!(
+            body.contains("shares_no_term(&results"),
+            "precision suppression must still run after graph expansion"
         );
     }
 
@@ -456,7 +575,7 @@ mod gate_tests {
         // A scope check that happens after the query has already run is not a
         // scope check. Assert the order, not just the presence.
         let body = kb_search_source();
-        let claims_at = body.find("claims_to_ids(&claims)").expect("claims");
+        let claims_at = body.find("claims_to_ids(&principal)").expect("principal");
         let search_at = body.find(".search(&tenant_id").expect("search call");
         assert!(
             claims_at < search_at,

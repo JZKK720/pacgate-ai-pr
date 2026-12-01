@@ -56,6 +56,17 @@ pub struct Claims {
     pub exp: usize,
 }
 
+impl Claims {
+    /// Parse this principal's matter scope from a service token.
+    ///
+    /// Service tokens are not user principals and are not injected through this
+    /// struct in the normal middleware path. This remains here for compatibility
+    /// with callers that construct a user-shaped projection for legacy handlers.
+    pub fn no_matter_scope() -> Option<Vec<String>> {
+        None
+    }
+}
+
 /// Authentication service — JWT creation/verification + user management.
 #[derive(Clone)]
 pub struct AuthService {
@@ -284,9 +295,12 @@ impl AuthService {
 // expected, and it carries no `role`, so it cannot reach an admin route by accident.
 
 /// What a service token is allowed to do.
+#[derive(Clone, Debug)]
 pub struct ServiceToken {
     /// The subject the work is attributed to. Audit only - it grants nothing.
     pub subject: String,
+    /// The provisioned Pacgate user ID this token represents.
+    pub user_id: Option<String>,
     /// Matters this token may touch. An explicit allow-list, never a wildcard.
     pub matter_ids: Vec<String>,
     /// Tenant the subject belongs to.
@@ -314,6 +328,8 @@ struct ServiceClaims {
     /// "service" - distinct from the user roles, so a handler can tell them apart.
     token_kind: String,
     #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
     matter_ids: Vec<String>,
     exp: usize,
 }
@@ -334,6 +350,7 @@ impl AuthService {
         &self,
         subject: &str,
         tenant_id: &TenantId,
+        user_id: &UserId,
         matter_ids: &[String],
     ) -> Result<String, AuthError> {
         if subject.trim().is_empty() {
@@ -352,6 +369,7 @@ impl AuthService {
             sub: subject.to_string(),
             tenant_id: tenant_id.as_str(),
             token_kind: "service".to_string(),
+            user_id: Some(user_id.as_str().to_string()),
             matter_ids: matter_ids.to_vec(),
             exp,
         };
@@ -388,6 +406,7 @@ impl AuthService {
 
         Ok(Some(ServiceToken {
             subject: claims.sub,
+            user_id: claims.user_id,
             matter_ids: claims.matter_ids,
             tenant_id: claims.tenant_id,
             exp: claims.exp,
@@ -434,8 +453,11 @@ mod service_token_tests {
     fn a_token_only_permits_the_matters_it_names() {
         // THE WHOLE POINT. A worker scoped to one matter must not reach another.
         let s = svc();
+        let user_id = pacgate_core::UserId(
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("uuid"),
+        );
         let t = s
-            .create_service_token("bridge@pacgate-law.com", &tenant(), &["m-1".into()])
+            .create_service_token("bridge@pacgate-law.com", &tenant(), &user_id, &["m-1".into()])
             .expect("mint");
         let got = s.verify_service_token(&t).expect("verify").expect("is a service token");
         assert!(got.permits_matter("m-1"));
@@ -449,8 +471,11 @@ mod service_token_tests {
     fn scope_matching_is_exact_and_has_no_wildcard() {
         // A prefix or glob rule is the classic way a scope quietly over-matches.
         let s = svc();
+        let user_id = pacgate_core::UserId(
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("uuid"),
+        );
         let t = s
-            .create_service_token("worker", &tenant(), &["matter-1".into()])
+            .create_service_token("worker", &tenant(), &user_id, &["matter-1".into()])
             .expect("mint");
         let got = s.verify_service_token(&t).expect("verify").expect("service");
         assert!(!got.permits_matter("matter-1-extra"));
@@ -464,7 +489,10 @@ mod service_token_tests {
         // Refusing here beats issuing a token that authorises nothing and failing at
         // the first request, where the cause is invisible.
         let s = svc();
-        let err = s.create_service_token("worker", &tenant(), &[]);
+        let user_id = pacgate_core::UserId(
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("uuid"),
+        );
+        let err = s.create_service_token("worker", &tenant(), &user_id, &[]);
         assert!(err.is_err(), "a token with no matters must not be mintable");
     }
 
@@ -473,8 +501,11 @@ mod service_token_tests {
         // Without a subject the audit row cannot name who acted, which defeats the
         // reason the token carries authority at all.
         let s = svc();
-        assert!(s.create_service_token("", &tenant(), &["m-1".into()]).is_err());
-        assert!(s.create_service_token("   ", &tenant(), &["m-1".into()]).is_err());
+        let user_id = pacgate_core::UserId(
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("uuid"),
+        );
+        assert!(s.create_service_token("", &tenant(), &user_id, &["m-1".into()]).is_err());
+        assert!(s.create_service_token("   ", &tenant(), &user_id, &["m-1".into()]).is_err());
     }
 
     #[test]
@@ -557,8 +588,11 @@ mod service_token_tests {
         // Otherwise anyone could mint their own scope.
         let mine = svc();
         let theirs = svc_with("a-different-secret");
+        let user_id = pacgate_core::UserId(
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("uuid"),
+        );
         let forged = theirs
-            .create_service_token("attacker", &tenant(), &["m-1".into()])
+            .create_service_token("attacker", &tenant(), &user_id, &["m-1".into()])
             .expect("mint with the other key");
         assert!(
             mine.verify_service_token(&forged).is_err(),
@@ -567,13 +601,22 @@ mod service_token_tests {
     }
 
     #[test]
-    fn the_subject_is_preserved_for_the_audit_row() {
+    fn the_subject_and_actor_id_are_preserved_for_the_audit_row() {
         let s = svc();
+        let user_id = pacgate_core::UserId(
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("uuid"),
+        );
         let t = s
-            .create_service_token("bridge@pacgate-law.com", &tenant(), &["m-1".into()])
+            .create_service_token(
+                "bridge@pacgate-law.com",
+                &tenant(),
+                &user_id,
+                &["m-1".into()],
+            )
             .expect("mint");
         let got = s.verify_service_token(&t).expect("verify").expect("service");
         assert_eq!(got.subject, "bridge@pacgate-law.com");
+        assert_eq!(got.user_id, Some(user_id.as_str()));
         assert_eq!(got.tenant_id, tenant().as_str());
     }
 

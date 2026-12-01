@@ -63,7 +63,7 @@
     "core": {
       "SANDBOX_BACKEND": "local",
       "OPENAI_BASE_URL": "http://host.docker.internal:11434/v1",
-      "PRIVATE_NETWORK_ALLOWED_ORIGINS": "http://host.docker.internal:11434",
+      "PRIVATE_NETWORK_ALLOWED_ORIGINS": "http://host.docker.internal:11434,http://pacgate-mcp:8000",
       "QM_CORE_CONTAINER": "qm-pacgate-core",
       "PI_MODEL": "minimax-m3.1-flash:cloud",
       "PI_DETECT_MODEL": "minimax-m3.1-flash:cloud",

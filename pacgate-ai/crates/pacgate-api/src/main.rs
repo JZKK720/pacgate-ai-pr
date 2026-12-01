@@ -90,8 +90,19 @@ async fn main() -> anyhow::Result<()> {
     // nonexistent table and document review/generation returned no grounding.
     // If pgvector is unavailable, log and continue so the rest of the API still
     // boots (RAG search will return 503 rather than crash the whole server).
-    if let Err(error) = pacgate_rag::RagStore::run_migrations(&pool).await {
-        tracing::warn!(%error, "RAG migrations failed; RAG search will be unavailable");
+    match pacgate_rag::RagStore::run_migrations(&pool).await {
+        Ok(()) => {
+            let lineage_sql =
+                include_str!("../../../migrations/010_document_lineage.sql");
+            sqlx::raw_sql(lineage_sql)
+                .execute(&pool)
+                .await
+                .map_err(|e| anyhow::anyhow!("lineage migration failed after RAG migration: {e}"))?;
+            tracing::info!("Lineage and entity-link migrations applied");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "RAG migrations failed; RAG search and lineage entity tables will be unavailable");
+        }
     }
 
     // Create stores

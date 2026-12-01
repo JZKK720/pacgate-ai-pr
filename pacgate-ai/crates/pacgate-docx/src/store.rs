@@ -133,11 +133,57 @@ impl FsDocumentStore {
             ))
         })?;
 
-        self.insert_doc_row(
+        let inserted = self.insert_doc_row(
             matter_id, &tenant_id, stem, format, version, &rel_path, owner_id,
         )
         .await
-        .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))
+        .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))?;
+
+        // A re-upload of the same name is a NEW VERSION of one family, so the
+        // previous version is stale the moment this one lands. Without this row
+        // both versions stay retrievable and the old clause keeps answering -
+        // which is the gate-base-gate / gate-rev-gate defect reached through the
+        // ordinary upload path.
+        //
+        // The predecessor is selected EXPLICITLY by (matter, name, version - 1).
+        // Asking for the latest document in the family here would return the row
+        // just inserted, and the "supersession" would then point at itself.
+        //
+        // Version 1 has no predecessor, and a failure to write the edge must not
+        // lose an upload that already succeeded: the document is stored, so the
+        // lineage gap is reported rather than turned into a failed request.
+        if version > 1 {
+            let previous = sqlx::query(
+                "SELECT id, matter_id, tenant_id, name, format, version, storage_path, owner_id, created_at, updated_at
+                 FROM documents WHERE matter_id = $1 AND name = $2 AND version = $3 LIMIT 1",
+            )
+            .bind(matter_id.0)
+            .bind(stem)
+            .bind((version - 1) as i32)
+            .fetch_optional(&self.db)
+            .await;
+
+            match previous {
+                Ok(Some(row)) => {
+                    let base = row_to_document(&row);
+                    if let Err(error) = self.record_supersession(&base, &inserted).await {
+                        tracing::warn!(
+                            %error,
+                            base = %base.id.0,
+                            revised = %inserted.id.0,
+                            "upload stored but supersession lineage was not recorded"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    "upload stored but the previous version could not be read for lineage"
+                ),
+            }
+        }
+
+        Ok(inserted)
     }
 
     pub async fn download_bytes(
@@ -230,6 +276,26 @@ impl FsDocumentStore {
         Ok(row_to_document(&row))
     }
 
+    async fn record_supersession(
+        &self,
+        base: &Document,
+        revised: &Document,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO document_lineage
+                 (tenant_id, matter_id, base_document_id, revised_document_id, relation_type)
+             VALUES ($1, $2, $3, $4, 'supersedes')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(base.tenant_id.0)
+        .bind(base.matter_id.0)
+        .bind(base.id.0)
+        .bind(revised.id.0)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn apply_edit_to_family(
         &self,
         id: &DocumentId,
@@ -265,7 +331,7 @@ impl FsDocumentStore {
             pacgate_core::PacgateError::StorageError(format!("write failed: {}", e))
         })?;
 
-        self.insert_doc_row(
+        let revised = self.insert_doc_row(
             &doc.matter_id,
             &doc.tenant_id,
             &doc.name,
@@ -275,7 +341,11 @@ impl FsDocumentStore {
             &doc.owner_id,
         )
         .await
-        .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))
+        .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))?;
+        self.record_supersession(&doc, &revised)
+            .await
+            .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))?;
+        Ok(revised)
     }
 
     pub async fn accept_latest_changes(&self, id: &DocumentId) -> pacgate_core::Result<Document> {
@@ -304,7 +374,7 @@ impl FsDocumentStore {
             pacgate_core::PacgateError::StorageError(format!("write failed: {}", e))
         })?;
 
-        self.insert_doc_row(
+        let revised = self.insert_doc_row(
             &doc.matter_id,
             &doc.tenant_id,
             &doc.name,
@@ -314,7 +384,11 @@ impl FsDocumentStore {
             &doc.owner_id,
         )
         .await
-        .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))
+        .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))?;
+        self.record_supersession(&doc, &revised)
+            .await
+            .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))?;
+        Ok(revised)
     }
 
     pub async fn delete_document_family(&self, id: &DocumentId) -> pacgate_core::Result<()> {
@@ -798,7 +872,7 @@ impl DocumentStore for FsDocumentStore {
             pacgate_core::PacgateError::StorageError(format!("write failed: {}", e))
         })?;
 
-        self.insert_doc_row(
+        let revised = self.insert_doc_row(
             &doc.matter_id,
             &doc.tenant_id,
             &doc.name,
@@ -808,7 +882,11 @@ impl DocumentStore for FsDocumentStore {
             &doc.owner_id,
         )
         .await
-        .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))
+        .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))?;
+        self.record_supersession(&doc, &revised)
+            .await
+            .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))?;
+        Ok(revised)
     }
 
     #[instrument(skip(self))]
@@ -868,6 +946,56 @@ impl DocumentStore for FsDocumentStore {
 mod tests {
     use super::*;
     use pacgate_core::DocumentFormat;
+
+    #[test]
+    fn edits_and_acceptances_must_record_supersession_lineage() {
+        let src = include_str!("store.rs");
+        assert!(
+            src.contains("INSERT INTO document_lineage"),
+            "the document store must own the supersession write"
+        );
+        let edit_start = src.find("pub async fn apply_edit_to_family").expect("edit");
+        let edit_rest = &src[edit_start..];
+        let edit_end = edit_rest.find("pub async fn accept_latest_changes").unwrap_or(edit_rest.len());
+        let edit_body = &edit_rest[..edit_end];
+        assert!(
+            edit_body.contains("record_supersession(&doc, &revised)"),
+            "tracked edits must insert a base/revised supersession row"
+        );
+
+        let accept_start = src.find("pub async fn accept_latest_changes").expect("accept");
+        let accept_rest = &src[accept_start..];
+        let accept_end = accept_rest.find("pub async fn delete_document_family").unwrap_or(accept_rest.len());
+        let accept_body = &accept_rest[..accept_end];
+        assert!(
+            accept_body.contains("record_supersession(&doc, &revised)"),
+            "accepting tracked changes must insert a base/revised supersession row"
+        );
+    }
+
+    #[test]
+    fn a_reupload_of_the_same_name_supersedes_the_previous_version() {
+        // A re-upload is how a client sends a revised contract: same filename,
+        // new bytes. The old version stays in `documents` with its own id and its
+        // chunks stay in `kb_chunks`, so without a lineage row the STALE clause
+        // keeps answering alongside the current one. That is the documented
+        // gate-base-gate / gate-rev-gate defect, reached through the ordinary
+        // upload path rather than through tracked edits.
+        let src = include_str!("store.rs");
+        let start = src.find("pub async fn upload_bytes").expect("upload_bytes");
+        let rest = &src[start..];
+        let end = rest.find("pub async fn download_bytes").unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("record_supersession"),
+            "a new version of an existing document must record base -> revised"
+        );
+        assert!(
+            body.contains("latest_version"),
+            "the superseded document is the previous version of the same family"
+        );
+    }
 
     /// The regression this fixes: `read_to_string` on a DOCX (a ZIP) fails
     /// with "stream did not contain valid UTF-8" - the exact error the client

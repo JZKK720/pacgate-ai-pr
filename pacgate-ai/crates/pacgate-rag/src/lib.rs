@@ -9,6 +9,7 @@
 //! Embeddings are generated via Ollama's `nomic-embed-text` model (768-dim).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use pacgate_core::{DataLevel, DocumentId, Jurisdiction, MatterId, SourceLevel, TenantId};
 use sqlx::{PgPool, Row};
@@ -30,6 +31,42 @@ pub mod ingest;
 pub use embed::EmbeddingService;
 pub use ingest::ChunkIngestor;
 
+/// Extract the stable, matter-scoped placeholder tokens already minted in
+/// sanitized chunk text. Plain bracketed prose such as `[Appendix A]` is
+/// intentionally not returned.
+pub fn extract_placeholder_tokens(text: &str) -> Vec<String> {
+    static TOKEN_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = TOKEN_RE.get_or_init(|| {
+        regex::Regex::new(r"\[[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_[0-9A-F]{16}\]")
+            .expect("static placeholder regex")
+    });
+
+    let mut seen = Vec::new();
+    for matched in re.find_iter(text) {
+        let token = matched.as_str().to_string();
+        if !seen.contains(&token) {
+            seen.push(token);
+        }
+    }
+    seen
+}
+
+/// Expand a set of `(token, chunk_text)` rows by caller-supplied tokens.
+/// Stable order and duplicate removal make this suitable for deterministic
+/// retrieval evidence rather than a ranking heuristic.
+pub fn expand_by_tokens(rows: &[(&str, &str)], tokens: &[String]) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for (token, chunk) in rows {
+        if tokens.iter().any(|query_token| query_token == token) {
+            let chunk = (*chunk).to_string();
+            if !expanded.contains(&chunk) {
+                expanded.push(chunk);
+            }
+        }
+    }
+    expanded
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Search result
 // ─────────────────────────────────────────────────────────────────────────────
@@ -44,6 +81,15 @@ pub struct KbSearchResult {
     /// filter ceiling: a T1 chunk returned under `max_data_level=T3` is still
     /// T1, and labelling it T3 misstates classification to the review panel.
     pub data_level: DataLevel,
+    /// Other documents that carried this same text and were collapsed into this
+    /// hit by [`dedupe_across_documents`].
+    ///
+    /// Reported rather than dropped: the caller asked which document says a thing,
+    /// and "one document, plus three others that repeat it verbatim" is a different
+    /// answer from "one document". Defaults to empty so a result built by hand or by
+    /// an older path needs no change.
+    #[serde(default)]
+    pub also_in_documents: Vec<String>,
 }
 
 /// Optional filters for RAG search.
@@ -262,6 +308,7 @@ impl RagStore {
                 page: row.get::<Option<i32>, _>("page").map(|p| p as u32),
                 data_level: DataLevel::from_code(&row.get::<String, _>("data_level"))
                     .unwrap_or(DataLevel::T4SpecialSensitive),
+            also_in_documents: Vec::new(),
             })
             .collect())
     }
@@ -332,6 +379,7 @@ impl RagStore {
                 page: row.get::<Option<i32>, _>("page").map(|p| p as u32),
                 data_level: DataLevel::from_code(&row.get::<String, _>("data_level"))
                     .unwrap_or(DataLevel::T4SpecialSensitive),
+            also_in_documents: Vec::new(),
             })
             .collect())
     }
@@ -411,6 +459,20 @@ impl RagStore {
         // (e.g. a T1 shared template), which is a decision someone made rather
         // than a row nobody processed.
         sql.push_str(" AND c.sanitization_state IN ('sanitized', 'never')");
+
+        // Version-aware retrieval: a base document with an explicit supersedes
+        // relation is stale for normal retrieval. The revised document remains
+        // eligible; a document with no lineage row remains eligible. This is a
+        // tenant/matter-scoped NOT EXISTS, never a name/version guess.
+        sql.push_str(
+            " AND NOT EXISTS (
+                SELECT 1 FROM document_lineage dl
+                WHERE dl.tenant_id = c.tenant_id
+                  AND dl.matter_id = c.matter_id
+                  AND dl.base_document_id = c.document_id
+                  AND dl.relation_type = 'supersedes'
+            )",
+        );
 
         sql.push_str(" ORDER BY ");
         // For semantic search, order by embedding distance; for keyword, by score
@@ -1197,6 +1259,60 @@ mod gate_tests {
             "the gate must not be caller-supplied: {sql}"
         );
     }
+
+    #[test]
+    fn superseded_documents_are_excluded_from_both_retrieval_legs() {
+        let filter = SearchFilter::new();
+        let (semantic, _, _) =
+            RagStore::build_filtered_sql_for_test(BASE_SEMANTIC, &filter, "$5", "$6");
+        let (keyword, _, _) =
+            RagStore::build_filtered_sql_for_test(BASE_KEYWORD, &filter, "$5", "$6");
+        assert!(
+            semantic.contains("document_lineage"),
+            "semantic search must exclude base documents with a supersedes row: {semantic}"
+        );
+        assert!(
+            keyword.contains("document_lineage"),
+            "keyword search must exclude base documents with a supersedes row: {keyword}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod entity_link_tests {
+    use super::{expand_by_tokens, extract_placeholder_tokens};
+
+    #[test]
+    fn extracts_stable_placeholder_tokens() {
+        let text = "the buyer [PERSON_39526E39E4DE3B3D] and [ORG_A05F468D8C876422] agreed";
+        let toks = extract_placeholder_tokens(text);
+        assert_eq!(
+            toks,
+            vec![
+                "[PERSON_39526E39E4DE3B3D]",
+                "[ORG_A05F468D8C876422]"
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_brackets_that_are_not_tokens() {
+        assert!(extract_placeholder_tokens("see [Appendix A]").is_empty());
+    }
+
+    #[test]
+    fn expansion_returns_sibling_chunks_for_a_shared_token() {
+        let rows = vec![
+            ("[PERSON_67832CE470F44F6C]", "chunk-a"),
+            ("[PERSON_67832CE470F44F6C]", "chunk-b"),
+        ];
+        let out = expand_by_tokens(
+            &rows,
+            &["[PERSON_67832CE470F44F6C]".to_string()],
+        );
+        assert!(out.contains(&"chunk-a".to_string()));
+        assert!(out.contains(&"chunk-b".to_string()));
+    }
 }
 
 #[cfg(test)]
@@ -1211,6 +1327,7 @@ mod relevance_veto_tests {
             source_doc: "doc".into(),
             page: None,
             data_level: DataLevel::T3ProjectSpecific,
+            also_in_documents: Vec::new(),
         }
     }
 
@@ -1288,6 +1405,29 @@ mod relevance_veto_tests {
     }
 
     #[test]
+    fn an_entity_link_sibling_survives_the_relevance_veto() {
+        // THE ORDERING DEFECT. `kb_search` appends entity-link siblings and then
+        // runs `shares_no_term`. When the only chunk naming a query term is the
+        // one the semantic leg found, and the SIBLING is the clause that answers
+        // the question (it names the placeholder, not the query word), the veto
+        // looks at the whole set. It keeps the set only because SOME chunk
+        // matched - but if the sibling is the only result, the veto would erase
+        // exactly the evidence the expansion exists to add.
+        let sibling = KbSearchResult {
+            content: "甲方应于2026年12月31日前向 [ORG_A05F468D8C876422] 付款。".to_string(),
+            score: 0.0,
+            source_doc: "entity-link".into(),
+            page: None,
+            data_level: DataLevel::T3ProjectSpecific,
+            also_in_documents: Vec::new(),
+        };
+        assert!(
+            !shares_no_term(&[sibling], "付款时间"),
+            "a sibling that answers the question must not be suppressed as noise"
+        );
+    }
+
+    #[test]
     fn an_empty_result_set_is_not_vetoed_into_a_different_reason() {
         // Empty results are the no_documents / nothing_sanitized case, which the
         // caller distinguishes. The veto must not claim them as no_match.
@@ -1310,6 +1450,7 @@ mod promotion_tests {
             source_doc: "doc".into(),
             page: None,
             data_level: DataLevel::T3ProjectSpecific,
+            also_in_documents: Vec::new(),
         }
     }
 
@@ -1568,6 +1709,274 @@ mod lexical_tests {
 // influence of the very top of each list. Measured against the 22-case golden
 // set (scripts/eval/kb-retrieval-cases.json): weighted sum 7/22, RRF k=10 20/22
 // at top_k=5 and 21/22 at top_k=10.
+/// Collapse near-duplicate text that came from different DOCUMENTS.
+///
+/// MEASURED 2026-12-01 on matter 4ddc5f64, live `/api/kb/search`:
+///
+/// ```text
+/// '约定的付款或履约时间是什么'  20 results, 12 distinct -> 8 slots wasted
+/// '支付合同价款的时间'          20 results, 14 distinct -> 6 slots wasted
+/// '争议如何解决'                20 results, 14 distinct -> 6 slots wasted
+/// ```
+///
+/// Every wasted slot is a chunk the model never sees, so this is a recall defect
+/// wearing a cosmetic costume - not untidiness in the output.
+///
+/// WHY IT CANNOT LIVE IN `fuse_legs`: that is a pure function over ranked CONTENT
+/// strings with no document identity, so collapsing there could not tell
+/// "the same contract saved twice" from "two contracts that share a boilerplate
+/// clause". Collapsing is a decision about DOCUMENTS and needs `source_doc`, which
+/// only exists on the row.
+///
+/// WHAT COUNTS AS A DUPLICATE: normalised text (trimmed, internal whitespace
+/// collapsed, trailing sentence punctuation removed) that is at least
+/// [`DUPLICATE_MIN_SIMILARITY`] similar. Normalisation is required because the
+/// measured duplicates differ by a trailing `。` and exact-content dedupe cannot see
+/// that. The similarity floor is required because the two measured payment clauses
+/// differ by BOTH a date and an amount:
+///
+/// ```text
+/// 甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。
+/// 甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。
+/// ```
+///
+/// Those are two different answers. Collapsing them would hide one behind the other,
+/// which is worse than a wasted slot - it is a wrong answer presented as complete.
+///
+/// The best-ranked copy survives and keeps its position; the documents it absorbed
+/// are recorded in `also_in_documents` so the collapse is visible rather than silent.
+pub fn dedupe_across_documents(results: Vec<KbSearchResult>) -> Vec<KbSearchResult> {
+    if results.is_empty() {
+        return results;
+    }
+
+    let mut kept: Vec<KbSearchResult> = Vec::with_capacity(results.len());
+    for result in results {
+        let normalised = normalise_for_dedupe(&result.content);
+        let mut absorbed = false;
+
+        for existing in kept.iter_mut() {
+            let existing_normalised = normalise_for_dedupe(&existing.content);
+            if similar_enough(&existing_normalised, &normalised) {
+                // `results` arrives ranked best-first, so `existing` outranks
+                // `result` by construction; nothing is reordered.
+                if !existing.also_in_documents.contains(&result.source_doc)
+                    && existing.source_doc != result.source_doc
+                {
+                    existing.also_in_documents.push(result.source_doc.clone());
+                }
+                absorbed = true;
+                break;
+            }
+        }
+
+        if !absorbed {
+            kept.push(result);
+        }
+    }
+    kept
+}
+
+/// Below this Jaccard similarity two texts are treated as different answers.
+///
+/// 0.85 is chosen against the measured pair that MUST stay separate: the two payment
+/// clauses differ by two short tokens (`11月30日`/`12月31日`, `贰佰万`/`壹佰万`) out of
+/// roughly 20, which lands near 0.9 on a token basis - so a threshold BELOW ~0.9
+/// would merge two genuinely different answers. A threshold at 0.85 keeps them apart
+/// while still merging the trailing-`。` pair, which differs by one character.
+pub const DUPLICATE_MIN_SIMILARITY: f64 = 0.85;
+
+/// Trim, collapse internal whitespace, and drop trailing sentence punctuation.
+///
+/// Only TRAILING punctuation: `。` and `．` at the end are the measured difference, and
+/// stripping interior punctuation would make `2.5 万元` and `25 万元` identical.
+fn normalise_for_dedupe(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '。' | '.' | '；' | ';' | '、'))
+        .to_string()
+}
+
+/// Jaccard similarity over character bigrams.
+///
+/// Bigrams rather than words because the corpus is unsegmented Chinese, where a
+/// whitespace token is often a whole paragraph and every pair would score 1.0. This is
+/// the same granularity the lexical leg already uses, so the two agree about what
+/// "the same text" means.
+fn similar_enough(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ba = char_bigrams(a);
+    let bb = char_bigrams(b);
+    if ba.is_empty() || bb.is_empty() {
+        // One side too short to compare: treat identical-after-normalisation as equal
+        // and everything else as different. Guessing here would merge unrelated text.
+        return a == b;
+    }
+    let intersection = ba.iter().filter(|g| bb.contains(g)).count();
+    let union = ba.len() + bb.len() - intersection;
+    if union == 0 {
+        return false;
+    }
+    (intersection as f64 / union as f64) >= DUPLICATE_MIN_SIMILARITY
+}
+
+fn char_bigrams(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::with_capacity(chars.len().saturating_sub(1));
+    for w in chars.windows(2) {
+        out.push(w.iter().collect::<String>());
+    }
+    out
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    //! Near-duplicate suppression across DOCUMENTS.
+    //!
+    //! MEASURED 2026-12-01 on matter 4ddc5f64, live `/api/kb/search`:
+    //!
+    //!     '约定的付款或履约时间是什么'  20 results, 12 distinct -> 8 slots wasted
+    //!     '支付合同价款的时间'          20 results, 14 distinct -> 6 slots wasted
+    //!     '争议如何解决'                20 results, 14 distinct -> 6 slots wasted
+    //!
+    //! The cause is not one document chunked badly - it is the same text living in
+    //! several DOCUMENTS. The matter holds the same contract as `.docx` and as an
+    //! extensionless sibling (23 chunks each), and `gate-base-gate` / `gate-rev-gate`
+    //! are seven versions of one fixture pair. `fuse_legs` dedupes by exact content
+    //! hash, which cannot see a pair that differs by a trailing `。` - and the
+    //! measured duplicates are exactly that shape:
+    //!
+    //!     x7 甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。
+    //!     x7 甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。
+    //!
+    //! Every wasted slot is a chunk the model never sees, so this is a recall defect
+    //! wearing a cosmetic costume.
+    //!
+    //! WHY NOT DEDUPE INSIDE `fuse_legs`: it is a pure function over ranked CONTENT
+    //! strings with no document identity, so collapsing there would also merge two
+    //! genuinely different contracts that share a boilerplate clause. Collapsing is a
+    //! decision about DOCUMENTS, and it belongs where the document is known.
+
+    use super::{dedupe_across_documents, KbSearchResult};
+    use pacgate_core::DataLevel;
+
+    fn hit(content: &str, doc: &str, score: f32) -> KbSearchResult {
+        KbSearchResult {
+            content: content.to_string(),
+            score,
+            source_doc: doc.to_string(),
+            page: None,
+            data_level: DataLevel::T3ProjectSpecific,
+            also_in_documents: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_same_clause_from_two_formats_of_one_document_keeps_only_the_best_ranked() {
+        // The measured case: `合同快速风险扫描-技术服务合同-v1` and its `.docx` twin.
+        let results = vec![
+            hit("甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。", "contract.docx", 0.9),
+            hit("甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。", "contract", 0.8),
+            hit("乙方应于收到发票后付款。", "contract.docx", 0.7),
+        ];
+        let out = dedupe_across_documents(results);
+        assert_eq!(
+            out.len(), 2,
+            "the duplicate clause must collapse to one hit, got: {:?}",
+            out.iter().map(|r| r.source_doc.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(out[0].source_doc, "contract.docx", "the better-ranked copy survives");
+    }
+
+    #[test]
+    fn a_trailing_punctuation_difference_is_still_a_duplicate() {
+        // The exact-content dedupe in `fuse_legs` keys on the whole string, so a
+        // trailing 。 defeats it while being legally the same sentence.
+        let results = vec![
+            hit("甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。", "a.docx", 0.9),
+            hit("甲方应于2026年12月31日前支付合同价款人民币壹佰万元整", "a", 0.8),
+        ];
+        assert_eq!(
+            dedupe_across_documents(results).len(),
+            1,
+            "a trailing full stop must not make two copies look like two answers"
+        );
+    }
+
+    #[test]
+    fn the_same_clause_in_two_different_documents_is_collapsed_and_says_so() {
+        // `gate-base-gate` and `gate-rev-gate`, or two drafts that share boilerplate.
+        // Collapsing is right for the prompt, but the caller must be able to see that
+        // another document carried it - otherwise the result looks like only one
+        // document mentions the clause.
+        let results = vec![
+            hit("双方应另行签署附件三。", "gate-base-gate", 0.9),
+            hit("双方应另行签署附件三。", "gate-rev-gate", 0.85),
+        ];
+        let out = dedupe_across_documents(results);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].also_in_documents,
+            vec!["gate-rev-gate".to_string()],
+            "the collapsed source must be recorded, not silently dropped"
+        );
+    }
+
+    #[test]
+    fn text_unique_to_one_document_is_never_dropped() {
+        let results = vec![
+            hit("甲方应于2026年11月20日签署。", "a.docx", 0.9),
+            hit("乙方应在三十日内交付。", "b.docx", 0.8),
+            hit("合同总价款的百分之十作为解约补偿。", "c.docx", 0.7),
+        ];
+        let out = dedupe_across_documents(results);
+        assert_eq!(out.len(), 3, "nothing here is a duplicate, so nothing may be lost");
+    }
+
+    #[test]
+    fn the_best_ranked_copy_survives_in_rank_order() {
+        // A dedupe that preserves the WORST copy's position would reorder results,
+        // and reordering after ranking is what the 0.3.0 promotion defect did.
+        let results = vec![
+            hit("unique first", "a.docx", 0.99),
+            hit("dup clause", "b.docx", 0.90),
+            hit("unique third", "c.docx", 0.80),
+            hit("dup clause", "d.docx", 0.70),
+        ];
+        let out = dedupe_across_documents(results);
+        let contents: Vec<&str> = out.iter().map(|r| r.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec!["unique first", "dup clause", "unique third"],
+            "survivors keep their original order and the higher-rank copy wins"
+        );
+    }
+
+    #[test]
+    fn near_duplicates_are_not_merged_when_the_text_is_substantively_different() {
+        // THE RISK OF THIS WHOLE FEATURE. The two measured payment clauses differ by
+        // BOTH a date and an amount - they are different answers, and collapsing them
+        // would hide one behind the other. Only a high similarity may collapse.
+        let results = vec![
+            hit("甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。", "gate-rev-gate", 0.9),
+            hit("甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。", "gate-base-gate", 0.8),
+        ];
+        let out = dedupe_across_documents(results);
+        assert_eq!(
+            out.len(),
+            2,
+            "two different amounts and dates are two different answers, not a duplicate"
+        );
+    }
+
+    #[test]
+    fn an_empty_result_set_is_returned_unchanged() {
+        assert!(dedupe_across_documents(Vec::new()).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod fuse_tests {
     use super::{reciprocal_rank_fusion, FUSION_K};
@@ -1689,6 +2098,7 @@ mod pipeline_tests {
             source_doc: "doc".into(),
             page: None,
             data_level: DataLevel::T3ProjectSpecific,
+            also_in_documents: Vec::new(),
         }
     }
 

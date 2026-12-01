@@ -1,6 +1,7 @@
 //! pacgate-api — Axum HTTP server with SSE streaming, REST endpoints, and middleware.
 
 mod auth;
+mod agui;
 mod chat;
 mod documents;
 mod egress;
@@ -8,6 +9,7 @@ mod error;
 mod extract;
 mod matters;
 mod memory_scope;
+mod principal;
 mod sanitize;
 mod search;
 mod state;
@@ -50,6 +52,7 @@ pub fn build_router(state: AppState) -> Router {
         // Chat / agent
         .route("/api/chat", post(chat::chat_handler))
         .route("/api/chat/stream", post(chat::chat_stream_handler))
+        .route("/api/agui/run", post(agui::run))
         // Documents
         .route("/api/documents", post(documents::upload_document))
         .route("/api/documents/:id", get(documents::get_document))
@@ -90,6 +93,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/documents/:id/redline/:other_id/resolve/:mode",
             post(documents::resolve_redline_documents),
+        )
+        .route(
+            "/api/documents/lineage",
+            post(documents::link_document_lineage),
         )
         .route(
             "/api/documents/:id/extract",
@@ -310,6 +317,20 @@ mod router_placement_tests {
             protected_router_routes().contains("/api/auth/service-tokens"),
             "a Claims-taking handler on the public router answers 500, not 401; \
              the route belongs beside /api/auth/users on the protected router"
+        );
+    }
+
+    #[test]
+    fn the_document_lineage_route_is_registered_once_on_the_protected_router() {
+        let router = router_fn();
+        assert_eq!(
+            router.matches("\"/api/documents/lineage\"").count(),
+            1,
+            "document lineage must be registered exactly once"
+        );
+        assert!(
+            protected_router_routes().contains("/api/documents/lineage"),
+            "document lineage writes must stay behind auth"
         );
     }
 

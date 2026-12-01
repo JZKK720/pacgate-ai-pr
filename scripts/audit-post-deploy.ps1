@@ -146,7 +146,8 @@ if (Should-Run 0) {
         # it match the release tag would be a false failure on every machine - the
         # "gate goes red on a healthy machine" defect this repo has shipped before.
         $releaseImages = @('pacgate-api','pacgate-mcp','deer-flow-pacgate',
-                           'deer-flow-frontend-pacgate','ocr-service','laya-serve')
+                           'deer-flow-frontend-pacgate','ocr-service','laya-serve',
+                           'openviking-postgres','qm-pacgate-sandbox-local')
         foreach ($line in $running) {
             $parts = $line -split '\|', 2
             if ($parts.Count -lt 2) { continue }

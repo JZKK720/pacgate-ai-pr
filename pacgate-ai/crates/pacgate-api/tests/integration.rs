@@ -38,12 +38,22 @@ mod tests {
     }
 
     async fn run_rag_migrations_if_available(pool: &sqlx::PgPool) {
-        if let Err(error) = pacgate_rag::RagStore::run_migrations(pool).await {
-            let message = error.to_string();
-            if message.contains("extension \"vector\" is not available") {
-                tracing::warn!(%message, "skipping RAG migrations in integration test because pgvector is unavailable");
-            } else {
-                panic!("failed to run RAG migrations: {error}");
+        match pacgate_rag::RagStore::run_migrations(pool).await {
+            Ok(()) => {
+                let lineage_sql =
+                    include_str!("../../../migrations/010_document_lineage.sql");
+                sqlx::raw_sql(lineage_sql)
+                    .execute(pool)
+                    .await
+                    .expect("failed to apply lineage migration");
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("extension \"vector\" is not available") {
+                    tracing::warn!(%message, "skipping RAG and lineage migrations in integration test because pgvector is unavailable");
+                } else {
+                    panic!("failed to run RAG migrations: {error}");
+                }
             }
         }
     }

@@ -464,6 +464,8 @@ pub async fn me(Extension(claims): Extension<Claims>) -> Result<Json<MeResponse>
 pub struct CreateServiceTokenRequest {
     /// Who the work is attributed to. Audit only - it grants nothing.
     pub subject: String,
+    /// The provisioned Pacgate user account represented by this worker.
+    pub user_id: String,
     /// Matters the token may touch. An explicit allow-list; an empty list is a
     /// caller bug and is refused rather than issued.
     pub matter_ids: Vec<String>,
@@ -514,6 +516,10 @@ pub async fn create_service_token(
             "subject is required: without it the audit row cannot name who acted.",
         ));
     }
+    let user_id = pacgate_core::UserId(
+        uuid::Uuid::parse_str(req.user_id.trim())
+            .map_err(|e| ApiError::bad_request(format!("invalid user_id: {e}")))?,
+    );
     if req.matter_ids.is_empty() {
         return Err(ApiError::bad_request(
             "at least one matter_id is required; a token that authorises nothing is a caller bug.",
@@ -521,6 +527,25 @@ pub async fn create_service_token(
     }
 
     let tenant_id = claims_to_tenant_id(&claims)?;
+
+    // The id must name a real account in THIS tenant, or the audit row and every
+    // document it owns point at a user that does not exist. Resolved rather than
+    // trusted, and tenant-scoped so an admin cannot mint against a foreign user.
+    let known_user: Option<(uuid::Uuid,)> = sqlx::query_as(
+        "SELECT id FROM users WHERE id = $1::uuid AND tenant_id::text = $2",
+    )
+    .bind(user_id.as_str())
+    .bind(tenant_id.as_str())
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(format!("user lookup failed: {e}")))?;
+
+    if known_user.is_none() {
+        return Err(ApiError::bad_request(format!(
+            "user {} does not exist in this tenant",
+            user_id.as_str()
+        )));
+    }
 
     for matter_id in &req.matter_ids {
         // `tenant_id::text = $2`: both sides are UUID columns, and comparing a uuid
@@ -546,7 +571,12 @@ pub async fn create_service_token(
 
     let token = state
         .auth
-        .create_service_token(req.subject.trim(), &tenant_id, &req.matter_ids)
+        .create_service_token(
+            req.subject.trim(),
+            &tenant_id,
+            &user_id,
+            &req.matter_ids,
+        )
         .map_err(|e| ApiError::internal(format!("could not mint a service token: {e}")))?;
 
     tracing::info!(

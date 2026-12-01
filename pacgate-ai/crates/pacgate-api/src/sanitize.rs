@@ -562,11 +562,11 @@ pub struct SanitizeRequest {
 
 pub async fn sanitize_document_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     axum::Json(req): axum::Json<SanitizeRequest>,
 ) -> Result<axum::Json<JobOutcome>, ApiError> {
-    let (tenant_id, user_id) = crate::documents::claims_to_ids(&claims)?;
+    let (tenant_id, user_id) = crate::documents::claims_to_ids(&principal)?;
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
@@ -727,11 +727,11 @@ pub struct RescanResponse {
 /// decide and certify.
 pub async fn rescan_residue_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     axum::Json(req): axum::Json<RescanRequest>,
 ) -> Result<axum::Json<RescanResponse>, ApiError> {
-    let (tenant_id, _user_id) = crate::documents::claims_to_ids(&claims)?;
+    let (tenant_id, _user_id) = crate::documents::claims_to_ids(&principal)?;
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
@@ -929,11 +929,11 @@ pub struct ResetResponse {
 /// authority, since it makes client text un-retrievable for the duration.
 pub async fn reset_sanitized_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
 ) -> Result<axum::Json<ResetResponse>, ApiError> {
-    let (tenant_id, user_id) = crate::documents::claims_to_ids(&claims)?;
-    if !role_may_restore(&claims.role) {
+    let (tenant_id, user_id) = crate::documents::claims_to_ids(&principal)?;
+    if !role_may_restore(principal.role()?) {
         return Err(ApiError::unauthorized(
             "resetting a published document requires the admin or partner role",
         ));
@@ -1039,12 +1039,12 @@ pub struct RestoreResponse {
 /// redacted, and it produces a fresh ledger row naming the approver.
 pub async fn approve_document_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     axum::Json(req): axum::Json<ApproveRequest>,
 ) -> Result<axum::Json<ApproveResponse>, ApiError> {
-    let (tenant_id, user_id) = crate::documents::claims_to_ids(&claims)?;
-    if !role_may_approve(&claims.role) {
+    let (tenant_id, user_id) = crate::documents::claims_to_ids(&principal)?;
+    if !role_may_approve(principal.role()?) {
         return Err(ApiError::unauthorized(
             "approval requires the admin or partner role",
         ));
@@ -1141,12 +1141,12 @@ pub async fn approve_document_handler(
 /// mismatch, or any unknown placeholder - the last never resolves to a guess.
 pub async fn restore_document_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
     axum::Json(req): axum::Json<RestoreRequest>,
 ) -> Result<axum::Json<RestoreResponse>, ApiError> {
-    let (tenant_id, user_id) = crate::documents::claims_to_ids(&claims)?;
-    if !role_may_restore(&claims.role) {
+    let (tenant_id, user_id) = crate::documents::claims_to_ids(&principal)?;
+    if !role_may_restore(principal.role()?) {
         return Err(ApiError::unauthorized(
             "restore requires the admin or partner role",
         ));
@@ -1254,10 +1254,10 @@ pub struct SanitizeStatusResponse {
 
 pub async fn sanitize_status_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<pacgate_auth::Claims>,
+    principal: crate::principal::MatterPrincipal,
     Path(id): Path<String>,
 ) -> Result<axum::Json<SanitizeStatusResponse>, ApiError> {
-    let (tenant_id, _) = crate::documents::claims_to_ids(&claims)?;
+    let (tenant_id, _) = crate::documents::claims_to_ids(&principal)?;
     let document_id: DocumentId = id
         .parse()
         .map_err(|e| ApiError::bad_request(format!("invalid document id: {e}")))?;
