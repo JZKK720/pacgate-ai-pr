@@ -123,8 +123,13 @@ and is accepted unprivileged.
 
 `sandbox-local/Dockerfile` builds on the platform's stock sandbox-base image and
 adds two tools plus the skills under `sandbox/skills/`. The image tag is
-`LOCAL_SANDBOX_IMAGE` (default `qm-pacgate-sandbox-local:latest`) and is built
-**machine-locally** — it is not pullable.
+`LOCAL_SANDBOX_IMAGE`, and it is now **published by CI** as
+`ghcr.io/jzkk720/qm-pacgate-sandbox-local:<release>` — the same workflow that
+publishes the bundle images. `setup-qm.ps1` pulls it and only builds locally when
+the pull fails (air-gapped machine, or a release that did not publish it).
+
+The wrapper used to exist only as a machine-local tag, which made it the one part
+of the stack a fresh AIPC could not pull.
 
 | Tool | Binary | Purpose |
 | --- | --- | --- |

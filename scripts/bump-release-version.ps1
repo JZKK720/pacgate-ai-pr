@@ -76,6 +76,14 @@ try {
             '(ghcr\.io/jzkk720/[a-z0-9\-]+:)(?<v>\d+\.\d+\.\d+)'
         )
 
+        # The QM deployment pins its own derived images. They are published by
+        # the same workflow as the bundle images, so a bump that skips this file
+        # leaves qm on the previous release while pacgate-api moves - the split
+        # state the provenance gate then reports as a mixed revision.
+        'deploy/qm-pacgate/compose.qm.yaml' = @(
+            '(ghcr\.io/jzkk720/[a-z0-9\-]+:)(?<v>\d+\.\d+\.\d+)'
+        )
+
         # NOTE: the following files are deliberately NOT bumped. They contain
         # 0.1.x strings, but as HISTORICAL FACTS, not pins:
         #

@@ -412,8 +412,8 @@ cd C:\pacgate-ai-pr\deploy\client-bundle
 - Pacgate 桥接密码：你在 Stage 3 中注册的那个
 
 脚本会生成签名密钥，在 qm-pacgate 目录中创建 `.env`，用 `qm check` 验证配置，
-用 `qm sandbox build` 构建沙箱镜像，取得（SHA-256 校验后的）核心容器所需的
-静态 docker CLI，并构建 `qm-pacgate-sandbox-local` exec-daemon 包装镜像。
+取得（SHA-256 校验后的）核心容器所需的静态 docker CLI，并从 GHCR **拉取**
+`qm-pacgate-sandbox-local` exec-daemon 包装镜像；仅当拉取失败时才在本机构建。
 
 **QM 登录需要邮件传输。** qm 的 auth 代理发送一次性登录链接。支持两种传输：
 

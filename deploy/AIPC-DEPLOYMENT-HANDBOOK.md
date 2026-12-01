@@ -477,7 +477,7 @@ The script prompts for:
 - Pacgate bridge email: `qm-bridge@pacgate.local`
 - Pacgate bridge password: the one you registered in Stage 3
 
-The script generates signing secrets, creates `.env` in the qm-pacgate directory, validates the config with `qm check`, builds the sandbox image with `qm sandbox build`, fetches the static docker CLI the core shells (SHA-256 verified), and builds the `qm-pacgate-sandbox-local` exec-daemon wrapper image.
+The script generates signing secrets, creates `.env` in the qm-pacgate directory, validates the config with `qm check`, fetches the static docker CLI the core shells (SHA-256 verified), and **pulls** the `qm-pacgate-sandbox-local` exec-daemon wrapper image from GHCR — it only builds that wrapper locally if the pull fails.
 
 **QM sign-in needs an email transport.** The qm auth broker delivers sign-in
 one-time links. Two supported transports:
