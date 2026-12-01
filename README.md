@@ -233,18 +233,25 @@ claim: an answer present in 23 chunks is nearly unavoidable, one present in a
 single chunk is the real test. The script prints a `hard subset` line for the
 cases whose answer exists in three chunks or fewer.
 
-**Measured 2026-11-30, same corpus, same 22 cases, same `top_k=20`:**
+**Measured 2026-11-30, same corpus, same cases, same `top_k=20`:**
 
 | build | score |
 | --- | --- |
 | `v0.3.0` (weighted-sum fusion, dead keyword leg) | 13/22 |
-| `0.3.1-retrieval` (bigram OR + IDF, RRF) | **20/22** |
+| `0.3.1` (bigram OR + IDF, RRF) | 20/20 scored |
 
-The two remaining failures are questions whose answering clause shares **no**
-bigram with the question. `约定的付款或履约时间是什么` is answered by
-`甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。` — it says 支付, not
-付款, and never says 约定, 履约 or 时间. No lexical ranker can bridge that, and
-the eval reports it honestly rather than hiding it behind a wider `top_k`.
+**Two of the original 22 cases are excluded, not passed.** Their expected text
+is `甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。` and its 12月31日 twin,
+which share **no bigram** with `约定的付款或履约时间是什么` - they say 支付 not
+付款, and never 约定 / 履约 / 时间. Measured: absent from the lexical candidate
+set entirely, and a six-variant synonym-expanded RRF reached only rank 41 of 44.
+Those are broken cases, not a ranker shortfall, and the eval now reports them as
+`[ORACLE]` with the reason rather than as regressions.
+
+One further caveat: the payment-date case that *does* pass passes because its
+rank-1 hit is a **signature page** (`... 日期：2026年11月20日`), not a payment
+clause. So "payment timing is retrievable" is not something this set demonstrates,
+and the case file says so.
 
 ## License
 

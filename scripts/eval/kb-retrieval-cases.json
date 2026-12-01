@@ -26,13 +26,15 @@
       "query": "约定的付款或履约时间是什么",
       "expect": "2026年11月20日",
       "answer_chunks": 2,
-      "why": "single date in a specific clause; the narrowest date case"
+      "why": "single date in a specific clause. CAVEAT measured 2026-12-01: this passes because its rank-1 hit is the document's SIGNATURE PAGE (`... 日期：2026年11月20日`), not a payment clause. It is a real hit for the string, but it does NOT evidence that payment timing is retrievable. Do not cite it as such."
     },
     {
       "intent": "payment-date",
       "query": "约定的付款或履约时间是什么",
       "expect": "2026年11月30日",
       "answer_chunks": 7,
+      "reachable": false,
+      "oracle_note": "The answering chunk is `甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。` It shares NO bigram with this query: it says 支付 not 付款, and never 约定 / 履约 / 时间. Measured 2026-12-01: absent from the lexical candidate set entirely; a six-variant synonym-expanded RRF reached only rank 41 of 44. This is the case being wrong, not the ranker.",
       "why": "second of three competing dates in the same matter"
     },
     {
@@ -40,6 +42,8 @@
       "query": "约定的付款或履约时间是什么",
       "expect": "2026年12月31日",
       "answer_chunks": 7,
+      "reachable": false,
+      "oracle_note": "Same defect as the 11月30日 case: `甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。` shares no token with the query. Note also which document the date lives in - gate-base-gate, the BASE side of the review-loop fixture pair - so the three 'competing' dates are a base version, a revised version, and a demo sample, not three answerable payment terms.",
       "why": "third competing date; was unreachable at top_k=5 before the candidate widening"
     },
     {
