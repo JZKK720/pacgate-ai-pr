@@ -56,6 +56,114 @@ const REOPEN_BLOCKED_DOCUMENT_SQL: &str = "\
     UPDATE documents SET sanitization_state = 'pending' \
     WHERE id = $1 AND tenant_id = $2 AND sanitization_state = 'blocked'";
 
+/// Materialize this document's redacted-placeholder links into the matter-wide
+/// `entity_links` index, replacing whatever was there for this document.
+///
+/// Why here and not at insert time: a chunk may be rewritten by a re-sanitize, by a
+/// restore, or by an operator reset. Writing links as children of "the exact set of
+/// sanitized kb_chunks for this document" at PROMOTION time is the only ordering in
+/// which the tokens in the table are guaranteed to be the tokens retrieval will see.
+/// Any earlier write would either link text that is about to be deleted or miss text
+/// that replaces it.
+///
+/// Only 'sanitized' chunks are linked. A 'never' chunk is owner-authored
+/// publication, not anything the redactor attested a matter-scope for, so linking
+/// it would over-claim reach.
+///
+/// The delete-then-insert lives in ONE transaction. Splitting it would let a
+/// crash between the two drop this document's whole identity from retrieval
+/// without anyone noticing, which is worse than a stale row.
+async fn materialize_entity_links(
+    db: &sqlx::PgPool,
+    tenant_id: &TenantId,
+    matter_id: &MatterId,
+    document_id: &DocumentId,
+) -> Result<u64, ApiError> {
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal(format!("entity-link transaction failed: {e}")))?;
+
+    sqlx::query(
+        "DELETE FROM entity_links
+         WHERE tenant_id = $1 AND matter_id = $2 AND document_id = $3",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(document_id.0)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal(format!("entity-link reset failed: {e}")))?;
+
+    let rows = sqlx::query(
+        "SELECT id, content
+         FROM kb_chunks
+         WHERE tenant_id = $1 AND matter_id = $2 AND document_id = $3
+           AND sanitization_state = 'sanitized'
+         ORDER BY chunk_index",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(document_id.0)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal(format!("entity-link chunk read failed: {e}")))?;
+
+    let mut inserted = 0u64;
+    for row in rows {
+        let chunk_id: uuid::Uuid = row.get("id");
+        let content: String = row.get("content");
+        for token in pacgate_rag::extract_placeholder_tokens(&content) {
+            let result = sqlx::query(
+                "INSERT INTO entity_links
+                     (tenant_id, matter_id, token, document_id, chunk_id)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant_id.0)
+            .bind(matter_id.0)
+            .bind(&token)
+            .bind(document_id.0)
+            .bind(chunk_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal(format!("entity-link insert failed: {e}")))?;
+            inserted += result.rows_affected();
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal(format!("entity-link commit failed: {e}")))?;
+
+    Ok(inserted)
+}
+
+/// Revoke this document's identity from the matter-wide index.
+///
+/// Called on every path that un-publishes: a block verdict, a reset, or a
+/// re-ingest that found nothing. Leaving the rows behind would let retrieval
+/// surface a chunk whose source document is no longer trusted, which is a leak
+/// wearing a fresh timestamp.
+async fn delete_entity_links(
+    db: &sqlx::PgPool,
+    tenant_id: &TenantId,
+    matter_id: &MatterId,
+    document_id: &DocumentId,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "DELETE FROM entity_links
+         WHERE tenant_id = $1 AND matter_id = $2 AND document_id = $3",
+    )
+    .bind(tenant_id.0)
+    .bind(matter_id.0)
+    .bind(document_id.0)
+    .execute(db)
+    .await
+    .map_err(|e| ApiError::internal(format!("entity-link revoke failed: {e}")))?;
+    Ok(())
+}
+
 const REOPEN_BLOCKED_CHUNKS_SQL: &str = "\
     UPDATE kb_chunks SET sanitization_state = 'pending' \
     WHERE tenant_id = $1 AND matter_id = $2 AND document_id = $3 \
@@ -462,20 +570,31 @@ async fn run_job_inner(
             .await
             .map_err(|e| ApiError::internal(format!("block write failed: {e}")))?
             .rows_affected();
+        // A blocked document must not be reachable by identity through the matter-
+        // scoped index either. If this fails the chunks are already 'blocked', so
+        // the text is not searchable; the rows left behind are dead references.
+        // Reported, not swallowed, so the audit log shows a revoke failure.
+        if let Err(e) = delete_entity_links(&state.db, tenant_id, matter_id, document_id).await {
+            tracing::error!(document = %document_id.as_str(), error = %e.message, "entity_links revoke after block failed");
+        }
         (0, n)
     } else if held_for_review {
         (0, 0)
     } else {
         let ingestor = pacgate_rag::ChunkIngestor::new(state.db.clone(), state.embedding.clone());
-        (
-            ingestor
-                .reingest_sanitized_chunks(tenant_id, matter_id, document_id, &outcome.text)
-                .await
-                .map_err(|e| {
-                    ApiError::internal(format!("sanitized chunk rewrite failed: {e}"))
-                })?,
-            0,
-        )
+        let n = ingestor
+            .reingest_sanitized_chunks(tenant_id, matter_id, document_id, &outcome.text)
+            .await
+            .map_err(|e| {
+                ApiError::internal(format!("sanitized chunk rewrite failed: {e}"))
+            })?;
+        // Now that the doc's chunks carry `sanitization_state='sanitized'`, bind its
+        // redacted identities into the matter index. Failure is fatal: a published
+        // document whose entities were never linked is silently unsearchable by
+        // identity, which is exactly the silent-degradation shape this codebase
+        // treats as a defect.
+        materialize_entity_links(&state.db, tenant_id, matter_id, document_id).await?;
+        (n, 0)
     };
     let _ = if verdict_is_block {
         sqlx::query(MARK_BLOCKED_DOCUMENT_SQL)
@@ -966,6 +1085,22 @@ pub async fn reset_sanitized_handler(
         .await
         .map_err(|e| ApiError::internal(format!("reset chunks failed: {e}")))?
         .rows_affected();
+
+    // A document pulled back to 'pending' must also lose its matter-scoped identity
+    // links, or the entity path can re-publish chunk text the RAG gate would now
+    // refuse. Failure is logged loudly rather than failing the un-publish itself:
+    // the document is already unreachable through the RAG gate, and blocking the
+    // operator's un-publish would be worse than a stale link row that the next
+    // materialize_entity_links pass deletes.
+    if document_reopened || chunks_reopened > 0 {
+        if let Err(e) = delete_entity_links(&state.db, &tenant_id, &doc.matter_id, &document_id).await {
+            tracing::error!(
+                error = %e.message,
+                document = %document_id.as_str(),
+                "entity_links revoke on reset failed; links may be stale"
+            );
+        }
+    }
 
     let note = if document_reopened || chunks_reopened > 0 {
         "Document returned to 'pending': not searchable, not downloadable. Re-run the sanitize job to publish it again."
