@@ -233,6 +233,14 @@ pub fn build_router(state: AppState) -> Router {
         // Auth endpoints (no auth required for login/register)
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/register", post(auth::register))
+        // Mint a SCOPED, short-lived token for a non-human caller (a qm worker).
+        // Admin-only, and authority comes from the token's matter allow-list rather
+        // than from an unsigned `x-qm-actor` header. See the handler for why the
+        // alternative - a pacgate password per worker - was rejected.
+        .route(
+            "/api/auth/service-tokens",
+            post(auth::create_service_token),
+        )
         // Merge protected routes
         .merge(protected)
         .layer(

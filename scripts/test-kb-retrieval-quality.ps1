@@ -241,6 +241,10 @@ if ($misspecified.Count -gt 0) {
     Write-Host ("  {0} case(s) are EXCLUDED, not failed: their expected text is unreachable by any" -f $misspecified.Count) -ForegroundColor Magenta
     Write-Host '  token the query contains. Rewriting those cases is the fix, not tuning the ranker.' -ForegroundColor Magenta
 }
+# A case marked unreachable is a KNOWN limit, not a defect, so it does not fail the
+# run. Every case is expected to be reachable now that the payment-date cases were
+# rewritten to share vocabulary with their answers (2026-12-01); if one reappears it
+# is visible in the counts above rather than silently passing.
 
 if ($fail.Count -gt 0) {
     Write-Host "RESULT: $($fail.Count) case(s) returned unrelated chunks - retrieval quality regression" -ForegroundColor Red

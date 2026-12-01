@@ -460,6 +460,105 @@ pub async fn me(Extension(claims): Extension<Claims>) -> Result<Json<MeResponse>
     }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateServiceTokenRequest {
+    /// Who the work is attributed to. Audit only - it grants nothing.
+    pub subject: String,
+    /// Matters the token may touch. An explicit allow-list; an empty list is a
+    /// caller bug and is refused rather than issued.
+    pub matter_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateServiceTokenResponse {
+    pub token: String,
+    pub subject: String,
+    pub matter_ids: Vec<String>,
+    pub tenant_id: String,
+    /// Seconds until expiry, so a caller can schedule reissue instead of
+    /// discovering it as a 401.
+    pub expires_in_seconds: i64,
+}
+
+/// `POST /api/auth/service-tokens` — mint a scoped token for a non-human caller.
+///
+/// WHY THIS ROUTE EXISTS (design note 2026-12-01, section 1)
+///
+/// qm runs a team of workers and needs to act as them. The obvious alternative -
+/// giving each worker a pacgate-api password and having pacgate-mcp log in - puts N
+/// passwords in one env var, grants no scope, and cannot be revoked short of a
+/// password change. Measured starting point: `x-qm-actor` is emitted by qm but
+/// UNSIGNED, and `PACGATE_MCP_ACTOR_CREDENTIALS` is unset, so the MCP tool raises
+/// `ActorUnresolved` instead of falling back to the service account.
+///
+/// ADMIN-ONLY, and the tenant comes from the verified token rather than the body, so
+/// an admin cannot mint a token into another tenant.
+///
+/// Each requested matter is checked against a real document in this tenant. A token
+/// naming a matter that does not exist is a typo that would fail at the first
+/// request with a confusing 404, or - worse - become valid later when that id is
+/// reused.
+pub async fn create_service_token(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Json(req): Json<CreateServiceTokenRequest>,
+) -> Result<Json<CreateServiceTokenResponse>, ApiError> {
+    if claims.system_role != PLATFORM_ADMIN_ROLE {
+        return Err(ApiError::forbidden(
+            "Minting a service token requires the admin role.",
+        ));
+    }
+
+    if req.subject.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "subject is required: without it the audit row cannot name who acted.",
+        ));
+    }
+    if req.matter_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "at least one matter_id is required; a token that authorises nothing is a caller bug.",
+        ));
+    }
+
+    let tenant_id = claims_to_tenant_id(&claims)?;
+
+    for matter_id in &req.matter_ids {
+        let exists: Option<(uuid::Uuid,)> = sqlx::query_as(
+            "SELECT id FROM matters WHERE id = $1::uuid AND tenant_id = $2",
+        )
+        .bind(matter_id)
+        .bind(tenant_id.as_str())
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(format!("matter lookup failed: {e}")))?;
+
+        if exists.is_none() {
+            return Err(ApiError::bad_request(format!(
+                "matter {matter_id} does not exist in this tenant"
+            )));
+        }
+    }
+
+    let token = state
+        .auth
+        .create_service_token(req.subject.trim(), &tenant_id, &req.matter_ids)
+        .map_err(|e| ApiError::internal(format!("could not mint a service token: {e}")))?;
+
+    tracing::info!(
+        subject = %req.subject,
+        matters = req.matter_ids.len(),
+        "admin minted a scoped service token"
+    );
+
+    Ok(Json(CreateServiceTokenResponse {
+        token,
+        subject: req.subject.trim().to_string(),
+        matter_ids: req.matter_ids,
+        tenant_id: tenant_id.as_str(),
+        expires_in_seconds: pacgate_auth::SERVICE_TOKEN_TTL_HOURS * 3600,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

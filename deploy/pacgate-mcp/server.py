@@ -151,7 +151,11 @@ class PacgateApi:
             self.jwt_token = ""
         self.timeout = float(os.environ.get("PACGATE_MCP_TIMEOUT", "60"))
         self._client = httpx.Client(timeout=self.timeout)
-        if not self.jwt_token and self.email and self.password:
+        # An ACTOR holding a scoped service token has no password and must still
+        # authenticate, so this cannot be gated on the password alone.
+        if self.actor and _service_token_for(self.actor):
+            self.jwt_token = self._login()
+        elif not self.jwt_token and self.email and self.password:
             self.jwt_token = self._login()
 
     @classmethod
@@ -204,6 +208,13 @@ class PacgateApi:
         )
 
     def _login(self) -> str:
+        # A PREDEFINED service token needs no login: it IS the credential. This is
+        # the qm-worker path - authority comes from the token's matter allow-list,
+        # not from a password this server would have to store per worker.
+        service_token = _service_token_for(self.email) if self.actor else None
+        if service_token:
+            logger.info("Using a scoped service token for actor %s", self.actor)
+            return service_token
         token = self._login_for(self.email, self.password)
         logger.info("Authenticated with pacgate-api as %s", self.email)
         return token
@@ -366,6 +377,52 @@ ACTOR_ALIASES_HEADER = "x-qm-actor-aliases"
 # oracle for which emails exist.
 ACTOR_CREDENTIALS_ENV = "PACGATE_MCP_ACTOR_CREDENTIALS"
 
+# JSON object mapping an attested caller id to a SCOPED SERVICE TOKEN minted by a
+# pacgate admin, e.g. {"bridge@pacgate-law.com": "<jwt>"}.
+#
+# THIS IS THE PREFERRED MECHANISM, and it exists so the password map above is not
+# needed. Design note 2026-12-01, section 1: giving each qm worker a pacgate-api
+# password puts N passwords in one env var, grants no scope, and cannot be revoked
+# short of a password change. A service token carries its own matter allow-list and
+# an 8-hour expiry, so authority is bounded by construction.
+#
+# A token entry wins over a password entry for the same actor. That ordering is
+# deliberate: an operator migrating from passwords to tokens should get the scoped
+# path as soon as the token is present, not after they remember to delete the
+# password.
+ACTOR_TOKENS_ENV = "PACGATE_MCP_ACTOR_TOKENS"
+
+
+def _actor_tokens() -> dict[str, str]:
+    """Parse `PACGATE_MCP_ACTOR_TOKENS`, tolerating a bad value at runtime.
+
+    Same failure policy as `_actor_credentials`: a malformed value resolves NO actor,
+    which refuses calls instead of widening access.
+    """
+    raw = os.environ.get(ACTOR_TOKENS_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.error("%s is not valid JSON; no service token is available", ACTOR_TOKENS_ENV)
+        return {}
+    if not isinstance(parsed, dict):
+        logger.error("%s must be a JSON object of actor -> token", ACTOR_TOKENS_ENV)
+        return {}
+    return {str(k).strip().lower(): str(v).strip() for k, v in parsed.items() if k and v}
+
+
+def _service_token_for(actor: str) -> str | None:
+    """Return the scoped service token for `actor`, or None.
+
+    Case-insensitive for the same reason as `_actor_credential`: pacgate-api
+    lowercases addresses, so two ids differing only in case are one principal.
+    """
+    if not actor:
+        return None
+    return _actor_tokens().get(actor.strip().lower())
+
 
 def _actor_credentials() -> dict[str, str]:
     """Parse `PACGATE_MCP_ACTOR_CREDENTIALS`, tolerating a bad value at runtime.
@@ -399,6 +456,13 @@ def _actor_credential(actor: str) -> tuple[str, str]:
     actor id that differs only in case is the same principal.
     """
     wanted = actor.strip()
+
+    # A scoped service token IS the credential, so an actor with a token needs no
+    # password. Checked BEFORE the password map so migrating an operator off
+    # passwords only requires adding the token, not also deleting the password.
+    if _service_token_for(wanted):
+        return wanted, ""
+
     credentials = _actor_credentials()
     if wanted in credentials:
         return wanted, credentials[wanted]
@@ -407,9 +471,9 @@ def _actor_credential(actor: str) -> tuple[str, str]:
         if email.lower() == lowered:
             return email, password
     raise ActorUnresolved(
-        f"no pacgate-api credential is provisioned for {wanted!r} "
-        f"(set {ACTOR_CREDENTIALS_ENV}). Refusing rather than acting as the "
-        "service account."
+        f"no pacgate-api credential or service token is provisioned for {wanted!r} "
+        f"(set {ACTOR_TOKENS_ENV}, or {ACTOR_CREDENTIALS_ENV}). Refusing rather than "
+        "acting as the service account."
     )
 
 

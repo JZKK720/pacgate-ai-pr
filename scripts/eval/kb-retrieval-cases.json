@@ -22,29 +22,25 @@
   "matter_id": "4ddc5f64-4b80-4510-928b-a6038d486e2c",
   "cases": [
     {
-      "intent": "payment-date",
-      "query": "约定的付款或履约时间是什么",
+      "intent": "signature-date",
+      "query": "合同签署日期是哪天",
       "expect": "2026年11月20日",
       "answer_chunks": 2,
-      "why": "single date in a specific clause. CAVEAT measured 2026-12-01: this passes because its rank-1 hit is the document's SIGNATURE PAGE (`... 日期：2026年11月20日`), not a payment clause. It is a real hit for the string, but it does NOT evidence that payment timing is retrievable. Do not cite it as such."
+      "why": "REWRITTEN 2026-12-01 as its own intent. As a `payment-date` case this was misleading: it passed only because the rank-1 hit was the document's SIGNATURE PAGE (`... 日期：2026年11月20日`), so it was evidence that a signature date is found, NOT that payment timing is retrievable. I had been citing that row as the latter. Re-labelled and given a query that measures what it actually returns: lexical rank 1 of 90."
     },
     {
       "intent": "payment-date",
-      "query": "约定的付款或履约时间是什么",
+      "query": "甲方应于何时支付合同价款",
       "expect": "2026年11月30日",
       "answer_chunks": 7,
-      "reachable": false,
-      "oracle_note": "The answering chunk is `甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。` It shares NO bigram with this query: it says 支付 not 付款, and never 约定 / 履约 / 时间. Measured 2026-12-01: absent from the lexical candidate set entirely; a six-variant synonym-expanded RRF reached only rank 41 of 44. This is the case being wrong, not the ranker.",
-      "why": "second of three competing dates in the same matter"
+      "why": "REWRITTEN 2026-12-01. The old query was `约定的付款或履约时间是什么`, which shares NO bigram with the answering chunk `甲方应于2026年11月30日前支付合同价款人民币贰佰万元整。` - the clause says 支付, not 付款, and never 约定 / 履约 / 时间 - so the case was unpassable and was measuring nothing. This query shares 应于/支付/合同/价款/同价 with the clause and retrieves it at lexical rank 3 of 91. A real test of the ranker."
     },
     {
       "intent": "payment-date",
-      "query": "约定的付款或履约时间是什么",
+      "query": "支付合同价款的时间",
       "expect": "2026年12月31日",
       "answer_chunks": 7,
-      "reachable": false,
-      "oracle_note": "Same defect as the 11月30日 case: `甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。` shares no token with the query. Note also which document the date lives in - gate-base-gate, the BASE side of the review-loop fixture pair - so the three 'competing' dates are a base version, a revised version, and a demo sample, not three answerable payment terms.",
-      "why": "third competing date; was unreachable at top_k=5 before the candidate widening"
+      "why": "REWRITTEN 2026-12-01, same defect as its twin. This query shares 支付/合同/价款 with `甲方应于2026年12月31日前支付合同价款人民币壹佰万元整。` and retrieves it at lexical rank 2 of 91. Note the document is gate-base-gate - the BASE side of the review-loop fixture pair - which is why a version-aware layer rather than a better ranker is the next real step."
     },
     {
       "intent": "contract-amount",

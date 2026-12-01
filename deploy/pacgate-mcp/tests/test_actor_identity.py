@@ -401,3 +401,97 @@ def test_malformed_alias_header_does_not_fail_the_call(server):
 
     assert server.current_actor_aliases() == []
     assert server.get_client().email == BRIDGE_EMAIL
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Scoped service tokens: the qm-worker path
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# WHY THESE EXIST (design note 2026-12-01, section 1).
+#
+# qm runs a team of workers. Giving each one a pacgate-api password would put N
+# passwords in one env var, grant no scope, and make revocation a password change.
+# A scoped service token bounds authority by construction: an explicit matter
+# allow-list and an 8-hour expiry, minted by a pacgate admin.
+#
+# The property that matters most is the one these tests pin: a token must make the
+# actor work WITHOUT a password, and it must not weaken the refusal for an actor
+# that has neither.
+
+
+def test_actor_with_a_service_token_needs_no_password(server, monkeypatch):
+    """A token-only actor must authenticate, and must NOT hit the login endpoint.
+
+    This is the whole point of the mechanism: authority from a token instead of a
+    password this server would otherwise have to store per worker.
+    """
+    monkeypatch.setenv(server.ACTOR_TOKENS_ENV, json.dumps({BRIDGE_EMAIL: "SCOPED-TOKEN"}))
+    # Remove the password so the ONLY credential available is the token.
+    monkeypatch.setenv(server.ACTOR_CREDENTIALS_ENV, "")
+
+    client = server.PacgateApi.for_actor(BRIDGE_EMAIL)
+
+    assert client.jwt_token == "SCOPED-TOKEN"
+    assert client.email == BRIDGE_EMAIL
+    assert server.transport.logins == [], (
+        "a token-only actor must not log in; a login here means the password path "
+        "was taken with an empty password"
+    )
+
+
+def test_a_service_token_wins_over_a_password_for_the_same_actor(server, monkeypatch):
+    """Migrating an operator to tokens must not require deleting the password.
+
+    The fixture already provisions a password for BRIDGE_EMAIL. Adding a token must
+    switch that actor to the scoped path immediately, or an operator who forgets to
+    remove the password silently keeps the unbounded credential in force.
+    """
+    monkeypatch.setenv(server.ACTOR_TOKENS_ENV, json.dumps({BRIDGE_EMAIL: "SCOPED-TOKEN"}))
+
+    client = server.PacgateApi.for_actor(BRIDGE_EMAIL)
+
+    assert client.jwt_token == "SCOPED-TOKEN"
+    assert server.transport.logins == []
+
+
+def test_the_token_map_is_case_insensitive_on_the_actor(server, monkeypatch):
+    """pacgate-api lowercases addresses, so a case variant is the same principal."""
+    monkeypatch.setenv(server.ACTOR_TOKENS_ENV, json.dumps({BRIDGE_EMAIL.upper(): "SCOPED-TOKEN"}))
+    monkeypatch.setenv(server.ACTOR_CREDENTIALS_ENV, "")
+
+    client = server.PacgateApi.for_actor(BRIDGE_EMAIL)
+
+    assert client.jwt_token == "SCOPED-TOKEN"
+
+
+def test_a_malformed_token_map_refuses_rather_than_falling_back(server, monkeypatch):
+    """A broken token map must not silently re-enable the password path.
+
+    Failing closed is the policy for every other credential input here; an operator
+    who fat-fingers the JSON should get refusals they can see, not an actor quietly
+    authenticated by a credential they thought they had migrated away from.
+    """
+    monkeypatch.setenv(server.ACTOR_TOKENS_ENV, "{not json")
+    monkeypatch.setenv(server.ACTOR_CREDENTIALS_ENV, "")
+
+    with pytest.raises(server.ActorUnresolved):
+        server.PacgateApi.for_actor(BRIDGE_EMAIL)
+
+    assert server._actor_clients == {}
+
+
+def test_an_actor_with_neither_a_token_nor_a_password_is_still_refused(server, monkeypatch):
+    """The refusal must survive the new mechanism.
+
+    Adding a second credential source must not turn 'unknown actor' into 'service
+    account'. This is the privilege-escalation shape the whole module guards.
+    """
+    monkeypatch.setenv(server.ACTOR_TOKENS_ENV, json.dumps({BRIDGE_EMAIL: "SCOPED-TOKEN"}))
+    monkeypatch.setenv(server.ACTOR_CREDENTIALS_ENV, "")
+
+    with pytest.raises(server.ActorUnresolved):
+        server.PacgateApi.for_actor("stranger@pacgate-law.com")
+
+    assert server._actor_clients == {}
+    assert all(c.email != SERVICE_EMAIL for c in server._actor_clients.values())
+

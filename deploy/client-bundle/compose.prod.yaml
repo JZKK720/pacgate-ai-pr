@@ -564,6 +564,11 @@ services:
       PACGATE_API_EMAIL: ${PACGATE_API_EMAIL}
       PACGATE_API_PASSWORD: ${PACGATE_API_PASSWORD}
       PACGATE_JWT_TOKEN: ${PACGATE_JWT_TOKEN}
+      # Scoped service tokens, one per qm worker: {"actor": "<jwt>"}. Authority for
+      # an attested caller comes from the token's matter allow-list, not from a
+      # password. Empty by default, which accepts no attested callers - the correct
+      # state until qm is attached. A token WINS over a password for the same actor.
+      PACGATE_MCP_ACTOR_TOKENS: ${PACGATE_MCP_ACTOR_TOKENS:-}
       PACGATE_MCP_PORT: "8000"
       PACGATE_MCP_TIMEOUT: "700"
       # Default matter for pacgate_read_memory / pacgate_write_memory so the
