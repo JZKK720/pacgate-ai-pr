@@ -171,12 +171,7 @@ impl MatterPrincipal {
         }
     }
 
-    pub fn soul_id(&self) -> Option<&str> {
-        match &self.0 {
-            Caller::User(c) => c.soul_id.as_deref(),
-            Caller::Service(_) => None,
-        }
-    }
+
 
     /// The PLATFORM role, for the admin-only routes. `None` for a service token,
     /// which deliberately has no platform role to compare.

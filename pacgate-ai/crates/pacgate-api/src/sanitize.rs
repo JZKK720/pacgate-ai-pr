@@ -1269,6 +1269,25 @@ pub async fn approve_document_handler(
     )
     .await?;
 
+    // An approval is a distinct human decision, not just another sanitize run.
+    // The sanitize path already writes its own row with approved_job_id set; this
+    // one says who released a held document and which job they approved, so the
+    // audit trail shows the two acts separately.
+    audit_row(
+        &state,
+        &tenant_id,
+        Some(&user_id),
+        &doc.matter_id,
+        &document_id,
+        AUDIT_APPROVE,
+        serde_json::json!({
+            "approved_job_id": req.job_id,
+            "data_level": data_level.code(),
+            "chunks_promoted": outcome.chunks_promoted,
+        }),
+    )
+    .await?;
+
     Ok(axum::Json(ApproveResponse {
         document_id: document_id.to_string(),
         job_id: outcome.job_id,
