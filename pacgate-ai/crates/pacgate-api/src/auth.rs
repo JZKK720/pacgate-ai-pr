@@ -1,7 +1,7 @@
 //! Auth API routes — login, register, and current user info.
 
 use axum::{
-    extract::{Extension, State},
+    extract::State,
     Json,
 };
 use pacgate_auth::Claims;
@@ -383,10 +383,10 @@ pub async fn register(
 /// deployment already issued.
 pub async fn create_user(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::HumanPrincipal,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<Json<CreateUserResponse>, ApiError> {
-    if claims.system_role != PLATFORM_ADMIN_ROLE {
+    if principal.claims().system_role != PLATFORM_ADMIN_ROLE {
         return Err(ApiError::forbidden(
             "Creating accounts requires the admin role.",
         ));
@@ -400,7 +400,7 @@ pub async fn create_user(
     let role = resolve_assignable_role(req.role.as_deref())?;
 
     // Tenant comes from the verified token, never from the body.
-    let tenant_id = claims_to_tenant_id(&claims)?;
+    let tenant_id: TenantId = principal.claims().tenant_id.parse().map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))?;
 
     let user_id = state
         .auth
@@ -435,8 +435,8 @@ pub async fn create_user(
         })?;
 
     tracing::info!(
-        actor = %claims.sub,
-        tenant = %claims.tenant_id,
+        actor = %principal.claims().sub,
+        tenant = %principal.claims().tenant_id,
         created = %req.email,
         role,
         "admin created an account"
@@ -450,13 +450,13 @@ pub async fn create_user(
 }
 
 /// GET /api/auth/me — get current user info from JWT
-pub async fn me(Extension(claims): Extension<Claims>) -> Result<Json<MeResponse>, ApiError> {
+pub async fn me(principal: crate::principal::HumanPrincipal) -> Result<Json<MeResponse>, ApiError> {
     Ok(Json(MeResponse {
-        user_id: claims.sub,
-        tenant_id: claims.tenant_id,
-        role: claims.role,
-        system_role: claims.system_role,
-        soul_id: claims.soul_id,
+        user_id: principal.claims().sub.clone(),
+        tenant_id: principal.claims().tenant_id.clone(),
+        role: principal.claims().role.clone(),
+        system_role: principal.claims().system_role.clone(),
+        soul_id: principal.claims().soul_id.clone(),
     }))
 }
 
@@ -502,10 +502,10 @@ pub struct CreateServiceTokenResponse {
 /// reused.
 pub async fn create_service_token(
     State(state): State<AppState>,
-    Extension(claims): Extension<Claims>,
+    principal: crate::principal::HumanPrincipal,
     Json(req): Json<CreateServiceTokenRequest>,
 ) -> Result<Json<CreateServiceTokenResponse>, ApiError> {
-    if claims.system_role != PLATFORM_ADMIN_ROLE {
+    if principal.claims().system_role != PLATFORM_ADMIN_ROLE {
         return Err(ApiError::forbidden(
             "Minting a service token requires the admin role.",
         ));
@@ -526,7 +526,7 @@ pub async fn create_service_token(
         ));
     }
 
-    let tenant_id = claims_to_tenant_id(&claims)?;
+    let tenant_id: TenantId = principal.claims().tenant_id.parse().map_err(|e| ApiError::bad_request(format!("invalid tenant_id in token: {e}")))?;
 
     // The id must name a real account in THIS tenant, or the audit row and every
     // document it owns point at a user that does not exist. Resolved rather than
