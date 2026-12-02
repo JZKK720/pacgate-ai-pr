@@ -27,9 +27,10 @@ see `deploy/AIPC-DEPLOYMENT-HANDBOOK.md`.
 | OpenViking | 1933 | Long-term memory lane (MCP) |
 | Postgres | 5432 (internal) | Metadata database |
 
-QM (co-working workspace) runs **separately** via `qm up`. Its front door is port
-**8181** - sign in there. That port proxies to web-ui (8182) and admin (8183);
-opening 8182 directly skips authentication.
+QM (co-working workspace) runs **separately** via `docker compose -f qm-pacgate/compose.qm.yaml up -d`.
+Its front door is port **8182** - sign in there. In 0.1.18+ the old portal/web-ui/admin/auth
+services were collapsed into `core`, which serves the browser UI, the sign-in form and the
+API on that one port. There is no separate portal to bypass.
 
 ## Setting up qm (co-working workspace)
 
@@ -54,7 +55,7 @@ qm runs separately from the main Docker Compose stack. To set it up:
    - This generates signing secrets, creates `.env`, and validates the config
 5. Start qm: `cd qm-pacgate && npm exec qm -- up`
 6. Sign in at the URL printed by `setup-qm.ps1` (step 4). It is derived from
-   `QM_PUBLIC_URL`, which `setup-qm.ps1` sets to `http://<this-machine>:8181`.
+   `QM_PUBLIC_URL`, which `setup-qm.ps1` sets to `http://<this-machine>:8182`.
 
    Use **exactly** that host, even when you are sitting at the machine. The name
    resolves to this box locally too, so it works for both local and remote staff. The
@@ -162,15 +163,17 @@ renders the form and then refuses the POST.
 
 Both directions have shipped broken, which is why the value is not a detail:
 
-- An older release hardcoded `http://localhost:8181`, so anyone signing in from
-  **another computer** was redirected to their own machine and could never finish.
+- An older release hardcoded `http://localhost:8181` (the pre-0.1.18 portal port), so
+  anyone signing in from **another computer** was redirected to their own machine and
+  could never finish.
 - The `-Update` repair writes **this machine's hostname**, so an operator following the
-  installer's printed `http://localhost:8181` is now the one refused.
+  installer's printed `http://localhost:8182` is now the one refused.
 
-Measured 2026-11-10 on 0.2.34: `Origin: http://localhost:8181` → **403**;
-`Origin: http://<hostname>:8181` → **200**.
+Measured 2026-11-10 on 0.2.34 (the pre-0.1.18 topology, portal on 8181):
+`Origin: http://localhost:8181` → **403**; `Origin: http://<hostname>:8181` → **200**.
+The same rule holds on 8182.
 
-**Use the hostname form, including from this machine.** `http://<this-machine>:8181`
+**Use the hostname form, including from this machine.** `http://<this-machine>:8182`
 resolves to this box's own addresses (measured: the hostname resolves to the LAN IP,
 so a local browser reaches the same container), which means one value serves both
 local and remote staff. `localhost` only serves local users - and worse, OAuth is a
@@ -181,8 +184,8 @@ origins.
 
 ```powershell
 # deploy/client-bundle/qm-pacgate/.env
-QM_PUBLIC_URL=http://<this-machine>:8181
-cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate auth portal
+QM_PUBLIC_URL=http://<this-machine>:8182
+cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core
 ```
 
 Set `localhost` here only for a deliberately single-machine install that nobody else
@@ -208,7 +211,7 @@ the portal looks alive. The failure surfaces as an **LLM error**, because the ch
 is what the user was doing; it names neither the origin nor the host, which makes it
 read as a model problem.
 
-Measured 2026-11-10 on 0.2.34, same session and same path:
+Measured 2026-11-10 on 0.2.34 (pre-0.1.18 topology, portal on 8181), same session and same path:
 
 ```
 POST <hostname>:8181/api/sessions   Origin http://<hostname>:8181  -> reaches the app
@@ -225,9 +228,12 @@ accepted - the latter would mean the one-host rule is not really being enforced.
 After `-Update`, recreate the affected services so they pick the new values up:
 
 ```powershell
-docker compose -f compose.prod.yaml up -d --force-recreate deer-flow deer-flow-frontend
-cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate auth portal core
+docker compose -f compose.prod.yaml up -d --force-recreate --no-deps deer-flow deer-flow-frontend
+cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core
 ```
+
+`--no-deps` keeps the recreate scoped to the services you named; without it compose
+also recreates their `depends_on` closure.
 
 A corrected `.env` does nothing to a **running** container — it must be recreated.
 
@@ -239,7 +245,7 @@ make sure the browser origin is allowed. Both of these must be true:
 1. `GATEWAY_CORS_ORIGINS` in `.env` contains the exact address they type, e.g.
    `http://aipc-01.local:8089` and `http://aipc-01.local:8090`.
 2. `QM_PUBLIC_URL` in `qm-pacgate/.env` is the address they type, e.g.
-   `http://aipc-01.local:8181`.
+   `http://aipc-01.local:8182`.
 
 To check both at once:
 

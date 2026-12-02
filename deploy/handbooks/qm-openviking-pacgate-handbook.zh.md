@@ -4,6 +4,13 @@
 > 版本 0.2.0 — 2026-10-05 (Pacgate-ai v0.1.23)
 > 中文版（PDF 见 `./pdf/`）
 
+> **⚠️ 已过期（2026-12-02 标注）**：本手册描述的是 qm 0.1.17 及之前的五服务拓扑。
+> qm 0.1.18 起 portal / web-ui / admin / auth 已合并进 `core`：
+> - 单一入口 **`:8182`**（`QM_PUBLIC_PORT`），登录与应用界面同一端口；`:8180` 是 core 的 API 端口；`8181`/`8183`/Mailpit(`8025`) 已不存在；
+> - 登录改为**密码表单**（`ADMIN_GRANTS` 账户；或 `qm admin-login` 获取一次性链接），不再使用邮件魔链；
+> - 运行方式见 `deploy/client-bundle/README-client.md` 与 `deploy/AIPC-DEPLOYMENT-HANDBOOK.md`（Stage 4）。
+> 其中对 OpenViking（`:1933`）、Pacgate API（`:8089/pacgate/`）、Ollama 的描述仍然有效；qm 版块与端口表以本提示与上述两份文档为准。
+
 ---
 
 ## 1. 手册说明

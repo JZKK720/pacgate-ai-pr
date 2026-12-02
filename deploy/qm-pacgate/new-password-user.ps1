@@ -116,5 +116,5 @@ Set-Content -LiteralPath $envPath -Value $txt -NoNewline -Encoding ASCII
 Write-Host "  appended to $envPath ($($entries.Count) user(s))" -ForegroundColor Green
 Write-Host ''
 Write-Host 'Recreate core to pick it up:' -ForegroundColor Yellow
-Write-Host '  docker compose -f compose.qm.yaml up -d --force-recreate core'
+Write-Host '  docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core'
 exit 0

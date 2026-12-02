@@ -261,10 +261,13 @@ if ($mismatches.Count -gt 0) {
     Write-Host ''
     Write-Host '  A running container keeps the bytes it was created with. Re-pointing a tag' -ForegroundColor Yellow
     Write-Host '  does not restart it, so these services must be RECREATED:' -ForegroundColor Yellow
-    Write-Host ("    docker compose -f {0} up -d --force-recreate {1}" -f $ComposeFile, (($mismatches | ForEach-Object { $_.Service }) -join ' ')) -ForegroundColor Gray
+    Write-Host ("    docker compose -f {0} up -d --force-recreate --no-deps {1}" -f $ComposeFile, (($mismatches | ForEach-Object { $_.Service }) -join ' ')) -ForegroundColor Gray
     Write-Host ''
     Write-Host '  If the tag itself is wrong (a local build took it), re-pull before recreating:' -ForegroundColor Yellow
     Write-Host ("    docker compose -f {0} pull {1}" -f $ComposeFile, (($mismatches | ForEach-Object { $_.Service }) -join ' ')) -ForegroundColor Gray
+    Write-Host ''
+    Write-Host '  --no-deps keeps the recreate to the named services. Without it compose' -ForegroundColor Yellow
+    Write-Host '  also recreates their depends_on closure, which is wider than this list.' -ForegroundColor Yellow
     Write-Host ''
 }
 

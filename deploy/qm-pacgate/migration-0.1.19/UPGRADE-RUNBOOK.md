@@ -90,7 +90,7 @@ Nothing here is speculative — each step is what the proof run actually needed.
 5. **Keep `orgId`, `publicUrl`, `basePort` unchanged.** `publicUrl` must stay `basePort+2`
    and must stay `localhost` or HTTPS — `qm admin-login` refuses an HTTP non-localhost URL.
 6. **Recreate core only.** Postgres and its volume stay up; the schema needs no reset:
-   `docker compose -f compose.qm.yaml up -d --force-recreate core`
+   `docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core`
 7. **Verify, in this order:**
    - `/readyz` → `{"ok":true}` and `RestartCount` stays 0
    - `qm check` with the *installed* CLI
@@ -127,7 +127,7 @@ Cheap, because the schema is compatible in both directions for a digest swap:
 1. `pg_restore` the pre-upgrade dump if 0.1.19 wrote anything incompatible (it did not in the
    proof run)
 2. revert the pin + digests in `compose.qm.yaml` and `sandbox/Dockerfile`
-3. `docker compose up -d --force-recreate core`
+3. `docker compose up -d --force-recreate --no-deps core`
 
 Keep the 0.1.18 core digest (`988ce509…`) recorded — it is the rollback target.
 

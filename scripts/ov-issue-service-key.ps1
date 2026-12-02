@@ -138,5 +138,5 @@ Write-Host "     Written to $EnvFile as OPENVIKING_SERVICE_KEY." -ForegroundColo
 Write-Host "     Re-render the deer-flow extensions config so the MCP header picks it up:" -ForegroundColor Yellow
 Write-Host "       pwsh -File deploy/client-bundle/install.ps1   (or re-run -Update)" -ForegroundColor Yellow
 Write-Host "     Then restart deer-flow so the new config is mounted:" -ForegroundColor Yellow
-Write-Host "       docker compose -f deploy/client-bundle/compose.bundle.yaml up -d --force-recreate deer-flow" -ForegroundColor Yellow
+Write-Host "       docker compose -f deploy/client-bundle/compose.bundle.yaml up -d --force-recreate --no-deps deer-flow" -ForegroundColor Yellow
 exit 0

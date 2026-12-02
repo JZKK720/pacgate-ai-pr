@@ -65,17 +65,20 @@ function Invoke-WithNativeStderr {
 # The auth service accepts a sign-in POST only from the single Origin derived from
 # QM_PUBLIC_URL; every other host is refused with "403 cross-origin request refused".
 # That makes the printed URL load-bearing, not cosmetic. Measured on 0.2.34 with
-# QM_PUBLIC_URL=http://laptop-<x>:8181: localhost:8181 -> 403, 127.0.0.1:8181 -> 403,
-# laptop-<x>:8181 -> 200. This function previously did not exist, so the message
+# QM_PUBLIC_URL=http://laptop-<x>:8182: localhost:8182 -> 403, 127.0.0.1:8182 -> 403,
+# laptop-<x>:8182 -> 200. This function previously did not exist, so the message
 # said localhost while the .env said the hostname - the installer's own instructions
 # were guaranteed to be refused exactly when the fix was working.
 #
-# Falls back to compose's own default (${QM_PUBLIC_URL:-http://localhost:8181}) when
+# Falls back to compose's own default (${QM_PUBLIC_URL:-http://localhost:8182}) when
 # the key is absent, because that is then the origin the auth service really enforces.
 # Printing the key when present and the default when absent keeps the message honest
 # in both cases; it never reports a host the service would refuse.
+#
+# 0.1.18 collapsed portal/web-ui/admin/auth into `core`, which publishes 8182
+# (QM_PUBLIC_PORT). 8181 was the pre-0.1.18 portal port and serves nothing now.
 function Get-PortalUrl {
-    $fallback = 'http://localhost:8181'
+    $fallback = 'http://localhost:8182'
     $envPath = Join-Path $QmDir '.env'
     if (-not (Test-Path $envPath)) { return $fallback }
     try { $raw = [System.IO.File]::ReadAllText($envPath) } catch { return $fallback }
@@ -439,7 +442,7 @@ try {
 
         # Additive repair of QM_PUBLIC_URL (fix 2026-10-19). Machines installed
         # before this key existed have no QM_PUBLIC_URL, so compose falls back to
-        # http://localhost:8181 for the OIDC issuer, redirect URI and portal URL -
+        # http://localhost:8182 for the OIDC issuer, redirect URI and portal URL -
         # and since OAuth is a BROWSER redirect, every remote user lands on their
         # own loopback and cannot sign in. This key is NOT a secret and is not
         # pinned to any data, so it can be repaired in place without touching the
@@ -451,7 +454,7 @@ try {
         }
         else {
             $repairHost = try { ([System.Net.Dns]::GetHostName()).ToLower() } catch { 'localhost' }
-            $repairUrl = if ($env:QM_PUBLIC_URL) { $env:QM_PUBLIC_URL.TrimEnd('/') } else { "http://${repairHost}:8181" }
+            $repairUrl = if ($env:QM_PUBLIC_URL) { $env:QM_PUBLIC_URL.TrimEnd('/') } else { "http://${repairHost}:8182" }
             $prefix = if ($qmEnvRaw.Length -eq 0 -or $qmEnvRaw.EndsWith("`n")) { '' } else { "`r`n" }
             [System.IO.File]::AppendAllText(
                 $qmEnvPath,
@@ -461,8 +464,8 @@ try {
             Write-Host "[OK] Added QM_PUBLIC_URL=$repairUrl (browser-facing OAuth origin)." -ForegroundColor Green
             Write-Host "     Without it the OIDC issuer advertised localhost and remote" -ForegroundColor Gray
             Write-Host "     sign-in redirected users to their own machine." -ForegroundColor Gray
-            Write-Host "     Recreate the browser-facing services to apply:" -ForegroundColor Gray
-            Write-Host "       docker compose -f compose.qm.yaml up -d --force-recreate portal auth web-ui admin core" -ForegroundColor Gray
+            Write-Host "     Only core needs recreating - it IS the front door in 0.1.18+." -ForegroundColor Gray
+            Write-Host "       docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core" -ForegroundColor Gray
         }
 
         # Additive repair of FIRECRAWL_API_KEY (fix 2026-11-05).
@@ -503,7 +506,7 @@ try {
             )
             Write-Host "[OK] Added FIRECRAWL_API_KEY to the qm .env (web search/scrape lane)." -ForegroundColor Green
             Write-Host "     Recreate the core so the sandbox picks it up:" -ForegroundColor Gray
-            Write-Host "       docker compose -f compose.qm.yaml up -d --force-recreate core" -ForegroundColor Gray
+            Write-Host "       docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core" -ForegroundColor Gray
         }
 
         npm exec qm -- check
@@ -612,28 +615,12 @@ try {
     $smtpUser = if ($env:QM_SMTP_USERNAME) { $env:QM_SMTP_USERNAME } else { 'pacgate-local' }
     $smtpPass = if ($env:QM_SMTP_PASSWORD) { $env:QM_SMTP_PASSWORD } else { 'pacgate-local' }
 
-    # OpenViking scope. Account = the tenant slug qm's sandbox writes under; user =
-    # the attorney id. Defaults match the stack's tenant so the sandbox is scoped
-    # rather than blank; operators with a different tenant override via the env vars.
-    #
-    # OPENVIKING_API_KEY is set EQUAL to the root key. This is not laziness - it is
-    # the contract .env.example already documents ("API key clients use to call
-    # OpenViking (can equal root key in pilot)"), and it is the only value that
-    # works today. ov.conf.template declares ONLY `root_api_key`; no per-client key
-    # is ever registered in the service, so a separately generated
-    # OPENVIKING_API_KEY authenticates with NOTHING.
-    #
-    # Measured 2026-10-18: POST /mcp with a distinct OPENVIKING_API_KEY -> 401
-    # "Invalid API Key"; with the root key -> 200 + the tool list. The failure was
-    # invisible because qm's OpenViking /health check passed (it needs no key), so
-    # only the MCP tool calls failed.
-    #
-    # This is the same defect install.ps1 already documents for the deer-flow
-    # template at its ~line 504 ("NOT ${OPENVIKING_API_KEY} ... makes openviking
-    # return 401 and rolls back the entire MCP tool load"). deer-flow was fixed
-    # there; this path was not.
-    $ovAccount = if ($env:OPENVIKING_ACCOUNT) { $env:OPENVIKING_ACCOUNT } else { 'default-firm' }
-    $ovUser    = if ($env:OPENVIKING_USER)    { $env:OPENVIKING_USER }    else { $adminEmail }
+    # OpenViking scope. The 0.5.x service key is bound to the account/user used when
+    # scripts/ov-issue-service-key.ps1 minted it: default / pacgate-service. Sandbox
+    # requests carry these values as X-OpenViking-Account/User alongside the service
+    # key, so defaults must match that principal rather than the firm/admin identity.
+    $ovAccount = if ($env:OPENVIKING_ACCOUNT) { $env:OPENVIKING_ACCOUNT } else { 'default' }
+    $ovUser    = if ($env:OPENVIKING_USER)    { $env:OPENVIKING_USER }    else { 'pacgate-service' }
 
     # Browser-facing public origin for the staff portal (fix 2026-10-19).
     #
@@ -652,20 +639,20 @@ try {
     if ([string]::IsNullOrWhiteSpace($qmPublicUrl)) {
         $qmHost = try { ([System.Net.Dns]::GetHostName()).ToLower() } catch { 'localhost' }
         if ([string]::IsNullOrWhiteSpace($qmHost)) { $qmHost = 'localhost' }
-        $qmPublicUrl = "http://${qmHost}:8181"
+        $qmPublicUrl = "http://${qmHost}:8182"
     }
     $qmPublicUrl = $qmPublicUrl.TrimEnd('/')
 
-    # PUBLIC_API_URL must name the SAME host the browser is served from, because the
-    # portal's cross-origin guard compares the request's Origin against the single
-    # origin derived from QM_PUBLIC_URL (portal /app/src/index.ts:241 sameOriginRequest,
-    # enforced on every proxied POST at :1017). "localhost:8180" on a hostname-served
-    # page is a cross-origin call: the browser sends Origin http://<machine>:8181, the
-    # server expects exactly that, and the POST is refused - which the UI surfaces as
-    # an LLM error, not as an address problem.
+    # PUBLIC_API_URL must name the SAME host the browser is served from, because
+    # qm's cross-origin guard compares the request's Origin against the single
+    # origin derived from QM_PUBLIC_URL (enforced on proxied POSTs). "localhost:8180"
+    # on a hostname-served page is a cross-origin call: the browser sends
+    # Origin http://<machine>:8182, the server expects exactly that, and the POST is
+    # refused - which the UI surfaces as an LLM error, not as an address problem.
     #
-    # Only the HOST is shared with QM_PUBLIC_URL. The port stays 8180 (core), because
-    # reusing the portal's port here would point the API calls at the portal itself.
+    # Only the HOST is shared with QM_PUBLIC_URL. The port stays 8180 (core's API
+    # port), because reusing the public front-door port here would point the API
+    # calls at the front door itself.
     # Derived from qmPublicUrl when the operator set that explicitly, so a
     # deliberately different public host (a reverse proxy, say) carries over instead
     # of being overwritten with this machine's name.
@@ -853,12 +840,12 @@ QM_PUBLIC_URL=$qmPublicUrl
     Write-Host "  2. Start qm:" -ForegroundColor White
     Write-Host "     npm exec qm -- up" -ForegroundColor Gray
     Write-Host "  3. Open: $(Get-PortalUrl)" -ForegroundColor White
-    Write-Host "     (8181 is the portal FRONT DOOR - sign in there; it proxies to" -ForegroundColor Gray
-    Write-Host "      web-ui 8182 and admin 8183. Opening 8182 directly skips auth.)" -ForegroundColor Gray
+    Write-Host "     (8182 is core's public front door in 0.1.18+ - sign in there." -ForegroundColor Gray
+    Write-Host "      8180 is core's API port and is not the browser entry point.)" -ForegroundColor Gray
     Write-Host "  4. Sign in with: $adminEmail" -ForegroundColor White
-    Write-Host "     Sign-in is MAGIC LINK, not a password. The link is delivered to Mailpit" -ForegroundColor Gray
-    Write-Host "     at http://localhost:8025, not to a real inbox. Use the SAME host shown" -ForegroundColor Gray
-    Write-Host "     in step 3 - any other host is refused with 403 cross-origin." -ForegroundColor Gray
+    Write-Host "     Sign-in is a PASSWORD form in 0.1.18+; email delivery is off unless" -ForegroundColor Gray
+    Write-Host "     AUTH_EMAIL_TRANSPORT is configured. Use the SAME host shown in step 3" -ForegroundColor Gray
+    Write-Host "     - any other host is refused with 403 cross-origin." -ForegroundColor Gray
 
 }
 finally {

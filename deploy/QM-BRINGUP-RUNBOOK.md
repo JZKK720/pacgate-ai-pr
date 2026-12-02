@@ -1,5 +1,17 @@
 # qm-pacgate local bring-up runbook (compose path)
 
+> **SUPERSEDED 2026-12-02 (qm 0.1.18+, deployed 0.1.20).** This runbook describes
+> the old five-service topology (`portal` 8181 / `web-ui` 8182 / `admin` 8183 /
+> `auth` / `mailpit` 8025) and the magic-link sign-in that went with it. In 0.1.18
+> those collapsed into `core`, which publishes **8182** (`QM_PUBLIC_PORT`) and
+> serves sign-in itself; `8180` is the API port; Mailpit no longer exists. Sign-in
+> is a **password form** for the `ADMIN_GRANTS` account (or `qm admin-login` for a
+> one-shot link), not an email link. The compose file to use is
+> `deploy/client-bundle/qm-pacgate/compose.qm.yaml` (two services: `core`, `pg`).
+> Kept for the record; do **not** follow the steps below against a current install.
+> For current state see `deploy/client-bundle/README-client.md` and
+> `deploy/AIPC-DEPLOYMENT-HANDBOOK.md` (Stage 4).
+
 **Date:** 2026-09-21
 **Purpose:** bring the qm team space up locally and run a genuine magic-link E2E
 smoke test — the test `plans/010` already passed once on AIPC2.

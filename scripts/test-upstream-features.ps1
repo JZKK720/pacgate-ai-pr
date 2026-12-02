@@ -127,8 +127,10 @@ Write-Host '=== upstream feature reachability ===' -ForegroundColor Cyan
 #   2. Every bundle service hardcodes `container_name`, so a parallel compose
 #      project collides before it starts ("container name /openviking is already
 #      in use").
-#   3. `docker compose -f a -f b up -d --force-recreate deer-flow` recreates only
-#      the named service, so the swap is scoped to one container.
+#   3. `docker compose -f a -f b up -d --force-recreate --no-deps deer-flow`
+#      recreates only the named service, so the swap is scoped to one container.
+#      `--no-deps` is required: without it compose also recreates deer-flow's
+#      depends_on closure, which is not what this test means to touch.
 #
 # Ruling: recreate deer-flow alone, in the SAME compose project, with the profile
 # as a volume override - then recreate it again from the production file. The

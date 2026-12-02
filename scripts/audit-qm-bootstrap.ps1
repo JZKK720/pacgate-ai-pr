@@ -310,6 +310,15 @@ $setupQmText = Get-Content 'deploy/client-bundle/setup-qm.ps1' -Raw
 Assert-True ($setupQmText -match '(?m)^\s*OPENVIKING_SERVICE_KEY=\$ovService') `
     'setup-qm.ps1 writes OPENVIKING_SERVICE_KEY into the qm .env' `
     'compose substitutes an empty string for an unset ${VAR}, so the key above would silently be blank.'
+Assert-True ($setupQmText -match "\`$ovAccount\s*=\s*if.*?else\s*\{\s*'default'\s*\}") `
+    'setup-qm.ps1 defaults OPENVIKING_ACCOUNT to the issued service-key account' `
+    'The Pacgate service key is issued for account default. A different account value is refused or scopes sandbox calls incorrectly.'
+Assert-True ($setupQmText -match "\`$ovUser\s*=\s*if.*?else\s*\{\s*'pacgate-service'\s*\}") `
+    'setup-qm.ps1 defaults OPENVIKING_USER to the issued service-key user' `
+    'The Pacgate service key belongs to user pacgate-service, not the staff admin email.'
+Assert-True ($setupQmText -match 'qmPublicUrl\s*=\s*"http://\$\{qmHost\}:8182"') `
+    'setup-qm.ps1 defaults QM_PUBLIC_URL to the 0.1.20 public port 8182' `
+    'Port 8181 belonged to the removed portal container; the integrated front door is core :8000 -> host :8182.'
 
 # 3d. The sandbox VIEWER must not pollute the installer's container count.
 #

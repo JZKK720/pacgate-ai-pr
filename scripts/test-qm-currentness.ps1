@@ -566,7 +566,7 @@ if ($script:failures -gt 0) {
             Write-Host "CONFIG: $($script:failures) qm identity definition(s) are wrong. A restart cannot fix these." -ForegroundColor Red
             Write-Host ''
             Write-Host '  Edit deploy/client-bundle/qm-pacgate/.env, then recreate core:' -ForegroundColor DarkGray
-            Write-Host '    docker compose -f compose.qm.yaml up -d --force-recreate core' -ForegroundColor DarkGray
+            Write-Host '    docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core' -ForegroundColor DarkGray
             exit 1
         }
     Write-Host "STALE: $($script:failures) qm dimension(s) are behind. The co-working stack needs a restart." -ForegroundColor Red
@@ -575,7 +575,7 @@ if ($script:failures -gt 0) {
     Write-Host '  That is correct, and it is also why staleness must be visible rather than automatic.' -ForegroundColor DarkGray
     Write-Host '  Restart when nobody is working:' -ForegroundColor DarkGray
     Write-Host '    cd deploy/client-bundle/qm-pacgate' -ForegroundColor DarkGray
-    Write-Host '    docker compose -f compose.qm.yaml up -d --force-recreate core' -ForegroundColor DarkGray
+    Write-Host '    docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core' -ForegroundColor DarkGray
     exit 1
 }
 

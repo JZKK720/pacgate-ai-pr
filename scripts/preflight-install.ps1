@@ -190,8 +190,9 @@ foreach ($img in $images) {
 Write-Host ''
 
 # ── 6. ports ─────────────────────────────────────────────────────────────────
-Write-Host '6. host ports the stack binds' -ForegroundColor White
-foreach ($p in @(8089, 8090, 8181, 11434)) {
+Write-Host '6. host ports the bundle binds' -ForegroundColor White
+# 8182 = qm core's public front door (8180 is core's API port); 8089/8090 = nginx/frontend.
+foreach ($p in @(8089, 8090, 8180, 8182, 11434)) {
     $inUse = $false
     try {
         $conn = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1

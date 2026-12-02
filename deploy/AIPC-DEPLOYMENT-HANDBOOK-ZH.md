@@ -456,23 +456,22 @@ docker compose -f compose.qm.yaml up -d
 验证 qm：
 
 ```powershell
-# 打开 http://localhost:8182  (web-ui) — 需要 portal 身份令牌
-# 打开 http://localhost:8181  (portal) — 登录前门
-# 使用管理员邮箱登录（魔法链接经配置的邮件传输；试点为 Mailpit）
+# 打开 http://localhost:8182  （core）—— qm 的前门：登录表单 + 应用本体
+# 用 setup-qm.ps1 设置的管理员邮箱和密码登录
 # 发送一条测试消息
 # 询问："List available pacgate workflows"
 ```
 
-> **Web-ui 认证现实：** qm web-ui（`:8182`）无法自行认证任何人——它必须通过
-> portal（`:8181`）访问，由 portal 签发身份令牌。如果你直接打开 `:8182`，
-> 会看到 "reached through the portal."。始终通过 `:8181` 访问。
+> **0.1.18+ 前门：** portal/web-ui/admin/auth 已合并进 `core`，只发布一个端口
+> （`QM_PUBLIC_PORT`，默认 8182）。不再有单独的 portal 需要绕行，也没有单独的
+> web-ui 需要直接访问——`:8182` 同时是登录表单和应用本体。`:8180` 是 core 的 API
+> 端口。0.1.18 之前的 portal（`:8181`）已经不存在。
 
 > **开发模式替代方案（试点 / 单用户）：** 对于本地试点，你可以让 qm 以
-> **dev/cookie 模式**运行，而不是 portal。用 `NODE_ENV=development` +
+> **dev/cookie 模式**运行，而不是 OIDC。用 `NODE_ENV=development` +
 > `ALLOW_UNAUTHENTICATED_CORE=1` 且**不设置** `CORE_SIGNING_SECRET` 重建
-> `qm-pacgate-core`，并用**不设置** `CORE_SIGNING_SECRET` 重建 `qm-pacgate-web-ui`。
-> 然后 `POST /signin` 直接在 `:8182` 用 `{"user":"<principal>"}` 工作，且无需
-> Resend 密钥。这**不是**生产正确配置（无认证）——仅用于单用户试点。
+> `qm-pacgate-core`。然后 `POST /signin` 直接在 `:8182` 用
+> `{"user":"<principal>"}` 工作。这**不是**生产正确配置（无认证）——仅用于单用户试点。
 
 ## Stage 5：验证 deer-flow（两台机器）
 
@@ -868,7 +867,7 @@ qm（协作工作空间）：
 2. 重建核心（compose 保留补丁挂载，路由持久）：
    ```powershell
    cd C:\pacgate-ai-pr\deploy\client-bundle\qm-pacgate
-   docker compose -f compose.qm.yaml up -d --force-recreate core
+   docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core
    ```
 
 ### 注册新用户

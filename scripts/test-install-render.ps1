@@ -251,6 +251,46 @@ if (`$d -notlike '*_stubs*') {
     Check 'a timestamped .bak of ov.conf was written (matches .gitignore ov.conf.bak.*)' (@(Get-ChildItem "$ovConfPath.bak.*" -ErrorAction SilentlyContinue).Count -ge 1)
     Write-Host ''
 
+    # ── Case 6: every deploy-managed ov.conf field reaches existing installs ──
+    #
+    # VLM-only synchronization fixed one stale field while leaving the 0.3.x
+    # account store and memory settings stranded in the template. The image
+    # entrypoint reads OPENVIKING_CONF_CONTENT only when ov.conf is absent, so an
+    # existing file must be merged in place without rotating its generated key.
+    Write-Host 'CASE 6: existing ov.conf gains account-store and memory config'
+    $containerKey = 'CONTAINER_BAKED_KEY_aaaaaaaaaaaaaaaa'
+    $ovConfBody = @(
+        '{'
+        '  "server": { "host": "0.0.0.0", "port": 1933, "root_api_key": "' + $containerKey + '", "runtime_only": true },'
+        '  "storage": { "workspace": "/app/.openviking/workspace" },'
+        '  "embedding": { "dense": { "provider": "ollama", "model": "nomic-embed-text", "dimension": 768 } },'
+        '  "vlm": { "provider": "ollama", "model": "' + $tplVlmNow + '", "api_base": "http://host.docker.internal:11434" }'
+        '}'
+    ) -join "`n"
+    [System.IO.File]::WriteAllText($ovConfPath, $ovConfBody, [System.Text.UTF8Encoding]::new($false))
+    $backupsBefore = @(Get-ChildItem "$ovConfPath.bak.*" -ErrorAction SilentlyContinue).Count
+    $out7 = & $run $work
+    $out7txt = $out7 -join "`n"
+    $ovConfSynced = Get-Content $ovConfPath -Raw | ConvertFrom-Json
+    Check 'ov.conf account_store provider converges from template' (
+        $ovConfSynced.server.account_store -and
+        $ovConfSynced.server.account_store.provider -eq 'postgres'
+    )
+    Check 'ov.conf memory extraction protocol converges from template' (
+        $ovConfSynced.memory.extraction_output_format -eq 'json'
+    )
+    Check 'ov.conf generated root key survives structural sync' (
+        $ovConfSynced.server.root_api_key -eq $containerKey
+    )
+    Check 'ov.conf runtime-only state survives structural sync' (
+        $ovConfSynced.server.runtime_only -eq $true
+    )
+    Check 'ov.conf structural change is reported' ($out7txt -match 'OpenViking ov.conf')
+    Check 'structural ov.conf sync creates a backup' (
+        @(Get-ChildItem "$ovConfPath.bak.*" -ErrorAction SilentlyContinue).Count -gt $backupsBefore
+    )
+    Write-Host ''
+
     Write-Host "RESULT: $pass passed, $fail failed" -ForegroundColor $(if ($fail -eq 0) { 'Green' } else { 'Red' })
 }
 finally {

@@ -519,23 +519,22 @@ docker compose -f compose.qm.yaml up -d
 Verify qm:
 
 ```powershell
-# Open http://localhost:8182  (web-ui) — requires a portal identity token
-# Open http://localhost:8181  (portal) — the sign-in front door
-# Sign in with the admin email (magic link via the configured transport; Mailpit in pilot)
+# Open http://localhost:8182  (core) - the qm front door: sign-in form + app
+# Sign in with the admin email and the password set by setup-qm.ps1
 # Send a test message
 # Ask: "List available pacgate workflows"
 ```
 
-> **Web-ui auth reality:** the qm web-ui (`:8182`) cannot authenticate anyone on its own —
-> it must be reached through the portal (`:8181`), which issues the identity token. If you
-> open `:8182` directly you'll see "reached through the portal." Always go through `:8181`.
+> **0.1.18+ front door:** portal/web-ui/admin/auth were collapsed into `core`, which
+> publishes one port (`QM_PUBLIC_PORT`, default 8182). There is no separate portal to go
+> through and no separate web-ui to reach directly - `:8182` is both the sign-in form and
+> the app. `:8180` is core's API port. The pre-0.1.18 portal (`:8181`) no longer exists.
 
-> **Dev-mode alternative (pilot / single-user):** for a local pilot you can run qm in
-> **dev/cookie mode** instead of the portal. Recreate `qm-pacgate-core` with
-> `NODE_ENV=development` + `ALLOW_UNAUTHENTICATED_CORE=1` and **no** `CORE_SIGNING_SECRET`,
-> and `qm-pacgate-web-ui` with **no** `CORE_SIGNING_SECRET`. Then `POST /signin` works
-> directly at `:8182` with `{"user":"<principal>"}` and no Resend key is needed. This is
-> **not** production-correct (no auth) — use it only for a single-user pilot.
+> **dev/cookie mode (pilot / single-user):** for a local pilot you can run qm in
+> **dev/cookie mode** instead of OIDC. Recreate `qm-pacgate-core` with
+> `NODE_ENV=development` + `ALLOW_UNAUTHENTICATED_CORE=1` and **no** `CORE_SIGNING_SECRET`.
+> Then `POST /signin` works directly at `:8182` with `{"user":"<principal>"}`. This is
+> **not** production-correct (no auth) - use it only for a single-user pilot.
 
 ## Stage 5: Verify deer-flow (both machines)
 
@@ -974,7 +973,7 @@ qm (co-working workspace):
 2. Recreate core (compose keeps the patch mounts, so the routing stays durable):
    ```powershell
    cd C:\pacgate-ai-pr\deploy\client-bundle\qm-pacgate
-   docker compose -f compose.qm.yaml up -d --force-recreate core
+   docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core
    ```
 
 ### Register new users

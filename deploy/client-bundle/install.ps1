@@ -1064,34 +1064,99 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
     }
 }
 
-# 4b-i-2. Propagate the VLM tag into the ov.conf FILE OpenViking actually reads.
+# 4b-i-2. Propagate deploy-managed settings into the ov.conf file OpenViking reads.
 #
 # OpenViking reads ./openviking/ov.conf (bind-mounted to /app/.openviking/ov.conf),
 # NOT the OPENVIKING_CONF_CONTENT env var - the env only SEEDS that file on FIRST
-# boot. So the .env render above reaches a fresh install but NEVER the running VLM
-# on a machine that already has an ov.conf. Measured 2026-11-05: the VLM stayed on
-# the stale tag across every -Update; once that tag was removed from Ollama the VLM
-# failed with HTTP 404 'model not found' while PaddleOCR kept working, so the break
-# was invisible. Section 7c restarts openviking when this changes.
+# boot. So the .env render above reaches a fresh install but not an existing
+# install. The original VLM-only sync fixed model-tag drift, but still stranded
+# account_store and memory.extraction_output_format in existing files.
 #
-# Swap ONLY the vlm model tag, in place. The container-generated ov.conf holds a
-# root_api_key that DIFFERS from .env's OPENVIKING_ROOT_API_KEY; rewriting the whole
-# file with the rendered content would rotate that key and break auth. A surgical
-# tag swap preserves every other byte.
-$script:ovConfVlmChanged = $false
+# Merge the deploy-owned template properties into the runtime file while preserving
+# container-generated state, especially server.root_api_key. Unknown properties
+# also survive the merge. Section 7c restarts openviking when the effective config
+# changes.
+$script:ovConfChanged = $false
 $ovConfFile = ".\openviking\ov.conf"
 $ovConfTpl = ".\openviking\ov.conf.template"
 if ((Test-Path $ovConfFile) -and (Test-Path $ovConfTpl)) {
-    $ovTplRaw = Get-Content $ovConfTpl -Raw
-    $ovConfRaw = Get-Content $ovConfFile -Raw
-    $tplVlm = if ($ovTplRaw -match '"vlm"\s*:\s*\{[^}]*?"model"\s*:\s*"([^"]+)"') { $Matches[1] } else { $null }
-    $fileVlm = if ($ovConfRaw -match '"vlm"\s*:\s*\{[^}]*?"model"\s*:\s*"([^"]+)"') { $Matches[1] } else { $null }
-    if ($tplVlm -and $fileVlm -and ($tplVlm -ne $fileVlm)) {
+    function Merge-OpenVikingConfig {
+        param(
+            [Parameter(Mandatory)] [psobject] $Existing,
+            [Parameter(Mandatory)] [psobject] $Desired,
+            [string] $Path = ''
+        )
+        foreach ($property in $Desired.PSObject.Properties) {
+            $childPath = if ($Path) { "$Path.$($property.Name)" } else { $property.Name }
+            if ($childPath -eq 'server.root_api_key' -and
+                $Existing.PSObject.Properties[$property.Name]) {
+                continue
+            }
+
+            $existingProperty = $Existing.PSObject.Properties[$property.Name]
+            if ($property.Value -is [psobject] -and
+                $property.Value.PSObject.Properties.Count -gt 0 -and
+                $existingProperty -and
+                $existingProperty.Value -is [psobject]) {
+                $null = Merge-OpenVikingConfig `
+                    -Existing $existingProperty.Value `
+                    -Desired $property.Value `
+                    -Path $childPath
+            }
+            elseif ($existingProperty) {
+                $existingProperty.Value = $property.Value
+            }
+            else {
+                Add-Member -InputObject $Existing -MemberType NoteProperty `
+                    -Name $property.Name -Value $property.Value
+            }
+        }
+        return $Existing
+    }
+
+    try {
+        $ovTplRaw = Get-Content $ovConfTpl -Raw -Encoding UTF8
+        $ovKey = if ($envVars.ContainsKey('OPENVIKING_ROOT_API_KEY')) {
+            $envVars['OPENVIKING_ROOT_API_KEY']
+        } else { '' }
+        if ($ovKey) {
+            $ovTplRaw = $ovTplRaw.Replace('${OPENVIKING_ROOT_API_KEY}', $ovKey)
+        }
+        $ovVlm = $envVars['OPENVIKING_VLM_MODEL']
+        if ($ovVlm -and $ovVlm -notmatch '^change-me') {
+            $ovTplRaw = [regex]::Replace(
+                $ovTplRaw,
+                '("vlm"\s*:\s*\{[^}]*?"model"\s*:\s*)"[^"]+"',
+                '${1}"' + $ovVlm + '"',
+                [System.Text.RegularExpressions.RegexOptions]::Singleline
+            )
+        }
+
+        $ovDesired = $ovTplRaw | ConvertFrom-Json
+        $ovConfBefore = Get-Content $ovConfFile -Raw -Encoding UTF8
+        $ovCurrent = $ovConfBefore | ConvertFrom-Json
+        $beforeJson = $ovCurrent | ConvertTo-Json -Depth 50 -Compress
+        $ovMerged = Merge-OpenVikingConfig -Existing $ovCurrent -Desired $ovDesired
+        $afterJson = $ovMerged | ConvertTo-Json -Depth 50 -Compress
+    }
+    catch {
+        Write-Host "[WARN] Could not merge OpenViking config: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "       Existing $ovConfFile was left unchanged." -ForegroundColor Yellow
+        $afterJson = $null
+        $beforeJson = $null
+    }
+
+    if ($afterJson -and $beforeJson -ne $afterJson) {
         Copy-Item $ovConfFile ("$ovConfFile.bak." + (Get-Date -Format 'yyyyMMddHHmmss')) -Force
-        $ovConfNew = $ovConfRaw.Replace($fileVlm, $tplVlm)
-        [System.IO.File]::WriteAllText((Resolve-Path $ovConfFile), $ovConfNew, [System.Text.UTF8Encoding]::new($false))
-        Write-Host "[OK] OpenViking ov.conf VLM: $fileVlm -> $tplVlm (openviking restart applies it)" -ForegroundColor Green
-        $script:ovConfVlmChanged = $true
+        $ovConfNew = $ovMerged | ConvertTo-Json -Depth 50
+        [System.IO.File]::WriteAllText(
+            (Resolve-Path $ovConfFile),
+            $ovConfNew,
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        Write-Host "[OK] OpenViking ov.conf synchronized from template (openviking restart applies it)" -ForegroundColor Green
+        Write-Host "     OpenViking ov.conf VLM: $($ovMerged.vlm.model)" -ForegroundColor Gray
+        $script:ovConfChanged = $true
     }
 }
 
@@ -1134,26 +1199,61 @@ if (Test-Path $dfTemplate) {
         # account/user, so it cannot be derived from the root key or committed here).
         # Provision it once through the one surface the root key may still use.
         #
-        # Idempotent and best-effort: reuse whatever .env already holds; issue only when
-        # missing; never fail the install on it. An install that cannot reach OpenViking yet
-        # still renders with the root key (correct for 0.4.16) and is repaired later by
+        # Idempotent and best-effort: reuse whatever .env already holds when it
+        # still authenticates; re-issue when it does not; never fail the install on it.
+        # An install that cannot reach OpenViking yet still renders with the root
+        # key (correct for 0.4.16) and is repaired later by
         # scripts/ov-issue-service-key.ps1.
         $dfSvcKey = $envVars['OPENVIKING_SERVICE_KEY']
+        $script:ovServiceKeyRotated = $false
+        # OpenViking keys are base64url-ish. Validate the shape before any value is
+        # interpolated into a shell command line inside the container.
+        $ovKeyCharset = '^[A-Za-z0-9._-]+$'
+        # The container does NOT receive OPENVIKING_ROOT_API_KEY in its
+        # environment - the root key lives only in this .env. The admin API call
+        # below therefore has to carry the key inside the docker exec command line,
+        # the same approach scripts/ov-issue-service-key.ps1 uses; writing the bare
+        # `$OPENVIKING_ROOT_API_KEY` there expands to an empty header inside the
+        # container and every re-issue fails silently.
+        $ovRootKeyLiteral = if ($dfKey -and $dfKey -match $ovKeyCharset) { $dfKey } else { '' }
+        # Probe returns the HTTP status only. 401/403 means the key no longer
+        # authenticates (account store swapped, key rotated elsewhere); any other
+        # non-200 (unreachable, 5xx) is NOT proof the key is bad, so it is left
+        # alone rather than rotated out from under a working install.
+        $ovProbe = {
+            param([string]$Key)
+            $probeBody = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install-probe","version":"1"}}}'
+            (Invoke-WithNativeStderr { docker exec openviking sh -c "curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:1933/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'X-API-Key: $Key' -d '$probeBody'" } | Out-String).Trim()
+        }
+        $ovAlive = (Invoke-WithNativeStderr { docker ps --filter 'name=^openviking$' --format '{{.Names}}' } | Out-String).Trim()
+        if ($dfSvcKey -and $dfSvcKey -notmatch '^change-me' -and $ovAlive -eq 'openviking') {
+            if ($dfSvcKey -notmatch $ovKeyCharset) {
+                Write-Host "[WARN] OPENVIKING_SERVICE_KEY contains unexpected characters; re-issuing." -ForegroundColor Yellow
+                $dfSvcKey = $null
+            } else {
+                $probeCode = & $ovProbe $dfSvcKey
+                if ($probeCode -eq '401' -or $probeCode -eq '403') {
+                    Write-Host "[WARN] The OpenViking service key in .env no longer authenticates (HTTP $probeCode); re-issuing." -ForegroundColor Yellow
+                    $dfSvcKey = $null
+                }
+            }
+        }
         if (-not $dfSvcKey -or $dfSvcKey -match '^change-me') {
             $issued = $null
-            # 'Stop', so every native call goes through the shipped helper.
-            $ovAlive = (Invoke-WithNativeStderr { docker ps --filter 'name=^openviking$' --format '{{.Names}}' } | Out-String).Trim()
-            if ($ovAlive -eq 'openviking') {
+            if ($ovAlive -eq 'openviking' -and -not $ovRootKeyLiteral) {
+                Write-Host "[WARN] OPENVIKING_ROOT_API_KEY contains unexpected characters; not passing it to docker exec." -ForegroundColor Yellow
+            }
+            if ($ovAlive -eq 'openviking' -and $ovRootKeyLiteral) {
                 $issueBody = '{"user_id":"pacgate-service","role":"admin"}'
                 $prevEap = $ErrorActionPreference
                 $ErrorActionPreference = 'Continue'
                 try {
-                    $raw = Invoke-WithNativeStderr { docker exec openviking sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/default/users -H 'Content-Type: application/json' -H 'X-API-Key: '`$OPENVIKING_ROOT_API_KEY -d '$issueBody'" }
+                    $raw = Invoke-WithNativeStderr { docker exec openviking sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/default/users -H 'Content-Type: application/json' -H 'X-API-Key: $ovRootKeyLiteral' -d '$issueBody'" }
                     if ($raw) {
                         try { $o = ($raw | Out-String) | ConvertFrom-Json; if ($o.result.user_key) { $issued = $o.result.user_key } } catch { }
                     }
                     if (-not $issued) {
-                        $raw2 = Invoke-WithNativeStderr { docker exec openviking sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/default/users/pacgate-service/key -H 'Content-Type: application/json' -H 'X-API-Key: '`$OPENVIKING_ROOT_API_KEY" }
+                        $raw2 = Invoke-WithNativeStderr { docker exec openviking sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/default/users/pacgate-service/key -H 'Content-Type: application/json' -H 'X-API-Key: $ovRootKeyLiteral'" }
                         if ($raw2) {
                             try { $o2 = ($raw2 | Out-String) | ConvertFrom-Json; if ($o2.result.user_key) { $issued = $o2.result.user_key } } catch { }
                         }
@@ -1163,6 +1263,7 @@ if (Test-Path $dfTemplate) {
             if ($issued) {
                 $dfSvcKey = $issued
                 $envVars['OPENVIKING_SERVICE_KEY'] = $dfSvcKey
+                $script:ovServiceKeyRotated = $true
                 $txt = Get-Content $envPath -Raw
                 $envLine = "OPENVIKING_SERVICE_KEY=$issued"
                 if ($txt -match '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=') {
@@ -1534,7 +1635,7 @@ else {
             Write-Host "     Added: $($added -join ', ')" -ForegroundColor Gray
             Write-Host "     Both origin gates (gateway + frontend) now admit this machine." -ForegroundColor Gray
             Write-Host "     Recreate the affected services for it to take effect:" -ForegroundColor Gray
-            Write-Host "       docker compose -f compose.prod.yaml up -d --force-recreate deer-flow deer-flow-frontend" -ForegroundColor Gray
+            Write-Host "       docker compose -f compose.prod.yaml up -d --force-recreate --no-deps deer-flow deer-flow-frontend" -ForegroundColor Gray
         }
         elseif ($onlyLocal) {
             # Loud, specific, actionable: this exact value produces the 403 that
@@ -2355,11 +2456,11 @@ if ($Update) {
     # once that tag is removed from Ollama (PaddleOCR still works, so it is silent).
     # Guarded by the change flag so an unrelated -Update does not bounce the RAG
     # engine - a restart drops in-flight OpenViking work.
-    if ($script:ovConfVlmChanged) {
+    if ($script:ovConfChanged) {
         $ovRunning = docker compose -f compose.prod.yaml ps -q openviking
         if ($ovRunning) {
             docker compose -f compose.prod.yaml restart openviking
-            Write-Host "[OK] openviking restarted (ov.conf VLM tag now in effect)" -ForegroundColor Green
+            Write-Host "[OK] openviking restarted (ov.conf changes now in effect)" -ForegroundColor Green
         } else {
             Write-Host "[WARN] openviking is not running; skipped restart" -ForegroundColor Yellow
         }
@@ -2578,7 +2679,7 @@ if ($Update) {
             # "the update did nothing".
             Write-Host "[WARN] Running pacgate-api is $reported but compose pins $pinned." -ForegroundColor Yellow
             Write-Host "       The container has not been recreated yet. If this persists:" -ForegroundColor Yellow
-            Write-Host "         docker compose -f compose.prod.yaml up -d --force-recreate pacgate-api" -ForegroundColor Gray
+            Write-Host "         docker compose -f compose.prod.yaml up -d --force-recreate --no-deps pacgate-api" -ForegroundColor Gray
         }
         elseif ($Update -and $localTagId -and $containerId -and $localTagId -ne $containerId) {
             # THE CASE A VERSION COMPARISON CANNOT SEE, and it is the one that
@@ -2721,15 +2822,47 @@ if ($Update) {
         # Secrets are preserved by design; say so, because "re-staged" could
         # otherwise read as "rese t".
         if (Test-Path (Join-Path $qmRuntime '.env')) {
+            $qmEnvPath = Join-Path $qmRuntime '.env'
+
+            # OpenViking service key propagation. qm's sandbox authenticates to
+            # OpenViking with the SAME account-scoped key the deer-flow lane uses,
+            # copied into this file when the stack was first staged. If the key is
+            # re-issued during -Update (the account store was rebuilt, or the stored
+            # key stopped authenticating), the copy here goes stale and every
+            # ov-*/pacgate-qm memory call from a sandbox starts failing with 401
+            # while the deer-flow lane works - the exact split-brain this file is
+            # meant to prevent. Only ever overwrite when we actually rotated a key
+            # in THIS run; never invent one.
+            if ($script:ovServiceKeyRotated -and $envVars['OPENVIKING_SERVICE_KEY']) {
+                $qmEnvRaw0 = [System.IO.File]::ReadAllText($qmEnvPath)
+                $newKey = $envVars['OPENVIKING_SERVICE_KEY']
+                if ($qmEnvRaw0 -match '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=') {
+                    $qmEnvRaw0 = [regex]::Replace($qmEnvRaw0, '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=.*$', "OPENVIKING_SERVICE_KEY=$newKey".Replace('$', '$$$$'))
+                } else {
+                    $nl0 = if ($qmEnvRaw0.Length -eq 0 -or $qmEnvRaw0.EndsWith("`n")) { '' } else { "`r`n" }
+                    $qmEnvRaw0 = $qmEnvRaw0 + "$nl0" + "OPENVIKING_SERVICE_KEY=$newKey`r`n"
+                }
+                [System.IO.File]::WriteAllText($qmEnvPath, $qmEnvRaw0, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Host "  [OK] qm .env OPENVIKING_SERVICE_KEY updated to match the re-issued key" -ForegroundColor Green
+                Write-Host "       Recreate qm core for it to take effect:" -ForegroundColor Gray
+                Write-Host "         cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core" -ForegroundColor Gray
+            }
+
             Write-Host "  (.env preserved - generated qm secrets are left untouched)" -ForegroundColor Gray
 
             # Additive repair of a NON-SECRET key that the re-stage cannot supply.
             #
-            # The staged compose.qm.yaml now derives six browser-facing OAuth URLs
-            # from ${QM_PUBLIC_URL:-http://localhost:8181}. A machine installed
-            # before that key existed has no QM_PUBLIC_URL in .env, so compose
-            # falls back to localhost - and because OAuth is a BROWSER redirect,
-            # remote users are sent to their own loopback and can never sign in.
+            # The staged compose.qm.yaml derives six browser-facing OAuth URLs
+            # from ${QM_PUBLIC_URL:-http://localhost:8182} and publishes the core
+            # front door on ${QM_PUBLIC_PORT:-8182}. A machine installed before
+            # that key existed has no QM_PUBLIC_URL in .env, so compose falls back
+            # to localhost - and because OAuth is a BROWSER redirect, remote users
+            # are sent to their own loopback and can never sign in.
+            #
+            # 8181 was the pre-0.1.18 portal port. 0.1.18 collapsed portal/web-ui/
+            # admin/auth into `core`, which publishes 8182 (QM_PUBLIC_PORT). A repair
+            # that wrote 8181 would point the browser at a port nothing listens on,
+            # so the default here tracks the compose default, not the old portal.
             #
             # This is the same trap as GATEWAY_CORS_ORIGINS above: a correct
             # tracked default does nothing on a machine whose generated file was
@@ -2737,7 +2870,6 @@ if ($Update) {
             # run setup-qm.ps1 (which is interactive), so without this the fix
             # would reach AIPC 1 and AIPC 2 as dead config. The key is not a
             # secret and is not bound to any volume, so it is safe to add here.
-            $qmEnvPath = Join-Path $qmRuntime '.env'
             $qmEnvRaw = [System.IO.File]::ReadAllText($qmEnvPath)
             if ($qmEnvRaw -match '(?m)^\s*QM_PUBLIC_URL\s*=') {
                 Write-Host "  [OK] QM_PUBLIC_URL already set (browser-facing OAuth origin)" -ForegroundColor Green
@@ -2745,7 +2877,7 @@ if ($Update) {
             else {
                 $qmHostName = try { ([System.Net.Dns]::GetHostName()).ToLower() } catch { 'localhost' }
                 if ([string]::IsNullOrWhiteSpace($qmHostName)) { $qmHostName = 'localhost' }
-                $qmUrl = "http://${qmHostName}:8181"
+                $qmUrl = "http://${qmHostName}:8182"
                 $nl = if ($qmEnvRaw.Length -eq 0 -or $qmEnvRaw.EndsWith("`n")) { '' } else { "`r`n" }
                 [System.IO.File]::AppendAllText(
                     $qmEnvPath,
