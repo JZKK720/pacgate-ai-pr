@@ -21,6 +21,50 @@ function Get-Code($url) {
     $out = & curl.exe -s -o NUL -w '%{http_code}' --max-time 15 $url 2>&1
     return "$out".Trim()
 }
+
+# Invoke curl with a JSON body without argument-splitting. PowerShell 5.1
+# strips embedded quotes when a variable is passed as a bare argument to a
+# native exe, so `-d $json` sends something the server cannot parse. Writing
+# the body to a temp file and using --data-binary @file is the only form that
+# survives unchanged. Returns the raw response body.
+function Invoke-CurlJson {
+    param(
+        [Parameter(Mandatory)][string]$Method,
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Body,
+        [Parameter(Mandatory)][string]$Token,
+        [string]$ExtraHeader = 'Accept: text/event-stream',
+        [int]$MaxTime = 90
+    )
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("pacgate-smoke-" + [guid]::NewGuid().ToString("N") + ".json")
+    [System.IO.File]::WriteAllText($tmp, $Body)
+    try {
+        $args = @('-s', '-N', '--max-time', "$MaxTime", '-X', $Method, $Url,
+                  '-H', "Authorization: Bearer $Token",
+                  '-H', 'Content-Type: application/json')
+        if ($ExtraHeader) { $args += @('-H', $ExtraHeader) }
+        $args += @('--data-binary', "@$tmp")
+        & curl.exe @args 2>&1 | Out-String
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+    }
+}
+
+function Invoke-CurlAnonJson {
+    param(
+        [Parameter(Mandatory)][string]$Method,
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Body,
+        [int]$MaxTime = 30
+    )
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("pacgate-smoke-" + [guid]::NewGuid().ToString("N") + ".json")
+    [System.IO.File]::WriteAllText($tmp, $Body)
+    try {
+        & curl.exe -s --max-time $MaxTime -X $Method $Url -H 'Content-Type: application/json' --data-binary "@$tmp" 2>&1 | Out-String
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+    }
+}
 function Get-Body($url) {
     return (& curl.exe -s --max-time 20 $url 2>&1 | Out-String).Trim()
 }
@@ -137,8 +181,11 @@ else { Bad "protected route -> $p (expected 401/403)" }
 # a Postgres type resolution. This lane is the missing check, and it asserts the
 # three properties those two failures violated.
 $svcUrl = 'http://localhost:8089/pacgate/api/auth/service-tokens'
+$svcAnonFile = Join-Path ([System.IO.Path]::GetTempPath()) ("pacgate-smoke-anon-" + [guid]::NewGuid().ToString("N") + ".json")
+[System.IO.File]::WriteAllText($svcAnonFile, '{"subject":"probe","matter_ids":["x"]}')
 $svcAnon = (& curl.exe -s -o NUL -w '%{http_code}' --max-time 15 -X POST $svcUrl `
-    -H 'Content-Type: application/json' -d '{"subject":"probe","matter_ids":["x"]}' 2>&1 | Out-String).Trim()
+    -H 'Content-Type: application/json' --data-binary "@$svcAnonFile" 2>&1 | Out-String).Trim()
+Remove-Item -Force -ErrorAction SilentlyContinue $svcAnonFile
 
 if ($svcAnon -eq '401' -or $svcAnon -eq '403') {
     Ok "service-token route refuses anon with $svcAnon (guarded like its siblings)"
@@ -175,8 +222,7 @@ else {
         "SELECT matter_id FROM kb_chunks GROUP BY matter_id ORDER BY count(*) DESC LIMIT 1;" 2>&1 | Out-String).Trim()
 
     $loginBody = @{ email = $adminEmail; password = $adminPassword } | ConvertTo-Json -Compress
-    $loginRaw = (& curl.exe -s --max-time 20 -X POST 'http://localhost:8089/pacgate/api/auth/login' `
-        -H 'Content-Type: application/json' -d $loginBody 2>&1 | Out-String)
+    $loginRaw = (Invoke-CurlAnonJson -Method POST -Url 'http://localhost:8089/pacgate/api/auth/login' -Body $loginBody -MaxTime 20 2>&1 | Out-String)
     $adminToken = $null
     try { $adminToken = ($loginRaw | ConvertFrom-Json).token } catch { }
     if (-not $adminToken) {
@@ -203,9 +249,7 @@ else {
             } | ConvertTo-Json -Compress
         }
         if ($mintBody) {
-        $mintRaw = (& curl.exe -s --max-time 30 -X POST $svcUrl `
-            -H 'Content-Type: application/json' -H "Authorization: Bearer $adminToken" `
-            -d $mintBody 2>&1 | Out-String)
+        $mintRaw = (Invoke-CurlJson -Method POST -Url $svcUrl -Body $mintBody -Token $adminToken -ExtraHeader '' -MaxTime 30 2>&1 | Out-String)
         $mint = $null
         try { $mint = $mintRaw | ConvertFrom-Json } catch { }
 
@@ -242,9 +286,12 @@ else {
 
             # A service token must not be able to mint another: that is the
             # escalation this whole mechanism exists to prevent.
+            $selfMintFile = Join-Path ([System.IO.Path]::GetTempPath()) ("pacgate-smoke-self-" + [guid]::NewGuid().ToString("N") + ".json")
+            [System.IO.File]::WriteAllText($selfMintFile, $mintBody)
             $selfMint = (& curl.exe -s -o NUL -w '%{http_code}' --max-time 20 -X POST $svcUrl `
                 -H 'Content-Type: application/json' -H "Authorization: Bearer $($mint.token)" `
-                -d $mintBody 2>&1 | Out-String).Trim()
+                --data-binary "@$selfMintFile" 2>&1 | Out-String).Trim()
+            Remove-Item -Force -ErrorAction SilentlyContinue $selfMintFile
             if ($selfMint -eq '401' -or $selfMint -eq '403') { Ok "a service token cannot mint another ($selfMint)" }
             else { Bad "a service token minted another token ($selfMint) - privilege escalation" }
         }
@@ -287,7 +334,10 @@ if ($aguiOn -notin @('1', 'true', 'yes')) {
                     forwardedProps = @{ matterId = $matterRow }
                     messages = @(@{ id = 'm1'; role = 'user'; content = 'Reply with the single word OK.' })
                 } | ConvertTo-Json -Depth 6 -Compress
-                $out = & curl.exe -s -N --max-time 90 -X POST http://localhost:8089/pacgate/api/agui/run -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -H 'Accept: text/event-stream' -d $payload 2>&1 | Out-String
+                # Pass the body through a temp file: PowerShell 5.1 strips quotes
+                # from a variable passed as a bare argument to a native exe, so
+                # -d $payload reaches curl with no quotes at all.
+                $out = Invoke-CurlJson -Method POST -Url 'http://localhost:8089/pacgate/api/agui/run' -Body $payload -Token $tok -MaxTime 90
                 $sawStarted = $out -match '"type":"RUN_STARTED"'
                 $sawDelta  = $out -match '"type":"TEXT_MESSAGE_CONTENT"'
                 $sawFinish = $out -match '"type":"RUN_FINISHED"'
