@@ -318,11 +318,14 @@ if ($aguiOn -notin @('1', 'true', 'yes')) {
     if (-not $aguiEmail -or -not $aguiPass) {
         Skip 'AG-UI (no PACGATE_API_EMAIL/PASSWORD in the bundle .env)'
     } else {
-        $loginBody = @{ email = $aguiEmail; password = $aguiPass } | ConvertTo-Json -Compress
+        # Same lesson as the other lanes: PS 5.1 strips quotes from a native 
+        # argument, so the JSON body must travel through a temp file. 
+        $aguiLoginRaw = Invoke-CurlAnonJson -Method POST -Url 'http://localhost:8089/pacgate/api/auth/login' -Body (@{ email = $aguiEmail; password = $aguiPass } | ConvertTo-Json -Compress) -MaxTime 20
         $tok = $null
-        try { $tok = (Invoke-RestMethod -Method Post -Uri 'http://localhost:8089/pacgate/api/auth/login' -ContentType 'application/json' -Body $loginBody -TimeoutSec 20).token } catch { }
+        try { $tok = ($aguiLoginRaw | ConvertFrom-Json).token } catch { }
         if (-not $tok) {
-            Bad 'AG-UI: could not authenticate for the AG-UI probe'
+            $aguiErr = $aguiLoginRaw.Substring(0, [Math]::Min(160, $aguiLoginRaw.Length))
+            Bad ("AG-UI: could not authenticate for the AG-UI probe ($aguiErr)")
         } else {
             $matterRow = (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c 'select id from matters order by created_at desc limit 1;' 2>&1 | Out-String).Trim()
             if (-not $matterRow) {
