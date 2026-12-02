@@ -252,6 +252,55 @@ else {
     }
 }
 
+# ── Lane 1b: AG-UI (the 0.3.8 addition) ────────────────────────────────────
+# The route was added in 0.3.7 but shipped OFF (PACGATE_AGUI_ENABLED unset), so a
+# client would get 404 and read it as "not deployed". This lane proves the
+# OPPOSITE: that the bundle actually serves the route. SKIP rather than FAIL when
+# the flag is off, because an operator may legitimately disable it; FAIL only when
+# it is on and the stream is broken.
+Lane 'pacgate-api AG-UI'
+$aguiOn = (docker exec pacgate-api sh -lc 'echo $PACGATE_AGUI_ENABLED' 2>&1 | Out-String).Trim().ToLower()
+if ($aguiOn -notin @('1', 'true', 'yes')) {
+    Skip 'AG-UI lane (PACGATE_AGUI_ENABLED is off in this bundle)'
+} else {
+    $envFilePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/client-bundle/.env'
+    $aguiEmail = ((Get-Content $envFilePath |
+        Where-Object { $_ -match '^\s*PACGATE_API_EMAIL=' } | Select-Object -First 1) -replace '^\s*PACGATE_API_EMAIL=','' ).Trim('"').Trim()
+    $aguiPass = ((Get-Content $envFilePath |
+        Where-Object { $_ -match '^\s*PACGATE_API_PASSWORD=' } | Select-Object -First 1) -replace '^\s*PACGATE_API_PASSWORD=','' ).Trim('"').Trim()
+    if (-not $aguiEmail -or -not $aguiPass) {
+        Skip 'AG-UI (no PACGATE_API_EMAIL/PASSWORD in the bundle .env)'
+    } else {
+        $loginBody = @{ email = $aguiEmail; password = $aguiPass } | ConvertTo-Json -Compress
+        $tok = $null
+        try { $tok = (Invoke-RestMethod -Method Post -Uri 'http://localhost:8089/pacgate/api/auth/login' -ContentType 'application/json' -Body $loginBody -TimeoutSec 20).token } catch { }
+        if (-not $tok) {
+            Bad 'AG-UI: could not authenticate for the AG-UI probe'
+        } else {
+            $matterRow = (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c 'select id from matters order by created_at desc limit 1;' 2>&1 | Out-String).Trim()
+            if (-not $matterRow) {
+                Skip 'AG-UI (no matter to stream against)'
+            } else {
+                $payload = @{
+                    threadId = 'smoke-agui'
+                    runId    = [guid]::NewGuid().ToString()
+                    forwardedProps = @{ matterId = $matterRow }
+                    messages = @(@{ id = 'm1'; role = 'user'; content = 'Reply with the single word OK.' })
+                } | ConvertTo-Json -Depth 6 -Compress
+                $out = & curl.exe -s -N --max-time 90 -X POST http://localhost:8089/pacgate/api/agui/run -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -H 'Accept: text/event-stream' -d $payload 2>&1 | Out-String
+                $sawStarted = $out -match '"type":"RUN_STARTED"'
+                $sawDelta  = $out -match '"type":"TEXT_MESSAGE_CONTENT"'
+                $sawFinish = $out -match '"type":"RUN_FINISHED"'
+                $sawError  = $out -match '"type":"(RUN_ERROR|ERROR)"'
+                if ($sawError)      { $line = ($out -split "`n" | Where-Object { $_ -match 'ERROR' } | Select-Object -First 1); Bad ("AG-UI stream reported an error event: " + ($line.Substring(0, [Math]::Min(160, $line.Length)))) }
+                elseif ($sawStarted -and $sawFinish -and $sawDelta) { Ok 'AG-UI stream: RUN_STARTED -> TEXT_MESSAGE_CONTENT -> RUN_FINISHED (all three events present)' }
+                elseif ($sawStarted -and $sawFinish) { Ok 'AG-UI stream: RUN_STARTED and RUN_FINISHED present (no delta bytes; agent returned an empty turn)' }
+                else { Bad "AG-UI stream missing required events (started=$sawStarted delta=$sawDelta finished=$sawFinish)" }
+            }
+        }
+    }
+}
+
 # ── Lane 2: pacgate-mcp (the 0.1.21 fix) ────────────────────────────────────
 Lane 'pacgate-mcp'
 # Tool count. The hardcoded '16' went stale at 5fc63e1 (workspace + present_files
