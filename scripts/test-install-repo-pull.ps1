@@ -145,7 +145,18 @@ function New-Clone {
     '{"mcpServers":{}}' | Set-Content "$upstream\deploy\client-bundle\deer-flow-extensions-config.template.json"
     New-Item -ItemType Directory -Path "$upstream\deploy\client-bundle\openviking" -Force | Out-Null
     "conf" | Set-Content "$upstream\deploy\client-bundle\openviking\ov.conf.template"
-    "OPENVIKING_ROOT_API_KEY=0123456789abcdef0123456789abcdef" | Set-Content "$upstream\deploy\client-bundle\.env"
+    # Minimal but COMPLETE .env. install.ps1 now refuses to run when a required
+    # secret is absent or weak, so a one-line fixture aborts before the git
+    # refresh this test exists to exercise. Every value here is clearly fake and
+    # passes the gate (length + non-placeholder).
+    @(
+        'OPENVIKING_ROOT_API_KEY=0123456789abcdef0123456789abcdef'
+        'OPENVIKING_API_KEY=0123456789abcdef0123456789abcdef'
+        'PACGATE_DB_PASSWORD=fixture-db-password-0123456789abcdef'
+        'PACGATE_JWT_SECRET=fixture-jwt-secret-0123456789abcdef0123456789abcdef'
+        'PACGATE_API_PASSWORD=fixture-api-password-0123456789abcdef'
+        'PACGATE_SANITIZER_KEY=fixture-sanitizer-key-0123456789abcdef0123456789abcdef'
+    ) | Set-Content "$upstream\deploy\client-bundle\.env"
 
     # The real install.ps1 under test.
     Copy-Item "$repoRoot\deploy\client-bundle\install.ps1" "$upstream\deploy\client-bundle\"

@@ -115,8 +115,44 @@ jobs:
         run: |
           ./scripts/detect-literal-credentials.ps1
 
+  # Runs before any image is built. The qm pin is a REPRODUCIBILITY pin, not a
+  # compatibility promise: `npm ci` in deploy/qm-pacgate gives the exact CLI the
+  # client machine gets, and the pinned CLI's shipped manifest.json names the
+  # digests of the images compose.qm.yaml must pull. Nothing else asserts that
+  # those two agree, so a bump that updated one and not the other would publish a
+  # release whose compose pulls a DIFFERENT build than the one `qm check`
+  # validated - silently, because both still resolve. A client machine would
+  # then fail the same way for everyone at once, with no local cause.
+  #
+  # -RequireManifest turns the "pinned CLI absent" skip into a failure, and the
+  # npm ci step below is why it is not a skip here. Locally the gate stays a
+  # skip, because a client AIPC is not required to have node_modules.
+  pin-coherence:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: deploy/qm-pacgate/package-lock.json
+
+      - name: Install the pinned qm CLI
+        working-directory: deploy/qm-pacgate
+        run: npm ci --no-audit --no-fund
+
+      - name: qm pin == compose digests == config
+        shell: pwsh
+        run: |
+          ./scripts/test-qm-currentness.ps1 -RequireManifest
+
   build-and-push:
-    needs: credential-guard
+    needs: [credential-guard, pin-coherence]
     runs-on: ubuntu-latest
     permissions:
       contents: read

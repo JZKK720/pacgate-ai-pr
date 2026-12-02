@@ -47,6 +47,7 @@ try {
 
     # ── Fixtures ────────────────────────────────────────────────────────────
     Copy-Item (Join-Path $repoRoot 'deploy/client-bundle/install.ps1') $work
+    Copy-Item (Join-Path $repoRoot 'deploy/client-bundle/.env.example') $work
     Copy-Item (Join-Path $repoRoot 'deploy/client-bundle/deer-flow-extensions-config.template.json') $work
     # The OpenViking template is the OTHER render-and-compare lane. It was left on
     # render-IF-ABSENT while the extensions lane was fixed, so it needs the same
@@ -56,6 +57,20 @@ try {
     'model-a' | Set-Content (Join-Path $work 'ollama-models.txt')
     # Minimal compose so `-f compose.prod.yaml` has a target; the stub ignores it.
     "services: {}" | Set-Content (Join-Path $work 'compose.prod.yaml')
+
+    # install.ps1 -Update refreshes the repo working tree with git. Run the fixture in a
+    # throwaway repo so that step does not touch the real checkout or the network.
+    # Commit AFTER the fixtures are staged so HEAD exists and `git rev-parse HEAD` works;
+    # 'origin' points at the directory itself, so a fast-forward is a no-op.
+    Push-Location $work
+    try {
+        git init -q; git checkout -q -b main
+        git config user.email 'test@example.invalid'; git config user.name 'fixture'
+        git add -A; git commit -qm 'fixture' --no-gpg-sign
+        git remote add origin $work
+    } catch {
+        Write-Host "  [note] git fixture unavailable, the -Update refresh will warn and continue: $($_.Exception.Message)"
+    } finally { Pop-Location }
 
     # .env with a usable key
     @(
@@ -83,7 +98,10 @@ try {
     }
 
     $run = {
-        param($dir)
+        param($dir, [string[]]$ExtraArgs = @())
+        # NOTE: no embedded quotes - the child reparses this command line, so quoting
+        # here would pass a literal '-RotateSecrets' argument instead of the switch.
+        $argList = ($ExtraArgs -join ' ')
         # Run the child with the stub directory PREPENDED to ITS OWN PATH.
         # Doing this explicitly (rather than mutating ours) keeps the caller's
         # environment clean and makes the stub visible in one place.
@@ -103,7 +121,7 @@ if (`$d -notlike '*_stubs*') {
     Write-Output "HARNESS-ERROR: child resolved docker to `$d, expected the stub"
     exit 98
 }
-`$out = & (Join-Path '$dir' 'install.ps1') -Update 6>&1 2>&1
+`$out = & (Join-Path '$dir' 'install.ps1') -Update $argList 6>&1 2>&1
 `$out | ForEach-Object { `$_ }
 "@
         $tmp = Join-Path $dir '_run.ps1'
@@ -293,15 +311,85 @@ if (`$d -notlike '*_stubs*') {
     )
     Write-Host ''
 
+    # ── Case 7: a placeholder .env is REFUSED on a fresh run (no auto-rotate) ──
+    # The old behaviour was a hard stop with instructions. The new contract:
+    # weak secrets in an EXISTING .env are never silently rewritten - sessions
+    # would be invalidated and pseudonymised entities de-correlated under the
+    # operator with no warning. Rotation must be asked for (-RotateSecrets).
+    Write-Host 'CASE 7: placeholder secret is refused, not silently rotated'
+    $origEnv = Get-Content $workEnv -Raw
+    $placeholderEnv = $origEnv -replace '(?m)^PACGATE_JWT_SECRET=.*$', 'PACGATE_JWT_SECRET=change-me-to-a-random-hex-string'
+    [System.IO.File]::WriteAllText($workEnv, $placeholderEnv, [System.Text.UTF8Encoding]::new($false))
+    $out7b = & $run $work
+    $out7btxt = ($out7b | Out-String)
+    Check 'placeholders are refused with exit output' ($out7btxt -match 'too weak' -or $out7btxt -match 'placeholders or too weak')
+    Check 'JWT was NOT rotated in place' ((Get-WorkEnvKey 'PACGATE_JWT_SECRET') -eq 'change-me-to-a-random-hex-string')
+    # restore for the next case
+    [System.IO.File]::WriteAllText($workEnv, $origEnv, [System.Text.UTF8Encoding]::new($false))
+    Write-Host ''
+
+    # ── Case 8: -RotateSecrets rotates the rotatable three, backs up, leaves the rest
+    Write-Host 'CASE 8: -RotateSecrets rewrites weak values with fresh ones'
+    $weakEnv = $origEnv `
+        -replace '(?m)^PACGATE_JWT_SECRET=.*$', 'PACGATE_JWT_SECRET=change-me-to-a-random-hex-string' `
+        -replace '(?m)^PACGATE_SANITIZER_KEY=.*$', 'PACGATE_SANITIZER_KEY=change-me-to-a-random-hex-string'
+    [System.IO.File]::WriteAllText($workEnv, $weakEnv, [System.Text.UTF8Encoding]::new($false))
+    $backupsBefore = @(Get-ChildItem $work -Filter '.env.bak-*' -File).Count
+    $out8 = & $run $work -ExtraArgs @('-RotateSecrets')
+    $out8txt = ($out8 | Out-String)
+    $newJwt = Get-WorkEnvKey 'PACGATE_JWT_SECRET'
+    $newKey = Get-WorkEnvKey 'PACGATE_SANITIZER_KEY'
+    $dbUnchanged = (Get-WorkEnvKey 'PACGATE_DB_PASSWORD') -eq 'fixture-db-password-0123456789abcdef'
+    Check 'JWT secret was rotated to a generated value' ($newJwt -and $newJwt -ne 'change-me-to-a-random-hex-string' -and $newJwt.Length -ge 32)
+    Check 'SANITIZER key was rotated to a generated value' ($newKey -and $newKey -ne 'change-me-to-a-random-hex-string' -and $newKey.Length -ge 32)
+    Check 'JWT and SANITIZER are different values' ($newJwt -ne $newKey)
+    Check 'PACGATE_DB_PASSWORD is NOT rotated (baked into the cluster)' $dbUnchanged
+    Check 'a timestamped .env backup was taken' ((@(Get-ChildItem $work -Filter '.env.bak-*' -File).Count) -gt $backupsBefore)
+    Check 'rotation is reported' ($out8txt -match '[Rr]otat')
+    # restore for subsequent cases
+    [System.IO.File]::WriteAllText($workEnv, $origEnv, [System.Text.UTF8Encoding]::new($false))
+    Write-Host ''
+
+    # ── Case 9: blocked key present with -RotateSecrets fails BEFORE touching anything
+    # PACGATE_DB_PASSWORD cannot be rotated safely, so the run must stop before the
+    # JWT/SANITIZER keys are rewritten - no half-rotated .env.
+    Write-Host 'CASE 9: an unrotatable placeholder blocks the whole run untouched'
+    $blockedEnv = $origEnv `
+        -replace '(?m)^PACGATE_JWT_SECRET=.*$', 'PACGATE_JWT_SECRET=change-me-to-a-random-hex-string' `
+        -replace '(?m)^PACGATE_DB_PASSWORD=.*$', 'PACGATE_DB_PASSWORD=change-me-to-a-strong-password'
+    [System.IO.File]::WriteAllText($workEnv, $blockedEnv, [System.Text.UTF8Encoding]::new($false))
+    $out9 = & $run $work -ExtraArgs @('-RotateSecrets')
+    $out9txt = ($out9 | Out-String)
+    Check 'blocked key reported' ($out9txt -match 'PACGATE_DB_PASSWORD')
+    Check 'JWT was NOT rotated (fail-before-write)' ((Get-WorkEnvKey 'PACGATE_JWT_SECRET') -eq 'change-me-to-a-random-hex-string')
+    Check 'DB password left as-is' ((Get-WorkEnvKey 'PACGATE_DB_PASSWORD') -eq 'change-me-to-a-strong-password')
+    [System.IO.File]::WriteAllText($workEnv, $origEnv, [System.Text.UTF8Encoding]::new($false))
+    Write-Host ''
+
+    # ── Case 10: fresh seed generates every secret, no placeholders survive ────
+    # No .env at all: the installer seeds one from .env.example and must generate
+    # every change-me value, not copy the example through.
+    Write-Host 'CASE 10: missing .env is seeded with generated secrets'
+    $envStash = Get-Content $workEnv -Raw
+    Remove-Item $workEnv -Force
+    $out10 = & $run $work
+    $out10txt = ($out10 | Out-String)
+    Check 'a fresh .env was created' (Test-Path $workEnv)
+    if (Test-Path $workEnv) {
+        $seeded = Get-Content $workEnv -Raw
+        Check 'no change-me placeholder survives in an assignment' (
+            -not ($seeded -match '(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=.*change-me'))
+        Check 'seeded JWT secret is generated' ((Get-WorkEnvKey 'PACGATE_JWT_SECRET').Length -ge 32)
+        Check 'seeded DB password is generated' ((Get-WorkEnvKey 'PACGATE_DB_PASSWORD').Length -ge 32)
+        Check 'seeded sanitizer key is generated' ((Get-WorkEnvKey 'PACGATE_SANITIZER_KEY').Length -ge 32)
+    }
+    # restore for the remainder of the suite
+    [System.IO.File]::WriteAllText($workEnv, $envStash, [System.Text.UTF8Encoding]::new($false))
+    Write-Host ''
+
     Write-Host "RESULT: $pass passed, $fail failed" -ForegroundColor $(if ($fail -eq 0) { 'Green' } else { 'Red' })
 }
 finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-        'OPENVIKING_API_KEY=0123456789abcdef0123456789abcdef'
-        # 0.5.x models a service key as account.user.secret; the extensions template
-        # substitutes ${OPENVIKING_SERVICE_KEY} into the openviking MCP header, so a
-        # fixture without one leaves a literal placeholder and Case 1 fails.
-        'OPENVIKING_SERVICE_KEY=fixture-account.fixture-user.0123456789abcdef0123456789abcdef'
-        'OPENVIKING_SERVICE_USER=fixture-user'

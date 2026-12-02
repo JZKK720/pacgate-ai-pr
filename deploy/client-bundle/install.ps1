@@ -22,6 +22,14 @@ param(
     #
     # See deploy/AIPC-0.2.37-E2E-VERIFICATION.md 7.1 (options A/B/C).
     [switch]$AllowCloudDefault,
+    # Generate fresh PACGATE_JWT_SECRET / PACGATE_SANITIZER_KEY in an existing
+    # .env that holds placeholder or weak values. Off by default: rotating JWT
+    # invalidates every session, rotating the sanitizer key breaks cross-document
+    # correlation of pseudonymised entities. On a fresh install (no .env) every
+    # secret is generated without this flag - nothing exists to break.
+    # PACGATE_API_PASSWORD, PACGATE_DB_PASSWORD and OPENVIKING_ROOT_API_KEY are
+    # never auto-rotated (admin login hash in Postgres / Postgres role / ov.conf).
+    [switch]$RotateSecrets,
     # Install the optional local decision engine (laya) as well. Off by default:
     # the image carries a 1.2 GB checkpoint and loads both English and Chinese
     # checkpoints at runtime, so it is a deliberate machine-sizing choice.
@@ -612,55 +620,155 @@ if ($modelReport) {
 # operator who wants the recommendation applied starts a second `ollama serve` on
 # its own port with the variables scoped to that process.
 
-# 3. Check .env
+# 3. Ensure .env exists and every secret in it is real.
+#
+# A fresh install used to stop here and demand a hand-edit of .env. That is the
+# step that shipped placeholder secrets: .env.example declares
+# 'change-me-to-a-random-hex-string', and the operator who just wanted the
+# machine working in one command left it in place.
+#
+# So the installer now GENERATES the secrets:
+#
+#   * No .env at all        -> seeded from .env.example with a fresh random
+#                              value for every generated key.
+#   * .env present, secrets weak or missing
+#                           -> refuses by default (changing a live key invalidates
+#                              JWT sessions and breaks cross-document correlation
+#                              of pseudonymised entities). Pass -RotateSecrets to
+#                              regenerate them; the old .env is backed up first.
+#
+# The OpenViking SERVICE key is deliberately NOT generated here: it is issued by
+# the server after it is healthy (step later in this script), and writing a
+# made-up value would be worse than leaving it blank.
 if (-not (Test-Path .env)) {
-    if (Test-Path .env.example) {
-        Write-Host "ERROR: .env not found. Copy .env.example to .env and fill in passwords." -ForegroundColor Red
-        Write-Host "  copy .env.example .env" -ForegroundColor Yellow
-        Write-Host "  # then edit .env with your values" -ForegroundColor Yellow
+    if (-not (Test-Path .env.example)) {
+        Write-Host "ERROR: .env not found and .env.example is missing too." -ForegroundColor Red
         exit 1
+    }
+    Copy-Item .env.example .env
+    Write-Host "Seeded .env from .env.example" -ForegroundColor Cyan
+    $envSeeded = $true
+} else {
+    $envSeeded = $false
+}
+
+function New-PacgateSecret {
+    $b = [byte[]]::new(32)
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+    ($b | ForEach-Object { $_.ToString('x2') }) -join ''
+}
+
+# Keys the installer generates.
+#
+# Three keys are ROTATABLE in an existing .env: PACGATE_JWT_SECRET (every
+# session is invalidated; sign in again) and PACGATE_SANITIZER_KEY (correlation
+# of already-pseudonymised entities stops). Both live only in this file.
+#
+# PACGATE_API_PASSWORD, PACGATE_DB_PASSWORD and OPENVIKING_ROOT_API_KEY are NOT
+# rotatable by rewriting this file:
+#   - PACGATE_API_PASSWORD is the *admin login password* - it is posted to
+#     /api/auth/register on first install and the hash lives in Postgres. The
+#     installer logs in with it on every -Update (matter provisioning, the qm
+#     bridge account). Rewriting it here leaves .env disagreeing with the
+#     database and locks the installer and the operator out.
+#   - PACGATE_DB_PASSWORD is the Postgres role password, set at first boot.
+#   - OPENVIKING_ROOT_API_KEY is written into openviking/ov.conf and the
+#     container env; the running OpenViking rejects anything else.
+# All three are only generated on a FRESH install (nothing exists to desync).
+$rotatableKeys = @('PACGATE_JWT_SECRET', 'PACGATE_SANITIZER_KEY')
+$seedOnlyKeys  = @('PACGATE_API_PASSWORD', 'PACGATE_DB_PASSWORD', 'OPENVIKING_ROOT_API_KEY', 'OPENVIKING_API_KEY')
+
+$envTextRaw = Get-Content .env -Raw
+$weakKeys = @()
+foreach ($key in ($rotatableKeys + $seedOnlyKeys)) {
+    $m = [regex]::Match($envTextRaw, "(?m)^\s*$key\s*=\s*(.*)$")
+    $value = if ($m.Success) { $m.Groups[1].Value.Trim().Trim('"').Trim("'") } else { '' }
+    if (-not $value -or $value -match 'change.?me|changeme|placeholder|example|your[-_]|xxx+' -or $value.Length -lt 16) {
+        $weakKeys += $key
     }
 }
 
-# 3a. Refuse to deploy with placeholder secrets.
-#
-# PACGATE_JWT_SECRET / PACGATE_SANITIZER_KEY / PACGATE_DB_PASSWORD /
-# PACGATE_API_PASSWORD ship in .env.example as the literal
-# 'change-me-to-a-random-hex-string'. Those exact strings are public: they are in
-# the repo, in .env.example, and in the deployment guide. Deploying with them means
-#   - anyone who has read this repo can forge a JWT for the whole site
-#     (PACGATE_JWT_SECRET is also BETTER_AUTH_SECRET), and
-#   - the sanitizer's pseudonymisation key is public, so the mapping is reversible.
-#
-# preflight-install.ps1 already reports these as a blocker, but it is a manual
-# pre-flight and is skipped by an operator who runs install.ps1 directly. This
-# gate is the backstop: fail BEFORE any container is created. A real value is
-# 32+ non-placeholder characters.
-#
-# This is deliberately a hard stop, not an auto-fix: silently rewriting a client's
-# .env (or generating new secrets behind their back) would rotate credentials they
-# may not expect to change, and rotating PACGATE_JWT_SECRET invalidates every
-# session and PACGATE_SANITIZER_KEY breaks cross-document correlation. The
-# operator generates the values and re-runs.
-$weakSecrets = @()
-$envTextForCheck = if (Test-Path .env) { Get-Content .env -Raw } else { '' }
-foreach ($key in @('PACGATE_JWT_SECRET', 'PACGATE_SANITIZER_KEY', 'PACGATE_DB_PASSWORD', 'PACGATE_API_PASSWORD')) {
-    $m = [regex]::Match($envTextForCheck, "(?m)^\s*$key\s*=\s*(.*)$")
-    $value = if ($m.Success) { $m.Groups[1].Value.Trim().Trim('"').Trim("'") } else { '' }
-    if (-not $value -or $value -match 'change.?me|changeme|placeholder|example|your[-_]|xxx+' -or $value.Length -lt 16) {
-        $weakSecrets += $key
+if ($weakKeys.Count -gt 0) {
+    if ($envSeeded) {
+        # Fresh install: every generated key is safe to write.
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $lines.AddRange([System.IO.File]::ReadAllLines((Resolve-Path .env)))
+        $seen = @{}
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $m = [regex]::Match($lines[$i], '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=')
+            if ($m.Success -and $weakKeys -contains $m.Groups[1].Value) {
+                $k = $m.Groups[1].Value
+                $lines[$i] = "$k=$(New-PacgateSecret)"
+                $seen[$k] = $true
+            }
+        }
+        foreach ($k in ($weakKeys | Where-Object { -not $seen.ContainsKey($_) })) { $lines.Add("$k=$(New-PacgateSecret)") }
+        [System.IO.File]::WriteAllLines((Resolve-Path .env), $lines)
+        Write-Host "Generated $($weakKeys.Count) secret(s) in .env: $($weakKeys -join ', ')" -ForegroundColor Green
+        Write-Host "  These were freshly generated for a new install - nothing existed to rotate." -ForegroundColor DarkGray
+    } else {
+        # Existing .env. Split the weak keys into what -RotateSecrets may rewrite
+        # (JWT + sanitizer keys live in this file only) and what it may not
+        # (DB password is baked into the running Postgres cluster; the OpenViking
+        # root key into ov.conf; the API password is the admin LOGIN, whose hash is
+        # in Postgres and which the installer itself uses to authenticate).
+        $rotatableWeak = @($weakKeys | Where-Object { $rotatableKeys -contains $_ })
+        $blockedWeak   = @($weakKeys | Where-Object { $rotatableKeys -notcontains $_ })
+
+        # Fail BEFORE rewriting anything: a partial rotation leaves .env half-migrated
+        # with no record of which keys moved.
+        if ($blockedWeak.Count -gt 0) {
+            Write-Host ""
+            Write-Host "ERROR: these .env values are placeholders or too weak and CANNOT be auto-rotated:" -ForegroundColor Red
+            foreach ($k in $blockedWeak) { Write-Host "  - $k" -ForegroundColor Red }
+            Write-Host ""
+            Write-Host "These are baked into running state, so rewriting .env does not rotate them:" -ForegroundColor DarkGray
+            Write-Host "  PACGATE_API_PASSWORD     - the admin login; the hash is in Postgres and the installer" -ForegroundColor DarkGray
+            Write-Host "                             authenticates with it. Rotate it through the app, not here" -ForegroundColor DarkGray
+            Write-Host "  PACGATE_DB_PASSWORD      - the Postgres role was initialised with it at first boot" -ForegroundColor DarkGray
+            Write-Host "  OPENVIKING_ROOT_API_KEY  - written into openviking/ov.conf and the container env" -ForegroundColor DarkGray
+            Write-Host "Rotate them deliberately, with the services stopped and data migrated, or set" -ForegroundColor DarkGray
+            Write-Host "real values here by hand and re-run." -ForegroundColor DarkGray
+            exit 1
+        }
+        if ($RotateSecrets -and $rotatableWeak.Count -gt 0) {
+            $backup = ".env.bak-$(Get-Date -Format 'yyyyMMddHHmmss')"
+            Copy-Item .env $backup -Force
+            Write-Host "Backed up .env to $backup" -ForegroundColor Yellow
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $lines.AddRange([System.IO.File]::ReadAllLines((Resolve-Path .env)))
+            $seen = @{}
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                $m = [regex]::Match($lines[$i], '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=')
+                if ($m.Success -and $rotatableWeak -contains $m.Groups[1].Value) {
+                    $k = $m.Groups[1].Value
+                    $lines[$i] = "$k=$(New-PacgateSecret)"
+                    $seen[$k] = $true
+                }
+            }
+            foreach ($k in ($rotatableWeak | Where-Object { -not $seen.ContainsKey($_) })) { $lines.Add("$k=$(New-PacgateSecret)") }
+            [System.IO.File]::WriteAllLines((Resolve-Path .env), $lines)
+            Write-Host "Rotated $($rotatableWeak.Count) secret(s) in .env: $($rotatableWeak -join ', ')" -ForegroundColor Green
+            if ($rotatableWeak -contains 'PACGATE_JWT_SECRET') {
+                Write-Host "  PACGATE_JWT_SECRET rotated: every session is invalidated; sign in again." -ForegroundColor Yellow
+            }
+            if ($rotatableWeak -contains 'PACGATE_SANITIZER_KEY') {
+                Write-Host "  PACGATE_SANITIZER_KEY rotated: cross-document correlation of already-pseudonymised" -ForegroundColor Yellow
+                Write-Host "  entities does not carry across the change." -ForegroundColor Yellow
+            }
+        }
+        if (-not $RotateSecrets -and $rotatableWeak.Count -gt 0) {
+            Write-Host ""
+            Write-Host "ERROR: these .env values are placeholders or too weak:" -ForegroundColor Red
+            foreach ($k in $rotatableWeak) { Write-Host "  - $k" -ForegroundColor Red }
+            Write-Host ""
+            Write-Host "Re-run with -RotateSecrets to generate fresh values (a timestamped .env backup" -ForegroundColor Yellow
+            Write-Host "is taken first), or set them by hand. Rotating PACGATE_JWT_SECRET invalidates" -ForegroundColor Yellow
+            Write-Host "all sessions; rotating PACGATE_SANITIZER_KEY breaks cross-document correlation" -ForegroundColor Yellow
+            Write-Host "of pseudonymised entities." -ForegroundColor Yellow
+            exit 1
+        }
     }
-}
-if ($weakSecrets.Count -gt 0) {
-    Write-Host ""
-    Write-Host "ERROR: refusing to install - these .env values are placeholders or too weak:" -ForegroundColor Red
-    foreach ($k in $weakSecrets) { Write-Host "  - $k" -ForegroundColor Red }
-    Write-Host ""
-    Write-Host "Generate real per-machine secrets (do NOT reuse the .env.example values):" -ForegroundColor Yellow
-    Write-Host '  [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLower()' -ForegroundColor Gray
-    Write-Host "Then put each value in .env and re-run. PACGATE_SANITIZER_KEY is not recoverable" -ForegroundColor DarkGray
-    Write-Host "- choose it deliberately; changing it later re-tokens pseudonymised entities." -ForegroundColor DarkGray
-    exit 1
 }
 
 # 3b. Refresh the repo working tree (updates only).

@@ -89,7 +89,14 @@ try {
     Copy-Item 'deploy/client-bundle/openviking/ov.conf.template' (Join-Path $work 'openviking')
     '[]' | Set-Content (Join-Path $work 'ollama-models.txt')
     'services: {}' | Set-Content (Join-Path $work 'compose.prod.yaml')
-    'OPENVIKING_ROOT_API_KEY=test-key-000000000000' | Set-Content (Join-Path $work '.env')
+    @(
+        'OPENVIKING_ROOT_API_KEY=0123456789abcdef0123456789abcdef'
+        'OPENVIKING_API_KEY=0123456789abcdef0123456789abcdef'
+        'PACGATE_DB_PASSWORD=fixture-db-password-0123456789abcdef'
+        'PACGATE_JWT_SECRET=fixture-jwt-secret-0123456789abcdef0123456789abcdef'
+        'PACGATE_API_PASSWORD=fixture-api-password-0123456789abcdef'
+        'PACGATE_SANITIZER_KEY=fixture-sanitizer-key-0123456789abcdef0123456789abcdef'
+    ) | Set-Content (Join-Path $work '.env')
 
     $stubDir = Join-Path $work '_stubs'
     New-Item -ItemType Directory -Path $stubDir -Force | Out-Null

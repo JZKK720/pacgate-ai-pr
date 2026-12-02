@@ -132,7 +132,7 @@ Write-Host ''
 Write-Host '4. .env' -ForegroundColor White
 $envPath = Join-Path $BundleDir '.env'
 if (-not (Test-Path $envPath)) {
-    Bad "no .env at $envPath - copy .env.example to .env and fill in the passwords; the installer will not create it"
+    Bad "no .env at $envPath - install.ps1 will seed one from .env.example with generated secrets; or copy .env.example to .env yourself"
 } else {
     Ok '.env exists'
     $envText = Get-Content $envPath -Raw
@@ -141,8 +141,8 @@ if (-not (Test-Path $envPath)) {
         $m = [regex]::Match($envText, "(?m)^\s*$k\s*=\s*(.*)$")
         if (-not $m.Success) { Bad "$k is missing from .env" }
         elseif ($m.Groups[1].Value.Trim() -eq '') { Bad "$k is empty in .env" }
-        elseif ($m.Groups[1].Value -match 'change-me|changeme|password|^\s*$') {
-            Bad "$k still holds a placeholder ('$($m.Groups[1].Value.Trim())') - generate a real value"
+        elseif ($m.Groups[1].Value -match 'change.?me|changeme|placeholder|example|your[-_]|xxx+|^\s*$') {
+            Bad "$k still holds a placeholder ('$($m.Groups[1].Value.Trim())') - run install.ps1 (it generates one) or set a real value"
         }
         else { Ok "$k is set and not a placeholder" }
     }

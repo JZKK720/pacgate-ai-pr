@@ -19,7 +19,14 @@ function New-Fixture {
     Set-Content -Path "$Dir\_stubs\ollama.cmd" -Value '@echo off' -Encoding ASCII
     "model-a" | Set-Content "$Dir\ollama-models.txt"
     "services: {}" | Set-Content "$Dir\compose.prod.yaml"
-    "OPENVIKING_ROOT_API_KEY=0123456789abcdef0123456789abcdef" | Set-Content "$Dir\.env"
+    @(
+        'OPENVIKING_ROOT_API_KEY=0123456789abcdef0123456789abcdef'
+        'OPENVIKING_API_KEY=0123456789abcdef0123456789abcdef'
+        'PACGATE_DB_PASSWORD=fixture-db-password-0123456789abcdef'
+        'PACGATE_JWT_SECRET=fixture-jwt-secret-0123456789abcdef0123456789abcdef'
+        'PACGATE_API_PASSWORD=fixture-api-password-0123456789abcdef'
+        'PACGATE_SANITIZER_KEY=fixture-sanitizer-key-0123456789abcdef0123456789abcdef'
+    ) | Set-Content "$Dir\.env"
 
     Copy-Item "$repoRoot\deploy\client-bundle\deer-flow-extensions-config.template.json" $Dir -Force
     Copy-Item "$repoRoot\deploy\client-bundle\openviking\ov.conf.template" "$Dir\openviking\" -Force

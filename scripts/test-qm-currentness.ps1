@@ -34,12 +34,17 @@
 #             2 = cannot check (qm not deployed/not running - normal on a box that
 #                 does not run the co-working stack)
 #
-# Usage:  pwsh -File scripts/test-qm-currentness.ps1
+# Usage:  pwsh -File scripts/test-qm-currentness.ps1 [-RequireManifest]
+#
+# -RequireManifest turns "pinned CLI not installed" from a skip into a failure.
+# Local runs skip it (no node_modules on a client box is normal); CI passes it so
+# the pin can never silently stop being asserted.
 
 [CmdletBinding()]
 param(
     [string]$TrackedDir = 'deploy/qm-pacgate',
-    [string]$StagedDir  = 'deploy/client-bundle/qm-pacgate'
+    [string]$StagedDir  = 'deploy/client-bundle/qm-pacgate',
+    [switch]$RequireManifest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +52,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 $script:failures = 0
 $script:warnings = 0
+$script:qmNotes = @()
 # Failures that a restart cannot fix. Kept separate because this gate's footer
 # used to offer one remedy for every failure, which sent config errors to a
 # container bounce that cannot possibly help.
@@ -118,7 +124,11 @@ if (-not (Test-Path -LiteralPath $qmPkg) -or -not (Test-Path -LiteralPath $qmCfg
 
     $manifest = Join-Path $tracked 'node_modules/@yc-software/qm/manifest.json'
     if (-not (Test-Path -LiteralPath $manifest)) {
-        Write-Skip "pinned CLI not installed ($manifest absent) - run npm ci to make the pin assertable"
+        if ($RequireManifest) {
+            Write-ConfigFail "pinned CLI not installed ($manifest absent). CI runs with -RequireManifest so the pin can never silently stop being asserted; run 'npm ci' in deploy/qm-pacgate."
+        } else {
+            Write-Skip "pinned CLI not installed ($manifest absent) - run npm ci to make the pin assertable"
+        }
     }
     elseif ($cfgSvc.Count -eq 0) {
         Write-Fail 'could not parse the "services" array from qm.config.jsonc'
@@ -152,6 +162,94 @@ if (-not (Test-Path -LiteralPath $qmPkg) -or -not (Test-Path -LiteralPath $qmCfg
             Write-Host '           A pin is reproducible, not compatible: upgrading the CLI needs the config,' -ForegroundColor DarkGray
             Write-Host '           compose, handbooks and client bundle re-proven together.' -ForegroundColor DarkGray
             Write-Host '           See deploy/qm-pacgate/UPSTREAM-0.1.19-VERDICT.md section 10.' -ForegroundColor DarkGray
+        }
+
+        # ── Digest coherence ─────────────────────────────────────────────
+        # The pin guarantees the CLI is 0.1.20; it does NOT guarantee the images
+        # compose.qm.yaml actually pulls are the ones that CLI's manifest ships.
+        # Those are two separate edits made months apart: a bump that moves
+        # package.json without rewriting the compose digests (or vice versa)
+        # resolves to a perfectly pullable image of a DIFFERENT build than the one
+        # `qm check` validated. Nothing else in the repo asserts the two agree, and
+        # a mismatched pair boots fine and then behaves unlike the pinned CLI.
+        Write-Host ''
+        Write-Host 'Q0b qm image digests in compose match the pinned CLI manifest' -ForegroundColor Cyan
+
+        $composePath = Join-Path $tracked 'compose.qm.yaml'
+        if (-not (Test-Path -LiteralPath $composePath)) {
+            Write-Skip "compose.qm.yaml not found at $composePath - cannot compare digests"
+        } else {
+            $manifestObj = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+            $manifestImages = @{}
+            foreach ($prop in $manifestObj.services.PSObject.Properties) {
+                $manifestImages[$prop.Name] = "$($prop.Value)"
+            }
+            if ($manifestObj.sandboxBase) {
+                # Pacgate does not run the stock sandbox-base. `SANDBOX_BACKEND=local`
+                # uses deploy/qm-pacgate/sandbox-local/Dockerfile, a wrapper around
+                # ghcr.io/jzkk720/pacgate-sandboxes that adds the exec daemon; the
+                # upstream sandbox-base is never pulled. Comparing digests here would
+                # fail forever on a correct deployment, so assert the relationship
+                # instead: the wrapper's base must be a real, pinned reference, and the
+                # compose file must name a SANDBOX_BACKEND the deployment actually uses.
+                $wrapper = Join-Path $tracked 'sandbox-local/Dockerfile'
+                if (Test-Path -LiteralPath $wrapper) {
+                    $wtxt = Get-Content -LiteralPath $wrapper -Raw
+                    if ($wtxt -match '(?im)^\s*FROM\s+(?<ref>\S+)') {
+                        $base = $Matches['ref']
+                        if ($base -notmatch '@sha256:[0-9a-f]{64}$') {
+                            $script:qmNotes += "sandbox-local wrapper base image is not digest-pinned ($base)"
+                        }
+                    } else {
+                        $script:qmNotes += 'sandbox-local wrapper has no FROM line'
+                    }
+                } else {
+                    $script:qmNotes += 'sandbox-local/Dockerfile is absent; the local sandbox image cannot be traced to a base'
+                }
+            }
+
+            $composeText = Get-Content -LiteralPath $composePath -Raw
+            $composeImages = @{}
+            foreach ($mm in [regex]::Matches($composeText, 'image:\s*(?<ref>\S+)')) {
+                $ref = $mm.Groups['ref'].Value
+                # strip tag@sha256:... or tag, keep the repo path + digest if present
+                $at = $ref.IndexOf('@')
+                if ($at -lt 0) { $composeImages[$ref] = $null; continue }
+                $repo = $ref.Substring(0, $at) -replace ':\d+[\w.\-]*$', ''
+                $digest = $ref.Substring($at + 1)
+                $composeImages[$repo] = $digest
+            }
+
+            $mismatch = @()
+            foreach ($svc in $manifestImages.Keys) {
+                $want = $manifestImages[$svc]
+                $at = $want.IndexOf('@')
+                $wantRepo = if ($at -ge 0) { $want.Substring(0, $at) } else { $want }
+                $wantRepo = $wantRepo -replace ':\d+[\w.\-]*$', ''
+                $wantDigest = if ($at -ge 0) { $want.Substring($at + 1) } else { '' }
+                # find the compose entry for the same repository
+                $hit = $null
+                foreach ($k in $composeImages.Keys) { if ($k -ieq $wantRepo) { $hit = $k; break } }
+                if (-not $hit) {
+                    # egress-proxy is optional and legitimately absent from a two-service deploy
+                    if ($svc -eq 'egress-proxy') { continue }
+                    $mismatch += "$svc is in the CLI manifest but no image from '$wantRepo' in compose.qm.yaml"
+                    continue
+                }
+                if ($composeImages[$hit] -ne $wantDigest) {
+                    $mismatch += "$svc digest differs: compose=$($composeImages[$hit]) manifest=$wantDigest"
+                }
+            }
+            foreach ($note in $script:qmNotes) { Write-Warn $note }
+            if ($mismatch.Count -eq 0) {
+                Write-Pass "compose.qm.yaml pins the same digest(s) the pinned CLI's manifest publishes"
+            } else {
+                foreach ($d in $mismatch) { Write-Fail $d }
+                Write-Host ''
+                Write-Host '        => The CLI was bumped without re-deriving compose.qm.yaml, or vice versa.' -ForegroundColor DarkGray
+                Write-Host '           Re-derive the image digests from node_modules/@yc-software/qm/manifest.json' -ForegroundColor DarkGray
+                Write-Host '           (and mirror the change into the client-bundle copy) before installing.' -ForegroundColor DarkGray
+            }
         }
     }
 }
@@ -422,6 +520,14 @@ if (-not $publicUrl) {
             $page2 = (& curl.exe -s --max-time 20 $pLand 2>$null | Out-String)
             if (-not $page2) {
                 Write-Warn "could not fetch the sign-in form at $pLand (transport), so the request token was not checked"
+            } elseif ($page2 -match 'Email delivery[^<]{0,60}configured') {
+                # 0.1.18+ ships with email delivery OFF. The authorize page renders this
+                # banner instead of the password form, so a missing request token is the
+                # expected state, not a broken portal - the documented sign-in path on a
+                # machine without SMTP is `qm admin-login`, which mints a one-time link.
+                # Verified 2026-12-02: the page returns HTTP 200 with this banner and no
+                # <form> at all. Treat it as an explicit skip with the reason, not a pass.
+                Write-Skip "the portal has no email delivery configured (expected on 0.1.18+ with SMTP off) - sign-in is via 'qm admin-login', so the form's request token does not exist here"
             } elseif ($page2 -notmatch 'name="request"\s+value="([^"]+)"') {
                 $why = if ($page2 -match '<h1[^>]*>(?<h>[^<]{3,80})</h1>') { " The page returned: '$($Matches['h'].Trim())'" } else { '' }
                 Write-Fail "the sign-in form at $pLand has no request token; sign-in cannot proceed.$why"
