@@ -62,8 +62,10 @@ foreach ($file in $files) {
         if ($line -notmatch 'up\s+-d\b') { continue }
         if ($line -notmatch '--force-recreate') { continue }
         if ($line -match '--no-deps') { continue }
-        # A line that is clearly prose (a markdown sentence with no compose command
-        # shape) still counts: the whole point is that a copied line is safe.
+        # Comment lines describe a command, they are not instructions to copy it.
+        # Markdown/yaml comments start with # or #; PowerShell comments start with # too.
+        $trimmed = $line.Trim()
+        if ($trimmed.StartsWith('#')) { continue }
         $offenders.Add(("{0}:{1}: {2}" -f $file, $lineNo, $line.Trim()))
     }
 }

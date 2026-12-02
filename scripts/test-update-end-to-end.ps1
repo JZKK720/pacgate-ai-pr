@@ -145,8 +145,10 @@ function Write-OperatorEnv {
     @(
         'OPENVIKING_ROOT_API_KEY=0123456789abcdef0123456789abcdef'
         'OPENVIKING_API_KEY=0123456789abcdef0123456789abcdef'
-        'PACGATE_DB_PASSWORD=fixture-not-a-real-password'
-        'PACGATE_JWT_SECRET=fixture-not-a-real-secret'
+        'PACGATE_DB_PASSWORD=fixture-db-password-0123456789abcdef'
+        'PACGATE_JWT_SECRET=fixture-jwt-secret-0123456789abcdef0123456789abcdef'
+        'PACGATE_API_PASSWORD=fixture-api-password-0123456789abcdef'
+        'PACGATE_SANITIZER_KEY=fixture-sanitizer-key-0123456789abcdef0123456789abcdef'
     ) | Set-Content -LiteralPath (Join-Path $cb '.env')
 }
 

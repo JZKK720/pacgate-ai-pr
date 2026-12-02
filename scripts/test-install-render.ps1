@@ -66,8 +66,10 @@ try {
         # Case 1's 'no literal ${...}' assertion fails on a correct install.
         'OPENVIKING_SERVICE_KEY=fixture-account.fixture-user.0123456789abcdef0123456789abcdef'
         'OPENVIKING_SERVICE_USER=fixture-user'
-        'PACGATE_DB_PASSWORD=testpass'
-        'PACGATE_JWT_SECRET=testsecret'
+        'PACGATE_DB_PASSWORD=fixture-db-password-0123456789abcdef'
+        'PACGATE_JWT_SECRET=fixture-jwt-secret-0123456789abcdef0123456789abcdef'
+        'PACGATE_API_PASSWORD=fixture-api-password-0123456789abcdef'
+        'PACGATE_SANITIZER_KEY=fixture-sanitizer-key-0123456789abcdef0123456789abcdef'
     ) | Set-Content (Join-Path $work '.env')
 
     $workEnv = Join-Path $work '.env'

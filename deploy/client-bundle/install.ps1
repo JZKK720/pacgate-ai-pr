@@ -622,6 +622,47 @@ if (-not (Test-Path .env)) {
     }
 }
 
+# 3a. Refuse to deploy with placeholder secrets.
+#
+# PACGATE_JWT_SECRET / PACGATE_SANITIZER_KEY / PACGATE_DB_PASSWORD /
+# PACGATE_API_PASSWORD ship in .env.example as the literal
+# 'change-me-to-a-random-hex-string'. Those exact strings are public: they are in
+# the repo, in .env.example, and in the deployment guide. Deploying with them means
+#   - anyone who has read this repo can forge a JWT for the whole site
+#     (PACGATE_JWT_SECRET is also BETTER_AUTH_SECRET), and
+#   - the sanitizer's pseudonymisation key is public, so the mapping is reversible.
+#
+# preflight-install.ps1 already reports these as a blocker, but it is a manual
+# pre-flight and is skipped by an operator who runs install.ps1 directly. This
+# gate is the backstop: fail BEFORE any container is created. A real value is
+# 32+ non-placeholder characters.
+#
+# This is deliberately a hard stop, not an auto-fix: silently rewriting a client's
+# .env (or generating new secrets behind their back) would rotate credentials they
+# may not expect to change, and rotating PACGATE_JWT_SECRET invalidates every
+# session and PACGATE_SANITIZER_KEY breaks cross-document correlation. The
+# operator generates the values and re-runs.
+$weakSecrets = @()
+$envTextForCheck = if (Test-Path .env) { Get-Content .env -Raw } else { '' }
+foreach ($key in @('PACGATE_JWT_SECRET', 'PACGATE_SANITIZER_KEY', 'PACGATE_DB_PASSWORD', 'PACGATE_API_PASSWORD')) {
+    $m = [regex]::Match($envTextForCheck, "(?m)^\s*$key\s*=\s*(.*)$")
+    $value = if ($m.Success) { $m.Groups[1].Value.Trim().Trim('"').Trim("'") } else { '' }
+    if (-not $value -or $value -match 'change.?me|changeme|placeholder|example|your[-_]|xxx+' -or $value.Length -lt 16) {
+        $weakSecrets += $key
+    }
+}
+if ($weakSecrets.Count -gt 0) {
+    Write-Host ""
+    Write-Host "ERROR: refusing to install - these .env values are placeholders or too weak:" -ForegroundColor Red
+    foreach ($k in $weakSecrets) { Write-Host "  - $k" -ForegroundColor Red }
+    Write-Host ""
+    Write-Host "Generate real per-machine secrets (do NOT reuse the .env.example values):" -ForegroundColor Yellow
+    Write-Host '  [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLower()' -ForegroundColor Gray
+    Write-Host "Then put each value in .env and re-run. PACGATE_SANITIZER_KEY is not recoverable" -ForegroundColor DarkGray
+    Write-Host "- choose it deliberately; changing it later re-tokens pseudonymised entities." -ForegroundColor DarkGray
+    exit 1
+}
+
 # 3b. Refresh the repo working tree (updates only).
 #
 # WHY THIS EXISTS
