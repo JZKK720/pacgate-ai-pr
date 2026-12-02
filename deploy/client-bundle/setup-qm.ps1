@@ -799,7 +799,7 @@ QM_PUBLIC_URL=$qmPublicUrl
     # (air-gapped machine, or a release that did not publish it).
     $sandboxImage = if ($env:LOCAL_SANDBOX_IMAGE) { $env:LOCAL_SANDBOX_IMAGE } else { 'ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.4' }
     Write-Host "`nResolving the sandbox exec-daemon wrapper ($sandboxImage)..." -ForegroundColor Cyan
-    docker pull $sandboxImage 2>&1 | Out-Null
+    Invoke-WithNativeStderr { docker pull $sandboxImage | Out-Null } | Out-Null
     if ($LASTEXITCODE -eq 0) {
         Write-Host "[OK] Wrapper image pulled from GHCR" -ForegroundColor Green
     }

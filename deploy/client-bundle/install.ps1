@@ -2092,7 +2092,7 @@ function Invoke-Bootstrap {
             # Pipe the DDL in rather than redirecting the file: `<` is reserved in
             # PowerShell and fails at PARSE time, which would break the whole
             # installer before any step ran.
-            Get-Content $initSql -Raw | docker exec -i pacgate-db psql -U pacgate -d pacgate -v ON_ERROR_STOP=1 2>&1 | Out-Null
+            Invoke-WithNativeStderr { Get-Content $initSql -Raw | docker exec -i pacgate-db psql -U pacgate -d pacgate -v ON_ERROR_STOP=1 | Out-Null } | Out-Null
             $after = (Invoke-WithNativeStderr { (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c "select to_regclass('public.ov_accounts') is not null;" 2>$null | Out-String).Trim() })
             if ($after -eq 't') {
                 Write-Host "  [OK] OpenViking account-store schema applied" -ForegroundColor Green
