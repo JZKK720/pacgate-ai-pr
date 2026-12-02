@@ -146,10 +146,13 @@ jobs:
         working-directory: deploy/qm-pacgate
         run: npm ci --no-audit --no-fund
 
-      - name: qm pin == compose digests == config
+      - name: qm pin == compose digests == config (static, no live stack)
         shell: pwsh
         run: |
-          ./scripts/test-qm-currentness.ps1 -RequireManifest
+          # -StaticOnly: the runner has no staged qm-pacgate copy and no running
+          # containers. Only Q0/Q0b are asserted here; the live checks stay a
+          # local gate. -RequireManifest makes the pinned-CLI absence a failure.
+          ./scripts/test-qm-currentness.ps1 -StaticOnly -RequireManifest
 
   build-and-push:
     needs: [credential-guard, pin-coherence]
