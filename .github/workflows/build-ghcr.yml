@@ -154,8 +154,34 @@ jobs:
           # local gate. -RequireManifest makes the pinned-CLI absence a failure.
           ./scripts/test-qm-currentness.ps1 -StaticOnly -RequireManifest
 
+  verification:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Upgrade migration rehearsal
+        shell: pwsh
+        run: |
+          ./scripts/test-upgrade-migrations.ps1
+
+      - name: Rust workspace tests and clippy ratchet
+        shell: pwsh
+        run: |
+          ./scripts/test-rust-workspace.ps1
+
   build-and-push:
-    needs: [credential-guard, pin-coherence]
+    needs: [credential-guard, pin-coherence, verification]
     runs-on: ubuntu-latest
     permissions:
       contents: read

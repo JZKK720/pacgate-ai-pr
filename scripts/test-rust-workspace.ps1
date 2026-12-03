@@ -1,4 +1,4 @@
-# Gates the Rust layer, which nothing previously did.
+# Gates the Rust workspace and keeps the warning ratchet on the cleanest crate.
 #
 # Measured 2026-09-26: run-all-checks.ps1 is 21 PowerShell gates, and neither it
 # nor CI (build-ghcr.yml) runs any cargo command. So every Rust assertion in this
@@ -6,20 +6,35 @@
 # when a human typed the command. That is why a silent recall miss sat in four
 # shipped detectors: there was no mechanism whose job was to notice.
 #
-# Scoped to -p pacgate-redact deliberately. The workspace has pre-existing clippy
-# warnings (pacgate-core 1, pacgate-search 2, pacgate-agent 1, pacgate-api 3,
-# measured 2026-09-26), so a --workspace -D warnings gate would be red on arrival
-# and be disabled within a week. pacgate-redact alone is clean, so this is a
-# ratchet and not a new burden. Widening it is a separate cleanup task.
+# The TEST layer now covers the whole workspace because the migration, lineage,
+# principal, RAG and DOCX behavior moved into crates that -p pacgate-redact never
+# compiled. Clippy remains scoped to pacgate-redact: the workspace has pre-existing
+# warnings outside that crate, and widening -D warnings at the same time would turn
+# this gate red on arrival and train the team to disable it.
 #
 # Exit codes: 0 pass, 1 real failure, 2 cannot check. A "cannot check" is never a pass.
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-$cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
-if (-not (Test-Path $cargo)) {
-    Write-Host '  exit 2 - cargo not found at the expected path; cannot check' -ForegroundColor Yellow
+$cargoCommand = Get-Command cargo -ErrorAction SilentlyContinue
+$cargo = $null
+if ($cargoCommand) {
+    $cargo = if ($cargoCommand.Source) { $cargoCommand.Source } else { $cargoCommand.Definition }
+}
+else {
+    $candidates = @()
+    if ($env:USERPROFILE) {
+        $candidates += (Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe')
+    }
+    if ($env:HOME) {
+        $candidates += (Join-Path $env:HOME '.cargo/bin/cargo')
+        $candidates += (Join-Path $env:HOME '.cargo/bin/cargo.exe')
+    }
+    $cargo = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $cargo -or -not (Test-Path $cargo)) {
+    Write-Host '  exit 2 - cargo is not on PATH and no user-local cargo was found; cannot check' -ForegroundColor Yellow
     exit 2
 }
 
@@ -74,9 +89,9 @@ function Invoke-Cargo {
 
 Push-Location $workspace
 try {
-    Write-Host '=== Rust gate: pacgate-redact tests ===' -ForegroundColor Cyan
-    if (-not (Invoke-Cargo @('test', '-p', 'pacgate-redact', '--all-targets') `
-                          'cargo test -p pacgate-redact')) {
+    Write-Host '=== Rust gate: workspace tests ===' -ForegroundColor Cyan
+    if (-not (Invoke-Cargo @('test', '--workspace', '--all-targets') `
+                          'cargo test --workspace --all-targets')) {
         exit 1
     }
 
@@ -113,7 +128,7 @@ try {
         exit 1
     }
 
-    Write-Host '  PASS pacgate-redact: tests + clippy clean' -ForegroundColor Green
+    Write-Host '  PASS Rust workspace tests; pacgate-redact clippy clean' -ForegroundColor Green
     exit 0
 }
 finally {

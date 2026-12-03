@@ -39,19 +39,41 @@
 -- per-matter corpus of this size (957 chunks today) and it needs no extension,
 -- no new service, and no re-embedding - only a reindex.
 --
--- NOTE: this changes the GENERATED column's expression, so the column must be
--- dropped and re-added. That rewrites the GIN index, not the embeddings; the
--- vector half is untouched and no document has to be re-embedded.
+-- NOTE: on the old schema this changes the GENERATED column's expression, so
+-- the column must be dropped and re-added once. That rewrites the GIN index, not
+-- the embeddings; the vector half is untouched and no document has to be
+-- re-embedded. The DO block below leaves an already-correct column in place so
+-- ordinary API restarts do not repeat the rewrite.
 
-ALTER TABLE kb_chunks DROP COLUMN IF EXISTS content_tsv;
+DO $migration$
+DECLARE
+    current_expression text;
+BEGIN
+    SELECT pg_get_expr(definition.adbin, definition.adrelid)
+      INTO current_expression
+      FROM pg_attrdef definition
+      JOIN pg_attribute attribute
+        ON attribute.attrelid = definition.adrelid
+       AND attribute.attnum = definition.adnum
+     WHERE definition.adrelid = 'kb_chunks'::regclass
+       AND attribute.attname = 'content_tsv'
+       AND NOT attribute.attisdropped;
 
-ALTER TABLE kb_chunks ADD COLUMN content_tsv tsvector
-    GENERATED ALWAYS AS (
-        to_tsvector(
-            'simple',
-            regexp_replace(content, '([一-鿿])', ' \1 ', 'g')
-        )
-    ) STORED;
+    IF current_expression IS NULL
+       OR current_expression NOT LIKE '%to_tsvector%simple%regexp_replace%'
+    THEN
+        ALTER TABLE kb_chunks DROP COLUMN IF EXISTS content_tsv;
+
+        ALTER TABLE kb_chunks ADD COLUMN content_tsv tsvector
+            GENERATED ALWAYS AS (
+                to_tsvector(
+                    'simple',
+                    regexp_replace(content, '([一-鿿])', ' \1 ', 'g')
+                )
+            ) STORED;
+    END IF;
+END
+$migration$;
 
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_content_tsv
     ON kb_chunks USING gin(content_tsv);
