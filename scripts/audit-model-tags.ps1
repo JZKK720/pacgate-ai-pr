@@ -145,7 +145,7 @@ Write-Host '=== 3. requested-but-never-fetched tags ===' -ForegroundColor Cyan
 
 $bad = @()
 foreach ($tag in ($requested.Keys | Sort-Object)) {
-    if ($tag -like '*:cloud' -or $tag -like '*cloud*') {
+    if ($tag -match '(:|-)cloud$') {
         Write-Host "  [skip] $tag  (:cloud - no local weights needed)" -ForegroundColor DarkGray
         continue
     }

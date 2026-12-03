@@ -124,7 +124,7 @@ if (-not $ollamaUp) {
         if ($list -match ':cloud') { $hasCloud = $true }
     } catch { }
     if ($hasCloud) { Ok 'at least one :cloud tag is present (sign-in appears done)' }
-    else { Warn 'no :cloud tag present - run `ollama signin` before installing; the MAIN model is deepseek-v4.1-flash:cloud' }
+    else { Warn 'no :cloud tag present - run `ollama signin` before installing; the MAIN model is deepseek-v4.1-flash:1017-cloud' }
 }
 Write-Host ''
 

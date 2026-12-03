@@ -35,7 +35,7 @@ param(
         'gemma4:12b-it-qat',
         'ornith-1.5:35b',
         'nemotron-3.5-lightning:30b-a3b',
-        'deepseek-v4.1-flash:cloud'
+        'deepseek-v4.1-flash:1017-cloud'
     ),
 
     # Context the stack actually runs these models at.

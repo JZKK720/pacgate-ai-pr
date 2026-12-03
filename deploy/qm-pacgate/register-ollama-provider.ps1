@@ -30,16 +30,21 @@
 #   2. /var/run/docker.sock must be mounted with group_add ["0"], or sandbox turns fail.
 #
 # USAGE
-#   .\register-ollama-provider.ps1
+#   .\register-ollama-provider.ps1                        # registers all three cloud tags; base model = minimax-m3.1-flash:cloud
 #   .\register-ollama-provider.ps1 -Model deepseek-v4.1-flash:1017-cloud
+#   .\register-ollama-provider.ps1 -Models inkling-2-small:cloud,minimax-m3.1-flash:cloud,deepseek-v4.1-flash:1017-cloud
 #   .\register-ollama-provider.ps1 -WhatIf
+
 #
 # Exit codes: 0 = registered and base model set; 1 = a step failed; 2 = cannot check.
 
 [CmdletBinding()]
 param(
-    # Bare Ollama model id (colons allowed, no `custom/` prefix).
+    # Bare Ollama model id (colons allowed, no `custom/` prefix). This is the model
+    # the org base model is pointed at; it must be one of -Models.
     [string]$Model = 'minimax-m3.1-flash:cloud',
+    # Every model to register on the provider. Defaults to the three cloud tags.
+    [string[]]$Models = @(),
     [string]$Provider = 'ollama',
     [string]$OllamaBaseUrl = 'http://host.docker.internal:11434/v1',
     # Admin identity. Defaults to the first email in ADMIN_GRANTS.
@@ -53,6 +58,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# The three Ollama cloud tags this deployment offers. Registered together on the
+# `ollama` custom provider so each is selectable in /settings; `-Model` only
+# picks which one becomes the org base model.
+if ($Models.Count -eq 0) {
+    $Models = @('inkling-2-small:cloud', 'minimax-m3.1-flash:cloud', 'deepseek-v4.1-flash:1017-cloud')
+}
 # This script lives IN the deployment directory, so qm.config.jsonc and .env are beside it.
 $deployDir = $PSScriptRoot
 
@@ -94,7 +105,9 @@ if (-not (Test-Path $qmDir)) { Write-Host 'SKIP: CANNOT CHECK - the pinned qm CL
 
 Write-Host "         publicUrl: $PublicUrl  core: localhost:$CorePort" -ForegroundColor DarkGray
 Write-Host "         admin: $Email  org: $orgId" -ForegroundColor DarkGray
-Write-Host "         model: $Model" -ForegroundColor DarkGray
+Write-Host "         models: $($Models -join ', ')" -ForegroundColor DarkGray
+Write-Host "         base model: $Model" -ForegroundColor DarkGray
+if ($Models -notcontains $Model) { $Models = @($Model) + $Models }
 
 function Get-AdminCookieJar {
     # Use CURL'S COOKIE JAR, not a hand-built Cookie header.
@@ -144,7 +157,7 @@ $spec = @{
     name     = 'Ollama'
     protocol = 'openai'
     baseUrl  = $OllamaBaseUrl
-    models   = @(@{ id = $Model; name = $Model; contextWindow = 131072; maxTokens = 8192 })
+    models   = @($Models | ForEach-Object { @{ id = $_; name = $_; contextWindow = 131072; maxTokens = 8192 } })
     apiKey   = 'ollama-local'
     # Verification sends a real billable request. Ollama is local and free, but keep it off by
     # default so this script cannot surprise anyone - the turn itself proves the lane.
@@ -205,6 +218,6 @@ finally { Remove-Item -LiteralPath $baseBody -ErrorAction SilentlyContinue }
 Write-Host ''
 Write-Host 'RESULT: Ollama lane registered and selected.' -ForegroundColor Green
 Write-Host '  To switch the session model later:' -ForegroundColor DarkGray
-Write-Host '    .\register-ollama-provider.ps1 -Model deepseek-v4.1-flash:1017-cloud' -ForegroundColor DarkGray
+Write-Host '    .\register-ollama-provider.ps1 -Model inkling-2-small:cloud' -ForegroundColor DarkGray
 exit 0
 

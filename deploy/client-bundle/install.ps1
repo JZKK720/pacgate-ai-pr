@@ -1975,7 +1975,7 @@ function Confirm-ModelCapacityGate {
                 # Bind the capture BEFORE testing it: `-match` overwrites $Matches,
                 # so reading $Matches[1] after an inner test yields ':cloud'.
                 $tag = $Matches[1]
-                if ($tag -match ':cloud$') { $cloudEntries += [pscustomobject]@{ Entry = $name; Tag = $tag } }
+                if ($tag -match '(:|-)cloud$') { $cloudEntries += [pscustomobject]@{ Entry = $name; Tag = $tag } }
                 $name = $null
             }
         }

@@ -51,20 +51,19 @@ nemotron-3.5-bolt:e4b-q8_0
 # --- RAG embeddings (required by pacgate-api, no alternative) ---
 nomic-embed-text:latest
 
-# --- deer-flow active model + qm harness model ---
-# Pacgate 2026-10-07 (rev 2): cloud roster = the TWO FLASH models per user
-# choice (deepseek-v4.1-flash, glm-5.3-flash) - fast and cheap. The heavier
-# tags (deepseek-v4-pro:cloud, glm-5.3:cloud) were dropped from the picker.
-# Cloud entries are picker OPTIONS only - the deer-flow default is
-# nemotron-3.5-bolt:e4b-q8_0 (local, 9.8 GB; also the OpenViking VLM) and
-# auto-escalation stays local. It was nemotron-3.5-lightning
-# until 2026-10-19, when that 25 GB entry was withdrawn because it cannot fit a
-# 16 GB AIPC card. Cloud
-# tags have no weight layers on disk (size "-"); they appear in `ollama list`
-# but never in `ollama ps`; inference routes via ollama.com and requires
-# `ollama signin` on the AIPC before install.ps1 runs.
-deepseek-v4.1-flash:cloud
-glm-5.3-flash:cloud
+# --- deer-flow active models + qm harness model ---
+# Pacgate 2026-12-03: cloud roster rotated. The TWO FLASH entries
+# (deepseek-v4.1-flash:cloud, glm-5.3-flash:cloud) were RETIRED and replaced by
+# the three entries below. Cloud entries are picker OPTIONS only - the deer-flow
+# default is nemotron-3.5-bolt:e4b-q8_0 (local, 9.8 GB; also the OpenViking VLM)
+# and auto-escalation stays local. It was nemotron-3.5-lightning until
+# 2026-10-19, when that 25 GB entry was withdrawn because it cannot fit a
+# 16 GB AIPC card. Cloud tags have no weight layers on disk (size "-"); they
+# appear in `ollama list` but never in `ollama ps`; inference routes via
+# ollama.com and requires `ollama signin` on the AIPC before install.ps1 runs.
+inkling-2-small:cloud
+minimax-m3.1-flash:cloud
+deepseek-v4.1-flash:1017-cloud
 # qm MODEL_NAME stays unset (checked-in docker target default).
 
 # --- Alternative local models (do NOT enable for Main tier) ---
@@ -91,20 +90,12 @@ glm-5.3-flash:cloud
 # is 3-5x slower than the MOEs on both generation and context ingestion) and is
 # now withdrawn from the pre-pull entirely - see the Mid tier note above.
 #
-# 2026-11-07: ornith is NO LONGER the pacgate-api Mid tier (Mid moved to
-# nemotron-3.5-bolt:e4b-q8_0 above). It IS still:
-#   - an ACTIVE deer-flow picker entry, which is why it stays PRE-PULLED here:
-#     audit-model-tags.ps1 fails any active picker entry whose tag this list does
-#     not fetch, because selecting it returns HTTP 404 with no fallback. Keeping
-#     the option means paying its 6.6 GB; removing it from this list means
-#     deleting or disabling the picker entry in the same change. Neither half
-#     alone is a valid state.
-#   - the documented PACGATE_MODEL_MID override for a machine that wants its
-#     ingestion profile: measured 1263 tok/s prefill vs nemotron's 1080, traded
-#     against generation 64 vs 81 tok/s.
-# The default Mid+Low share one tag so a 16 GB card never swaps models between a
-# Mid and a Low call (see .env.example).
-ornith-1.5:9b
+# 2026-12-03: ornith-1.5:9b RETIRED from the deer-flow picker (it was never a
+# tier tag after 2026-11-07), so it is no longer pre-pulled either. It stays a
+# documented PACGATE_MODEL_MID override for a machine that wants its ingestion
+# profile: measured 1263 tok/s prefill vs nemotron's 1080, traded against
+# generation 64 vs 81 tok/s. Add the tag here and set PACGATE_MODEL_MID if you
+# want it back.
 
 # --- deer-flow picker: heavier local option (2026-11-04) ---
 # The local picker gained nemotron-3.5-bolt:e4b-q8_0, which is ALREADY pre-pulled
@@ -112,3 +103,10 @@ ornith-1.5:9b
 # is offered as an opt-in picker entry only where an operator installs it by hand:
 # it is deliberately NOT in this pre-pull list, because 24.8 GB cannot fit a 16 GB
 # AIPC card and a client that pulled it would stall rather than error.
+
+# --- deer-flow picker: inkling-2-mini (2026-12-03) ---
+# NOT pre-pulled, DELIBERATELY. inkling-2-mini:26b-a5b is 26B total / 5.4B active,
+# 1M context, vision + tools + thinking, ~19-20 GB on disk - over the 16 GB AIPC
+# card. Same rule as the 74B: enable only on a large-memory machine, by adding the
+# tag here AND uncommenting the matching block in deer-flow-config.yaml together.
+# inkling-2-mini:26b-a5b

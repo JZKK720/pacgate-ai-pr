@@ -196,10 +196,10 @@ foreach ($pair in @(@('Main', $rustMain), @('Mid', $rustMid), @('Low', $rustLow)
 #
 # This asserts the RESOLVED CONFIG, not a runtime probe. A probe costs minutes per
 # run and would make the suite unusable; the config assertion catches the same
-# mistake at the point it is made. A local (non-`:cloud`) Main tag is the
+# mistake at the point it is made. A local (non-cloud-suffixed) Main tag is the
 # condition, because every local tag this repo ships is 12B-or-smaller and the
 # cloud tags are the ones measured to work.
-$mainIsLocal = ($prodMain -notmatch ':cloud$')
+$mainIsLocal = ($prodMain -notmatch '(:|-)cloud$')
 Check "A6 Main tier '$prodMain' is a model that can drive a document workflow" (-not $mainIsLocal) `
     ("Main is a LOCAL tag. Measured 2026-10-23: a 12B calls list_documents and stops, " +
      "never reaching generate_docx (0/5 with the full tool list), and the route still " +
@@ -228,7 +228,7 @@ if ($ollamaUp) {
         if ($installed -contains $expect -or $installed -contains $tag) {
             Write-Host "    $tier  $tag  present" -ForegroundColor DarkGray
         } else {
-            $mark = if ($tag -match 'cloud$') { 'cloud tag (no local weights)' } else { 'NOT INSTALLED HERE - client roster may differ; the prepull list is what guarantees a fresh install' }
+            $mark = if ($tag -match '(:|-)cloud$') { 'cloud tag (no local weights)' } else { 'NOT INSTALLED HERE - client roster may differ; the prepull list is what guarantees a fresh install' }
             Write-Host "    $tier  $tag  $mark" -ForegroundColor DarkGray
         }
     }

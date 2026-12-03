@@ -117,7 +117,7 @@ impl ModelConfig {
     ///
     /// | Tier | Fallback tag                | Use case                                       |
     /// |------|-----------------------------|------------------------------------------------|
-    /// | Main | deepseek-v4.1-flash:cloud   | Deep-think · contract review · generative agents |
+    /// | Main | deepseek-v4.1-flash:1017-cloud | Deep-think · contract review · generative agents |
     /// | Mid  | nemotron-3.5-bolt:e4b-q8_0  | Agent automation · tabular review · core tasks   |
     /// | Low  | nemotron-3.5-bolt:e4b-q8_0  | Fast labels · short summaries · routing          |
     ///
@@ -170,7 +170,7 @@ impl ModelConfig {
     ///
     /// This follows the agreed architecture (2026-08-30): the cloud model does main
     /// prompting and end results; local models are utility-only (title, memory,
-    /// summarizer, VLM). `deepseek-v4.1-flash:cloud` carries no weight layers on
+    /// summarizer, VLM). `deepseek-v4.1-flash:1017-cloud` carries no weight layers on
     /// disk - it is served through ollama.com, so it still resolves in `ollama list`
     /// and never appears in `ollama ps`. `ollama signin` is already an AIPC install
     /// precondition. A firm that requires local-only processing overrides
@@ -205,7 +205,7 @@ impl ModelConfig {
     /// silently clamped, where gemma4 declared 262144. The stack ships 65536, so
     /// nothing changes today; code that needs a larger window must override this
     /// tier rather than assume it.
-    pub const DEFAULT_MAIN_TAG: &'static str = "deepseek-v4.1-flash:cloud";
+    pub const DEFAULT_MAIN_TAG: &'static str = "deepseek-v4.1-flash:1017-cloud";
     // MID and LOW are the same tag on purpose - see the MID note above. They stay
     // separate constants so PACGATE_MODEL_MID can diverge per machine.
     pub const DEFAULT_MID_TAG: &'static str = "nemotron-3.5-bolt:e4b-q8_0";

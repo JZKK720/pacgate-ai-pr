@@ -1,7 +1,7 @@
 """Regenerate deploy/client-bundle/deer-flow-config.local.yaml (machine-local override).
 
     python scripts/regen-local-model-override.py
-    python scripts/regen-local-model-override.py --promote glm-5.3-flash-cloud
+    python scripts/regen-local-model-override.py --promote minimax-m3.1-flash-cloud
 
 THIS GENERATES A GITIGNORED FILE. Nothing here changes the shipped client contract:
 `deploy/client-bundle/deer-flow-config.yaml`, `ollama-models.txt`, both compose lanes
@@ -256,7 +256,7 @@ def main() -> int:
     ap.add_argument(
         "--promote",
         metavar="ENTRY",
-        help="Move an ALREADY-ACTIVE roster entry (e.g. glm-5.3-flash-cloud) to "
+        help="Move an ALREADY-ACTIVE roster entry (e.g. minimax-m3.1-flash-cloud) to "
         "models[0] and converge the auxiliary lane pins on it. Use this when no local "
         "tag fits the host's VRAM.",
     )
