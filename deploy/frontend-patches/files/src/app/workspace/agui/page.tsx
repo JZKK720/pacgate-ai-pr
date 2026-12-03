@@ -190,7 +190,7 @@ export default function AguiPage() {
                   <h2 className="text-muted-foreground mb-1 text-xs font-semibold uppercase">
                     OpenUI
                   </h2>
-                  <OpenUiView source={state.openuiSource} />
+                  <OpenUiView source={state.openuiSource} isStreaming={running} />
                 </div>
               </div>
             </ScrollArea>

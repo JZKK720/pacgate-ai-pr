@@ -102,46 +102,61 @@ fn sse_event(payload: &AgUiEvent) -> Result<Event, Infallible> {
     Ok(Event::default().data(json))
 }
 
-/// Escape a value for use inside a single-quoted OpenUI string literal.
-/// OpenUI has no escape hatch for a raw newline, so those are flattened.
+/// Escape a value for use inside a double-quoted OpenUI string literal.
+/// OpenUI strings have no multi-line form, so newlines are flattened.
 fn openui_quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 8);
-    out.push('\'');
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
     for ch in value.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
             '\n' | '\r' => out.push(' '),
+            c if (c as u32) < 0x20 => out.push(' '),
             c => out.push(c),
         }
     }
-    out.push('\'');
+    out.push('"');
     out
 }
 
 /// Build the OpenUI source for the active matter.
 ///
-/// Rendered by the deer-flow overlay (`openui-view.tsx`), which supports
-/// Card / Header / Badge / KeyValue / Text / Divider. Only components that
-/// exist there are emitted, and only from values already loaded under the
-/// matter-scoped tenant check — nothing here is invented or fetched extra.
+/// Emits OpenUI Lang as parsed by `@openuidev/react-lang` against the
+/// `openuiChatLibrary` component set the deer-flow frontend renders. Only
+/// components that exist there are used, and only with values already loaded
+/// under the matter-scoped tenant check — nothing here is invented or fetched
+/// extra.
 fn build_openui_source(matter_name: &str, description: Option<&str>, external_key: Option<&str>, matter_id: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("root = Card({}, [", openui_quote(matter_name)));
-    lines.push(format!("  Header({}),", openui_quote(&format!("Matter {matter_id}"))));
-    if let Some(key) = external_key.filter(|k| !k.trim().is_empty()) {
-        lines.push(format!("  Badge({}, tone='neutral'),", openui_quote(key)));
-    }
+    lines.push("root = Card([hdr, body])".to_string());
+    lines.push(format!(
+        "hdr = CardHeader({}, {})",
+        openui_quote(matter_name),
+        openui_quote(&format!("Matter {matter_id}"))
+    ));
+
     let mut rows: Vec<String> = Vec::new();
-    rows.push(format!("[{}, {}]", openui_quote("Matter ID"), openui_quote(matter_id)));
+    rows.push(format!(
+        "{{left: {}, right: {}}}",
+        openui_quote("Matter ID"),
+        openui_quote(matter_id)
+    ));
     if let Some(desc) = description.map(str::trim).filter(|d| !d.is_empty()) {
-        rows.push(format!("[{}, {}]", openui_quote("Description"), openui_quote(desc)));
+        rows.push(format!(
+            "{{left: {}, right: {}}}",
+            openui_quote("Description"),
+            openui_quote(desc)
+        ));
     }
     if let Some(key) = external_key.map(str::trim).filter(|k| !k.is_empty()) {
-        rows.push(format!("[{}, {}]", openui_quote("Reference"), openui_quote(key)));
+        rows.push(format!(
+            "{{left: {}, right: {}}}",
+            openui_quote("Reference"),
+            openui_quote(key)
+        ));
     }
-    lines.push(format!("  KeyValue(rows=[{}]),", rows.join(", ")));
-    lines.push("])".to_string());
+    lines.push(format!("body = EntityList([{}])", rows.join(", ")));
     lines.join("\n")
 }
 
@@ -434,19 +449,20 @@ mod tests {
             Some("REF-2026-0001"),
             "matter-123",
         );
-        // The DSL the console renders must parse back through the same rules.
-        assert!(src.starts_with("root = Card("));
-        assert!(src.contains("KeyValue(rows=["));
+        // The program the console renders must parse under the real OpenUI
+        // grammar: `root` first, double-quoted strings, no stray statements.
+        assert!(src.starts_with("root = Card([hdr, body])\n"));
+        assert!(src.contains("EntityList(["));
         assert!(src.contains("Matter ID"));
         assert!(src.contains("REF-2026-0001"));
         // No raw newline may survive inside a quoted literal: the parser
-        // treats a newline as end-of-token, so an injected newline would let
-        // a matter name inject a second statement into the DSL.
+        // treats a newline as end-of-statement, so an injected newline would
+        // let a matter name inject a second statement into the program.
         for line in src.lines() {
             let mut in_str = false;
             let mut prev = '\0';
             for ch in line.chars() {
-                if ch == '\'' && prev != '\\' {
+                if ch == '"' && prev != '\\' {
                     in_str = !in_str;
                 }
                 prev = ch;
@@ -462,7 +478,6 @@ mod tests {
         assert!(src.contains("Matter ID"));
         assert!(!src.contains("Description"));
         assert!(!src.contains("Reference"));
-        assert!(!src.contains("Badge("));
     }
 
     #[test]

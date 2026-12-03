@@ -2,7 +2,6 @@ import { describe, expect, it } from "@rstest/core";
 
 import { parseSseBuffer, splitSseFrames } from "@/core/agui/sse";
 import { applyJsonPatch, applyStateDelta, parseJsonPointer } from "@/core/agui/json-patch";
-import { evaluateOpenUi, OpenUiSyntaxError } from "@/core/agui/openui";
 import {
   buildRunInput,
   createInitialRunState,
@@ -101,45 +100,6 @@ describe("applyJsonPatch", () => {
     expect(() => applyStateDelta({}, { op: "add" } as never)).toThrow(
       /must be a JSON Patch array/,
     );
-  });
-});
-
-describe("evaluateOpenUi", () => {
-  it("renders a Card with nested children", () => {
-    const { root, warnings } = evaluateOpenUi(
-      [
-        'root = Card("Matter ABC", [',
-        '  Badge("Open", tone="success"),',
-        '  Text("Body text"),',
-        "])",
-      ].join("\n"),
-    );
-    expect(warnings).toEqual([]);
-    expect(root.name).toBe("Card");
-    expect(root.title).toBe("Matter ABC");
-    expect(root.children.map((child) => child.name)).toEqual(["Badge", "Text"]);
-  });
-
-  it("resolves references to earlier bindings", () => {
-    const { root } = evaluateOpenUi(
-      'row = Badge("Hi", tone="info")\nroot = Card("T", [row])',
-    );
-    expect(root.children[0]?.name).toBe("Badge");
-  });
-
-  it("throws OpenUiSyntaxError when no root binding exists", () => {
-    expect(() => evaluateOpenUi('other = Text("hi")')).toThrow(
-      OpenUiSyntaxError,
-    );
-  });
-
-  it("throws on a cyclic reference", () => {
-    expect(() => evaluateOpenUi("a = a\nroot = a")).toThrow(/cyclic reference/);
-  });
-
-  it("surfaces unknown components as nodes instead of throwing", () => {
-    const { root } = evaluateOpenUi('root = NotARealThing("x")');
-    expect(root.name).toBe("NotARealThing");
   });
 });
 

@@ -20,11 +20,13 @@ import {
   streamdownChatPlugins,
   streamdownSmoothStreamingAnimation,
 } from "@/core/streamdown";
+import { OpenUiView } from "@/components/workspace/agui/openui-view";
 import {
   SafeMessageResponse,
   type StreamdownComponentOverrides,
   toStreamdownComponents,
 } from "@/core/streamdown/components";
+import { splitOpenUiFences } from "@/core/streamdown/openui-fence";
 import { cn } from "@/lib/utils";
 
 import { createMarkdownLinkComponent } from "./markdown-link";
@@ -249,10 +251,18 @@ export function MarkdownContent({
     };
   }, [componentsFromProps, isStreamingRender]);
 
+  const segments = useMemo(
+    () => splitOpenUiFences(normalizedContent),
+    [normalizedContent],
+  );
+
   if (!displayContent) return null;
 
-  return (
+  const hasOpenUi = segments.some((segment) => segment.type === "openui");
+
+  const markdownBlock = (source: string, key: string) => (
     <SafeMessageResponse
+      key={key}
       className={className}
       remarkPlugins={remarkPlugins}
       rehypePlugins={effectiveRehypePlugins}
@@ -261,7 +271,27 @@ export function MarkdownContent({
       animated={streamdownSmoothStreamingAnimation}
       isAnimating={isLoading}
     >
-      {normalizedContent}
+      {source}
     </SafeMessageResponse>
+  );
+
+  if (!hasOpenUi) {
+    return markdownBlock(normalizedContent, "markdown");
+  }
+
+  return (
+    <div className="space-y-3">
+      {segments.map((segment, index) =>
+        segment.type === "openui" ? (
+          <OpenUiView
+            key={`openui-${index}`}
+            source={segment.source}
+            isStreaming={isLoading || segment.incomplete}
+          />
+        ) : (
+          markdownBlock(segment.source, `markdown-${index}`)
+        ),
+      )}
+    </div>
   );
 }
