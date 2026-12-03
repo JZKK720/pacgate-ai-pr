@@ -93,9 +93,11 @@ function Get-ManifestStatus($repo, $version, $accept) {
     $uri = "https://ghcr.io/v2/$repo/manifests/$version"
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
-            $tok = Invoke-RestMethod -Uri "https://ghcr.io/token?scope=repository:$repo`:pull&service=ghcr.io" -Method Get
+            $tok = Invoke-RestMethod -Uri "https://ghcr.io/token?scope=repository:$repo`:pull&service=ghcr.io" -Method Get `
+                -TimeoutSec 15
             $r = Invoke-WebRequest -Uri $uri -Method Head -UseBasicParsing `
-                -Headers @{ Authorization = "Bearer $($tok.token)"; Accept = $accept }
+                -Headers @{ Authorization = "Bearer $($tok.token)"; Accept = $accept } `
+                -TimeoutSec 15
             return @{ Status = "$($r.StatusCode)"; Via = 'strict' }
         }
         catch {

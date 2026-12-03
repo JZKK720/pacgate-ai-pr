@@ -40,6 +40,41 @@ $ErrorActionPreference = 'Continue'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $sqlPath = Join-Path $repoRoot 'deploy/openviking-postgres/init.sql'
+$migrationsDir = Join-Path $repoRoot 'deploy/openviking-postgres/migrations'
+
+# Every statement in migrations/ must be idempotent (IF NOT EXISTS / IF EXISTS).
+# There is no ledger table; re-running is the normal path on every install.
+function Invoke-Migrations {
+    param([string]$Database, [string]$User, [string]$Container, [string]$Dir, [switch]$DryRun)
+    $files = @(Get-ChildItem -Path $Dir -Filter '*.sql' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($files.Count -eq 0) {
+        Write-Host "  [OK] no account-store migrations in $Dir"
+        return 0
+    }
+    if ($DryRun) {
+        foreach ($f in $files) { Write-Host "  [DRY RUN] would apply migration $($f.Name)" -ForegroundColor Yellow }
+        return 0
+    }
+    foreach ($f in $files) {
+        $tmp = Join-Path $env:TEMP ("ov-mig-" + $f.BaseName + "-" + [guid]::NewGuid().ToString('n').Substring(0, 6) + '.sql')
+        Copy-Item $f.FullName $tmp
+        try {
+            docker cp $tmp "${Container}:/tmp/$($f.Name)" 2>&1 | Out-Null
+            $out = docker exec $Container psql -U $User -d $Database -v ON_ERROR_STOP=1 -f "/tmp/$($f.Name)" 2>&1
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
+                Write-Host "  [FAIL] migration $($f.Name): $($out | Select-Object -Last 3)" -ForegroundColor Red
+                return 1
+            }
+            Write-Host "  [OK] migration $($f.Name) applied" -ForegroundColor Green
+        }
+        finally {
+            docker exec $Container rm -f "/tmp/$($f.Name)" 2>&1 | Out-Null
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return 0
+}
 
 if (-not (Test-Path $sqlPath)) {
     Write-Host "RESULT: FAIL schema file missing at $sqlPath" -ForegroundColor Red
@@ -58,8 +93,10 @@ $probe = "select to_regclass('public.ov_accounts') is not null;"
 $present = ((docker exec $Container psql -U $User -d $Database -t -A -c $probe 2>&1) -join '').Trim()
 
 if ($present -eq 't') {
-    Write-Host "  [OK] ov_accounts already exists in '$Database' - nothing to do" -ForegroundColor Green
-    Write-Host 'RESULT: account-store schema already applied'
+    Write-Host "  [OK] ov_accounts already exists in '$Database'" -ForegroundColor Green
+    $rc = Invoke-Migrations -Database $Database -User $User -Container $Container -Dir $migrationsDir -DryRun:$DryRun
+    if ($rc -ne 0) { Write-Host "RESULT: FAIL account-store migration failed" -ForegroundColor Red; exit 1 }
+    Write-Host 'RESULT: account-store schema already applied; migrations checked'
     exit 0
 }
 
@@ -71,6 +108,7 @@ try {
     if ($DryRun) {
         Write-Host '  [DRY RUN] would apply:' -ForegroundColor Yellow
         Get-Content $sqlPath | Select-Object -First 8 | ForEach-Object { "    $_" }
+        Invoke-Migrations -Database $Database -User $User -Container $Container -Dir $migrationsDir -DryRun
         Write-Host 'RESULT: dry run, nothing applied'
         exit 0
     }
@@ -87,6 +125,8 @@ try {
         exit 1
     }
     Write-Host "  [OK] ov_accounts created in '$Database'" -ForegroundColor Green
+    $rc = Invoke-Migrations -Database $Database -User $User -Container $Container -Dir $migrationsDir
+    if ($rc -ne 0) { Write-Host "RESULT: FAIL account-store migration failed" -ForegroundColor Red; exit 1 }
     Write-Host 'RESULT: account-store schema applied'
     exit 0
 }

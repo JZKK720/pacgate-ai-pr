@@ -107,6 +107,11 @@ $IncludeDirExcludes = @(
 
 $StagedDeployments = @(
     @{ Name = 'qm-pacgate'; Source = 'deploy/qm-pacgate' }
+    # The account-store provisioning assets (init.sql + migrations/). The
+    # installer reads them from a sibling of client-bundle in a repo clone and
+    # from next to install.ps1 in a bundle; either layout must have them or a
+    # fresh install of OpenViking 0.5.x crash-loops (no ov_accounts table).
+    @{ Name = 'openviking-postgres'; Source = 'deploy/openviking-postgres' }
 )
 
 $Forbidden = @(
@@ -218,7 +223,7 @@ Write-Host "  version      : $Version"
 Write-Host "  source       : $SourceDir"
 Write-Host "  files        : $fileCount"
 Write-Host ('  uncompressed : {0:N2} MB' -f ($bytes / 1MB))
-Write-Host "  ships        : $($IncludeFiles.Count) file(s) + $($IncludeDirs.Count) dir(s) + staged qm"
+Write-Host "  ships        : $($IncludeFiles.Count) file(s) + $($IncludeDirs.Count) dir(s) + staged: $($StagedDeployments.Name -join ', ')"
 Write-Host "  excluded     : $($Forbidden -join ', ')" -ForegroundColor DarkGray
 
 if ($WhatIf) {

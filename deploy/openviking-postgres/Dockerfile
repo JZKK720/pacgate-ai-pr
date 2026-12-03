@@ -25,14 +25,20 @@
 # database, OpenViking started healthy and wrote its default account
 # (`default` / `openviking-server`) into `ov_accounts` in Postgres.
 #
-# WHY THE BASE IS PINNED BY DIGEST, NOT BY THE `0.3.1` RELEASE TAG
+# WHY THE BASE IS PINNED BY DIGEST, NOT BY TAG
 #    openviking is a THIRD-PARTY image; no Pacgate release publishes it. Pinning
 #    the digest is what makes this layer reproducible, and re-deriving it from a
-#    moving tag would silently change what the client runs. Verified 2026-12-01
-#    that this digest is the one the 0.3.1 bundle runs
-#    (`docker inspect openviking` -> 121dc552743b).
+#    moving tag would silently change what the client runs.
+#
+# BASE: v0.5.7 (2026-12-01), digest 2acb732e8b49. Promoted from 0.5.6 on
+# 2026-12-03 after a scratch-database rehearsal proved the account-store schema
+# still applies cleanly and that the one new upstream migration
+# (migrations/0002_account_frozen_files.sql) adds `ov_accounts.frozen_files`.
+# Do NOT promote to a new digest without re-running that rehearsal against a
+# throwaway database - the account store holds the only copy of client
+# credentials and a bad base image crash-loops the service on next start.
 
-FROM ghcr.io/volcengine/openviking@sha256:121dc552743bb4cdf1db9782b9662dd0ef2cea128362f0d1a4b3e19ad9e07b38
+FROM ghcr.io/volcengine/openviking@sha256:2acb732e8b492cafe3ff3da821655f977593b1c0cc4d48e3c5ed8eeb70693e03
 
 # The venv is built by uv and has no pip, so install through the system pip into
 # the venv's site-packages. `--no-cache-dir` keeps the layer from carrying wheels
@@ -56,3 +62,4 @@ RUN /app/.venv/bin/python3 -c "import psycopg; print('psycopg', psycopg.__versio
 # applies it. It is NOT run at startup - the file's own header says a migration
 # role runs it once, and doing it in an entrypoint would race two replicas.
 COPY init.sql /opt/openviking-postgres/init.sql
+COPY migrations/ /opt/openviking-postgres/migrations/

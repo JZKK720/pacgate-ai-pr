@@ -1132,6 +1132,18 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
         # ANSI/GBK; the template carries Chinese text and must stay UTF-8.
         $conf = Get-Content $ovTemplate -Raw -Encoding UTF8
         $conf = $conf.Replace('${OPENVIKING_ROOT_API_KEY}', $ovKey)
+        # Account-store DB password: compose wires POSTGRES_PASSWORD from
+        # PACGATE_DB_PASSWORD, and the ov.conf template ships the literal placeholder
+        # ${POSTGRES_PASSWORD}. It must be substituted from the SAME source or a fresh
+        # install gets an unusable credential baked in (verified: a stale/placeholder
+        # account-store password crashes openviking 0.5.7 at startup, and 0.5.6 silently
+        # serves the file account store instead).
+        $ovDbPw = $envVars['PACGATE_DB_PASSWORD']
+        if ($ovDbPw -and $ovDbPw -notmatch '^change-me') {
+            $conf = $conf.Replace('${POSTGRES_PASSWORD}', $ovDbPw)
+        } else {
+            Write-Host "[WARN] PACGATE_DB_PASSWORD unset or placeholder - leaving `${POSTGRES_PASSWORD} in OPENVIKING_CONF_CONTENT; the account store cannot authenticate." -ForegroundColor Yellow
+        }
 
         # OpenViking MEMORY-EXTRACTION model is a per-machine tier decision, not a
         # repo constant. The pinned model must FIT the AIPC card: extraction on a
@@ -1270,6 +1282,16 @@ if ((Test-Path $ovConfFile) -and (Test-Path $ovConfTpl)) {
         } else { '' }
         if ($ovKey) {
             $ovTplRaw = $ovTplRaw.Replace('${OPENVIKING_ROOT_API_KEY}', $ovKey)
+        }
+        # Mirror of the render-site substitution: the account-store password
+        # placeholder must resolve to PACGATE_DB_PASSWORD (compose maps
+        # POSTGRES_PASSWORD from it), otherwise the merged ov.conf keeps a literal
+        # ${POSTGRES_PASSWORD} and the account store cannot authenticate.
+        $ovDbPw = $envVars['PACGATE_DB_PASSWORD']
+        if ($ovDbPw -and $ovDbPw -notmatch '^change-me') {
+            $ovTplRaw = $ovTplRaw.Replace('${POSTGRES_PASSWORD}', $ovDbPw)
+        } else {
+            Write-Host "[WARN] PACGATE_DB_PASSWORD unset or placeholder - the merged ov.conf will keep `${POSTGRES_PASSWORD}; the account store cannot authenticate." -ForegroundColor Yellow
         }
         $ovVlm = $envVars['OPENVIKING_VLM_MODEL']
         if ($ovVlm -and $ovVlm -notmatch '^change-me') {
@@ -2329,6 +2351,15 @@ function Invoke-Bootstrap {
     # FAILS - crash-loop, not a fallback - when the tables are absent. Provisioning
     # is therefore a hard precondition of the compose file, not an optional step.
     #
+    # The account-store provisioning assets live next to install.ps1 in the
+    # client bundle (bundle sets them at <bundle>\openviking-postgres) and one
+    # level up in a repo clone (deploy\client-bundle\install.ps1 ->
+    # deploy\openviking-postgres). Resolve whichever exists.
+    $ovpgDir = $null
+    foreach ($candidate in @((Join-Path $PSScriptRoot 'openviking-postgres'), (Join-Path $PSScriptRoot '..\openviking-postgres'))) {
+        if (Test-Path (Join-Path $candidate 'init.sql')) { $ovpgDir = $candidate; break }
+    }
+
     # Idempotent by the to_regclass check: a re-run on a provisioned box does
     # nothing, and init.sql itself is a single transaction that must not be applied
     # twice.
@@ -2337,8 +2368,8 @@ function Invoke-Bootstrap {
         Write-Host "  [OK] OpenViking account-store schema present" -ForegroundColor Green
     }
     else {
-        $initSql = Join-Path $PSScriptRoot '..\openviking-postgres\init.sql'
-        if (Test-Path $initSql) {
+        $initSql = if ($ovpgDir) { Join-Path $ovpgDir 'init.sql' } else { $null }
+        if ($initSql) {
             # Pipe the DDL in rather than redirecting the file: `<` is reserved in
             # PowerShell and fails at PARSE time, which would break the whole
             # installer before any step ran.
@@ -2354,8 +2385,33 @@ function Invoke-Bootstrap {
         }
         else {
             Write-Host "  [WARN] openviking-postgres\init.sql is not staged, so the account-store schema cannot be applied." -ForegroundColor Yellow
-            Write-Host "         OpenViking will crash-loop until it is provisioned." -ForegroundColor Yellow
+            Write-Host "         The openviking container will crash-loop until it is provisioned." -ForegroundColor Yellow
         }
+    }
+
+    # Forward-only, idempotent account-store migrations (e.g. 0.5.7's
+    # 0002_account_frozen_files.sql). Every file uses IF [NOT] EXISTS so this is
+    # safe to run on every install, including machines provisioned before the
+    # migration existed. The upstream 0.5.7 runtime maps ov_accounts.frozen_files
+    # unconditionally, so without this the service crash-loops on a fresh install.
+    $migDir = if ($ovpgDir) { Join-Path $ovpgDir 'migrations' } else { Join-Path $PSScriptRoot '..\openviking-postgres\migrations' }
+    if (Test-Path $migDir) {
+        $migFiles = @(Get-ChildItem -Path $migDir -Filter '*.sql' -File | Sort-Object Name)
+        foreach ($mig in $migFiles) {
+            # Same pipe-into-psql pattern as init.sql above: avoids PowerShell's
+            # reserved '<' redirection at parse time.
+            Invoke-WithNativeStderr { Get-Content $mig.FullName -Raw | docker exec -i pacgate-db psql -U pacgate -d pacgate -v ON_ERROR_STOP=1 | Out-Null } | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "  [OK] OpenViking account-store migration applied: $($mig.Name)" -ForegroundColor Green
+            }
+            else {
+                Write-Host "  [WARN] OpenViking account-store migration $($mig.Name) failed - the 0.5.x account store may not start." -ForegroundColor Yellow
+                Write-Host "         Apply it manually: docker exec -i pacgate-db psql -U pacgate -d pacgate -v ON_ERROR_STOP=1 < deploy/openviking-postgres/migrations/$($mig.Name)" -ForegroundColor Yellow
+            }
+        }
+    }
+    else {
+        Write-Host "  [WARN] openviking-postgres\migrations is not staged; OpenViking 0.5.x account store may not start." -ForegroundColor Yellow
     }
 
     # (1) The tenant. Created via the API when possible so the row matches what

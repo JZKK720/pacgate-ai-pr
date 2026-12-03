@@ -237,6 +237,15 @@ if (`$d -notlike '*_stubs*') {
     Check 'unchanged run does NOT rewrite .env (idempotent)' ((Get-Item $workEnv).LastWriteTimeUtc -eq $envMtime) `
         'a rewrite on every run would churn the file and could re-order/fuse lines'
     Check 'reports the OpenViking config already current' (($out5 -join "`n") -match 'OPENVIKING_CONF_CONTENT already current')
+    # The account-store password placeholder must resolve to PACGATE_DB_PASSWORD.
+    # Regression: install.ps1 substituted ${OPENVIKING_ROOT_API_KEY} only, so a fresh
+    # install baked the literal ${POSTGRES_PASSWORD} into OPENVIKING_CONF_CONTENT and
+    # the account store could not authenticate (0.5.7 crashes at startup; 0.5.6 silently
+    # falls back to the file account store).
+    $ovEnvNow = Get-WorkEnvKey 'OPENVIKING_CONF_CONTENT'
+    Check 'account-store password placeholder is substituted in OPENVIKING_CONF_CONTENT' ($ovEnvNow -notmatch '\$\{POSTGRES_PASSWORD\}')
+    Check 'account-store password matches PACGATE_DB_PASSWORD' ($ovEnvNow -match ([regex]::Escape('fixture-db-password-0123456789abcdef')))
+
 
     # The unrelated keys must survive the in-place rewrite.
     Check 'unrelated .env keys preserved' (
@@ -306,6 +315,8 @@ if (`$d -notlike '*_stubs*') {
         $ovConfSynced.server.runtime_only -eq $true
     )
     Check 'ov.conf structural change is reported' ($out7txt -match 'OpenViking ov.conf')
+    Check 'ov.conf account_store password placeholder is substituted' ($ovConfSynced.server.account_store.params.password -ne '${POSTGRES_PASSWORD}')
+    Check 'ov.conf account_store password equals PACGATE_DB_PASSWORD fixture' ($ovConfSynced.server.account_store.params.password -eq 'fixture-db-password-0123456789abcdef')
     Check 'structural ov.conf sync creates a backup' (
         @(Get-ChildItem "$ovConfPath.bak.*" -ErrorAction SilentlyContinue).Count -gt $backupsBefore
     )
