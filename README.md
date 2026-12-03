@@ -220,7 +220,7 @@ The redline behind that step is rendered by `pacgate-api`
 unredacted leaves the machine. Accepting every revision yields the revised text;
 rejecting every revision yields the base.
 
-`scripts/run-all-checks.ps1` runs every gate in one pass (72 gates plus 30
+`scripts/run-all-checks.ps1` runs every gate in one pass (73 gates plus 30
 live-stack gates).
 
 ### Retrieval quality is now measured, not assumed

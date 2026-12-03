@@ -2,7 +2,9 @@
 
 Status: design note, 2026-12-01. Written after measuring the shipped 0.3.1 stack.
 Every claim below is either a measurement recorded here or a decision with its
-cost-if-wrong stated. Nothing in this note is implemented yet.
+cost-if-wrong stated. The scoped-token and OpenViking-store decisions remain
+unbuilt. Version-aware retrieval and `entity_links` were implemented later in
+commit `f609998`; the 2026-12-02 follow-up hardens their upgrade-time backfill.
 
 ---
 
@@ -225,9 +227,9 @@ The three "competing" payment dates are not three payment terms. Measured:
 
 `gate-base-gate` and `gate-rev-gate` are the **base and revised versions of one
 contract** — the exact pair the review loop creates. `documents.version` carries a
-per-name version number (1 through 7, one per gate run) but there is **no
-supersession link** between a base and its revised counterpart, and no "latest only"
-filter in retrieval.
+per-name version number (1 through 7, one per gate run). At the time this note was
+written there was **no supersession link** between a base and its revised
+counterpart, and no "latest only" filter in retrieval.
 
 So retrieval can return the stale base clause as an equally valid answer to a
 question about the current terms. **That** is a real defect, it is measurable, and it
@@ -235,7 +237,15 @@ is a better argument for `entity_links` / a version-aware layer than the vocabul
 gap I had been citing — which turned out to be an oracle problem, not a retrieval
 one.
 
-The case to build against it: insert two versions of one clause with different
-payment terms, then ask for the payment term and require that the *current* version
-comes back and the superseded one does not. That case is answerable, so it measures
-the ranker; and it currently fails, so it measures something real.
+The implementation now has `document_lineage`, automatic supersession writes for
+uploads and tracked edits, and a retrieval `NOT EXISTS` filter that removes a base
+document from both keyword and semantic results. It also has `entity_links` and an
+opt-in graph expansion path behind `PACGATE_GRAPH_RETRIEVAL`.
+
+The remaining upgrade defect was historical data: migration 010 initially created
+the tables without backfilling rows that predated it. On the reference database
+this left 36 of 38 versioned families incompletely linked and all 93 expected
+chunk/token links absent. The 2026-12-02 hardening migration fills those rows once,
+idempotently, and a scratch populated-database gate proves the replay. Graph
+expansion remains off by default until a measured retrieval-quality gain justifies
+shipping it on.

@@ -7,6 +7,13 @@ plus the follow-up gap-fix commit `87ae2a0`. Tag `v0.3.9` = `283d4696db73c710a56
 **Scope:** the pacgate stack (pacgate-api, deer-flow(+frontend), pacgate-mcp, ocr-service,
 openviking) and the qm co-working stack, in one pass.
 
+> **Post-release source note.** The published v0.3.9 images do not contain the
+> later migration hardening in the source tree. In particular, v0.3.9 migration
+> 009 rebuilds `content_tsv` on each API migration pass, and migration 010 creates
+> lineage/entity tables without backfilling documents and chunks that predate it.
+> A populated-database rehearsal now tests both repairs, but they remain
+> unreleased until a future image/tag explicitly includes them.
+
 > **Why this document exists.** The 0.3.9 upgrade was planned in chat and executed live;
 > no `AIPC-0.3.9-UPGRADE-RUNBOOK.md` existed anywhere (working tree, `origin/main`, tag
 > `v0.3.9`, or any branch). This runbook records what was actually done, what broke,
@@ -209,3 +216,5 @@ lockstep.
 - [ ] OpenViking: a known memory is recalled via the legal journey (not just "remembered")
 - [ ] Data spot-check: your own matter, one document, one deer-flow thread
 - [ ] Placeholder check: `PACGATE_JWT_SECRET` and `PACGATE_SANITIZER_KEY` are not `change-me-*`
+- [ ] If the installed source is newer than tag 0.3.9, `scripts/test-upgrade-migrations.ps1`
+  passes before recreating `pacgate-api` against client data
