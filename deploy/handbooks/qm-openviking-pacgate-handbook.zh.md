@@ -125,7 +125,7 @@ qm 沙箱通过 `pacgate-qm` 的 `ov-remember`/`ov-search`/`ov-read` 命令访�
 - `ov-search --query "<语义查询>"`：回忆相关记忆、资源与技能
 - `ov-read --uri "viking://user/default/memories/<path>"`：读取具体记忆文档
 
-> **⚠️ 密钥**：`ov-*` 命令调用 OpenViking 的 `/mcp` 端点，该端点使用 **root 密钥**（`OPENVIKING_ROOT_API_KEY`）认证，**不是**应用密钥 `OPENVIKING_API_KEY`。若配置了应用密钥，`ov-search`/`ov-remember` 会返回 401 "Invalid API Key"。沙箱 `secretEnv` 需包含 `OPENVIKING_ROOT_API_KEY`（与 client-bundle `.env` 同值）。
+> **⚠️ 密钥**：`ov-*` 命令调用 OpenViking 的 `/mcp` 端点，该端点对租户数据 API 的认证使用 **service 密钥**（`OPENVIKING_SERVICE_KEY`，以 `X-API-Key` 头发送）。**不要**给沙箱传 ROOT 密钥 —— ROOT 密钥对租户级数据接口返回 **403**（`ROOT API keys cannot access tenant-scoped data APIs`）。`compose.qm.yaml` 之所以把 `FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY` 赋成 service 密钥，正是 sandbox bridge 按这个变量名读取沙箱凭据所致（值故意是 service 密钥，不是 root 密钥）。应用密钥（`OPENVIKING_API_KEY`）仅是旧版沙箱环境的回退项，并非数据面密钥。已于 2026-12-03 实测验证：`initialize` 与 `tools/list`（27 个工具）在 200 下通过，deer-flow 与 qm 两侧均如此。
 
 > **红线**：绝不通过 `ov-remember` 存储案件文件或保密案件材料——那些属于 Pacgate 案件存储。OpenViking 记忆仅用于会话上下文：决策、偏好与工作知识。
 
@@ -158,7 +158,8 @@ OpenViking 是 Pacgate-ai 的**长期记忆**服务，把跨会话的决策、�
 
 - **端口**：`1933`（HTTP，对外暴露）
 - **embedding**：Ollama 的 `nomic-embed-text`（768 维）
-- **root_api_key**：⚠️ 使用 `OPENVIKING_ROOT_API_KEY`，**不是** `OPENVIKING_API_KEY`。
+- **root_api_key**（仅服务端配置）：OpenViking 服务进程自身的根密钥配置项，使用 `OPENVIKING_ROOT_API_KEY`。
+- **客户端数据面密钥**：deer-flow / qm 沙箱访问 `/mcp` 数据接口时用 `OPENVIKING_SERVICE_KEY`（`X-API-Key`）；ROOT 密钥对租户数据 API 返回 403，应用密钥不是数据面密钥。
 
 ---
 

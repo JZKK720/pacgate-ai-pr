@@ -178,9 +178,16 @@ Three services, two directions, memory as the shared substrate:
    `install.ps1` and mounted read-only (`compose.prod.yaml:67`).
 2. **qm** (collaboration) reaches both pacgate-api and OpenViking over host ports,
    and its sandbox tools (`pacgate-qm`, `firecrawl-qm`) call them during agent runs.
-3. **OpenViking** serves both, with the important credential asymmetry: `/mcp`
-   authenticates with the **ROOT** key and the app key returns 401
-   (`compose.qm.yaml:68-70`, `deer-flow-extensions-config.template.json`).
+3. **OpenViking** serves both. Keys are not interchangeable: the ROOT key can
+   administer the instance but is refused (403) on tenant-scoped data APIs, and
+   the SERVICE key (`OPENVIKING_SERVICE_KEY`, sent as `X-API-Key`) is what
+   `/mcp` accepts for data operations. `compose.qm.yaml` feeds the service key
+   to the sandbox as `FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY` (the sandbox
+   bridge reads that variable name; the value is deliberately the service key).
+   Verified live 2026-12-03: `initialize` and `tools/list` (27 tools) on
+   `http://host.docker.internal:1933/mcp` and on `http://openviking:1933/mcp`
+   both returned 200 with the service key, from both qm-core and the mounted
+   deer-flow MCP config.
 
 The loop is therefore: qm agent → `pacgate-qm` tool → `/pacgate/` on nginx →
 pacgate-api; and qm agent → `firecrawl-qm` / ov-* → OpenViking for recall and
@@ -205,8 +212,8 @@ secrets, and fails loudly if the source is absent. Guarded by
 | Missing | Consequence |
 | --- | --- |
 | `POSTGRES_PASSWORD` | `DATABASE_URL` becomes `postgres://postgres:@pg:5432/qm` — empty password, no default in compose (`compose.qm.yaml:52`) |
-| `OPENVIKING_ROOT_API_KEY` | the ov-* sandbox tools return 401; the app key is not accepted at `/mcp` |
-| `OPENVIKING_API_KEY` | sandbox OpenViking access |
+| `OPENVIKING_SERVICE_KEY` | the ov-* sandbox tools cannot authenticate to `/mcp` (ROOT is 403 on tenant-scoped data APIs; the bare app key is not accepted) |
+| `OPENVIKING_API_KEY` | legacy fallback for older sandbox envs; not the data-plane key |
 | `FIRECRAWL_API_KEY` | `firecrawl-qm` tool unusable |
 | `AUTH_ALLOWED_EMAILS` | who may sign in is undefined |
 

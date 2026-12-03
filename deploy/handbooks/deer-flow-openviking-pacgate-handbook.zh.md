@@ -148,7 +148,7 @@ OpenViking 通过 JSON 配置注入（`OPENVIKING_CONF_CONTENT`）：
 
 - **端口**：`1933`（HTTP，对外暴露）
 - **embedding**：使用 Ollama 的 `nomic-embed-text`（768 维）
-- **root_api_key**：⚠️ 使用 `OPENVIKING_ROOT_API_KEY`，**不是** `OPENVIKING_API_KEY`（后者是应用密钥）。用错会导致 401，并回滚整个 MCP 工具加载。
+- **root_api_key**：⚠️ 服务端自身配置使用 `OPENVIKING_ROOT_API_KEY`。**但 deer-flow 的 MCP 客户端（`X-API-Key`）应使用 `OPENVIKING_SERVICE_KEY`**。ROOT 密钥对租户数据 API 返回 403；用应用密钥会导致 OpenViking MCP 加载失败（症状：所有 MCP 工具都不出现）。已于 2026-12-03 实测：service 密钥下 `tools/list` 返回 27 个工具。
 
 ### 4.4 与 pacgate-ai 网关的关系
 
@@ -299,8 +299,8 @@ Invoke-RestMethod -Uri "http://localhost:8089/pacgate/api/workflows"
 ### 7.2 OpenViking 返回 401，所有 MCP 工具消失
 
 **症状**：所有 MCP 工具都不出现。
-**根因**：deer-flow 用 `asyncio.gather` 加载 MCP，某个服务器 401（错误 API 密钥）会回滚**整个**加载。openviking 的 `root_api_key` 是 `OPENVIKING_ROOT_API_KEY`，不是应用密钥 `OPENVIKING_API_KEY`。
-**修复**：使用 `OPENVIKING_ROOT_API_KEY`。
+**根因**：deer-flow 用 `asyncio.gather` 加载 MCP，某个服务器鉴权失败（错误 API 密钥）会回滚**整个**加载。OpenViking 对租户数据 API 拒绝 ROOT 密钥（403），应用密钥又不是数据面密钥。
+**修复**：`deer-flow-extensions-config.json` 的 openviking `X-API-Key` 应设为 `OPENVIKING_SERVICE_KEY`（服务端 `root_api_key` 仍为 `OPENVIKING_ROOT_API_KEY`，两者是不同位置、不同用途的密钥）。
 
 ### 7.3 重建 deer-flow 后出现 `/setup` 页面
 
