@@ -537,6 +537,10 @@ services:
       # JWT for the /api/pacgate proxy route (server-to-server, not browser).
       PACGATE_API_URL: http://pacgate-api:8080
       PACGATE_JWT_TOKEN: ${PACGATE_JWT_TOKEN}
+      # The 0.3.10 AG-UI console (/workspace/agui) POSTs to /api/agui/run, which
+      # forwards to pacgate-api with the service JWT above. The matter is fixed
+      # per deployment; without this the route answers 503 by design.
+      PACGATE_MATTER_ID: ${PACGATE_MATTER_ID}
     volumes:
       # Pacgate patch (2026-10-13): `next start` reads next.config.js at boot, so
       # bind-mounting the patched copy applies the proxyTimeout fix WITHOUT an

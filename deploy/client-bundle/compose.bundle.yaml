@@ -400,6 +400,10 @@ services:
       BETTER_AUTH_SECRET: ${PACGATE_JWT_SECRET}
       PACGATE_API_URL: http://pacgate-api:8080
       PACGATE_JWT_TOKEN: ${PACGATE_JWT_TOKEN}
+      # The 0.3.10 AG-UI console (/workspace/agui) POSTs to /api/agui/run, which
+      # forwards to pacgate-api with the service JWT above. The matter is fixed
+      # per deployment; without this the route answers 503 by design.
+      PACGATE_MATTER_ID: ${PACGATE_MATTER_ID}
       NEXT_PUBLIC_PACGATE_REVIEW_ENABLED: "true"
     ports:
       - "8090:3000"
