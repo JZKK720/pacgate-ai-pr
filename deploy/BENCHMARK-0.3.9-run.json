@@ -1,0 +1,56 @@
+[
+  {
+    "Layer": "L0",
+    "Name": "nginx -> api /version",
+    "Ms": 12.5,
+    "Note": "spread 328% (11.2-52.1 ms); 0.3.9"
+  },
+  {
+    "Layer": "L0",
+    "Name": "api /pacgate/health",
+    "Ms": 28.2,
+    "Note": "spread 80% (9.9-32.5 ms)"
+  },
+  {
+    "Layer": "L0",
+    "Name": "deer-flow-frontend /",
+    "Ms": 18.5,
+    "Note": "spread 428% (16.8-95.8 ms)"
+  },
+  {
+    "Layer": "L0",
+    "Name": "qm core /readyz",
+    "Ms": 10.7,
+    "Note": "spread 406% (8.8-52.3 ms); /readyz -> 200"
+  },
+  {
+    "Layer": "L1",
+    "Name": "deer-flow POST /auth/login/local",
+    "Ms": 284.7,
+    "Note": "spread 16% (281-326.2 ms)"
+  },
+  {
+    "Layer": "L1",
+    "Name": "POST /api/threads",
+    "Ms": 59.1,
+    "Note": "spread 51% (55.9-86.3 ms)"
+  },
+  {
+    "Layer": "L2",
+    "Name": "mcp handshake + tools/list (cold)",
+    "Ms": 393.5,
+    "Note": "spread 21% (380-464.1 ms); 29 tools"
+  },
+  {
+    "Layer": "L3",
+    "Name": "document upload -> sanitize -> download",
+    "Ms": 3868.6,
+    "Note": "spread 79% (3707.6-6748.4 ms); redactions=2 bytes=53"
+  },
+  {
+    "Layer": "L4",
+    "Name": "agent /runs/wait (tool loop)",
+    "Ms": 41181.3,
+    "Note": "spread 16% (37643.8-44028.6 ms); clean reply"
+  }
+]
