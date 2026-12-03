@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pacgate · AG-UI × OpenUI Demo</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <h1>pacgate <span style="color:var(--muted);font-weight:400">AG-UI × OpenUI</span></h1>
+  <span class="sub">Matter 卡片场景 · 事件流驱动 + 生成式 UI</span>
+  <span class="spacer"></span>
+  <select id="matterSelect" title="选择 Matter"></select>
+  <button id="runBtn" class="primary">▶ 运行 run</button>
+  <button id="stopBtn" disabled>■ 停止</button>
+</header>
+
+<div class="layout">
+
+  <!-- 左栏：AG-UI 事件流 -->
+  <section class="col">
+    <h2><span class="dot" style="background:var(--accent)"></span>AG-UI 事件流</h2>
+    <div id="eventLog" class="event-log"></div>
+  </section>
+
+  <!-- 中栏：渲染结果 -->
+  <section class="col">
+    <h2><span class="dot" style="background:var(--success)"></span>渲染结果</h2>
+    <div class="stage">
+      <div class="bubble">
+        <div class="who">assistant · TEXT_MESSAGE_*</div>
+        <div id="textBubble">—</div>
+      </div>
+
+      <div class="bubble">
+        <div class="who">OpenUI · CUSTOM(openui) → 组件树</div>
+        <div id="openuiHost" class="openui-host"></div>
+        <div class="src-toggle" style="margin-top:12px">
+          <button id="toggleSrc" style="padding:3px 10px;font-size:12px">查看 DSL 源码</button>
+        </div>
+        <pre id="ouiSrc" class="oui-src hidden"></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- 右栏：客户端状态 -->
+  <section class="col">
+    <h2><span class="dot" style="background:#a371f7"></span>客户端 state（STATE_SNAPSHOT / DELTA）</h2>
+    <div style="margin-bottom:12px">
+      <span id="statusPill" class="status-pill"><span class="led"></span><span class="txt">idle</span></span>
+    </div>
+    <pre id="stateJson" class="state-json">{}</pre>
+  </section>
+
+</div>
+
+<script src="agui-client.js"></script>
+<script src="openui.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const eventLog = $("eventLog");
+  const textBubble = $("textBubble");
+  const openuiHost = $("openuiHost");
+  const stateJson = $("stateJson");
+  const statusPill = $("statusPill");
+  const matterSelect = $("matterSelect");
+  const runBtn = $("runBtn");
+  const stopBtn = $("stopBtn");
+  const ouiSrc = $("ouiSrc");
+  const toggleSrc = $("toggleSrc");
+
+  let client = null;
+  let currentRun = null;
+
+  /* ---------------- 初始化：拉 Matter 列表 ---------------- */
+  fetch("api/matters").then(r => r.json()).then(d => {
+    (d.items || []).forEach(m => {
+      const o = document.createElement("option");
+      o.value = m.matterId;
+      o.textContent = m.matterId + " · " + m.series;
+      matterSelect.appendChild(o);
+    });
+  }).catch(e => console.warn("matter list failed", e));
+
+  /* ---------------- 状态 pill ---------------- */
+  function setStatus(status, extra) {
+    statusPill.className = "status-pill " + status;
+    statusPill.querySelector(".txt").textContent =
+      status + (extra ? " · " + extra : "");
+  }
+
+  /* ---------------- 事件流可视化 ---------------- */
+  const TYPE_CLASS = {
+    RUN_STARTED: "", RUN_FINISHED: "finished", RUN_ERROR: "",
+    STEP_STARTED: "step", STEP_FINISHED: "step",
+    TEXT_MESSAGE_START: "text", TEXT_MESSAGE_CONTENT: "text", TEXT_MESSAGE_END: "text",
+    TOOL_CALL_START: "tool", TOOL_CALL_ARGS: "tool", TOOL_CALL_END: "tool", TOOL_CALL_RESULT: "tool",
+    STATE_SNAPSHOT: "state", STATE_DELTA: "state",
+    CUSTOM: "custom",
+  };
+
+  function metaOf(ev) {
+    switch (ev.type) {
+      case "RUN_STARTED": return ev.threadId + " / " + ev.runId;
+      case "RUN_FINISHED": return JSON.stringify(ev.result);
+      case "STEP_STARTED": case "STEP_FINISHED": return ev.stepName;
+      case "TEXT_MESSAGE_CONTENT": return JSON.stringify(ev.delta);
+      case "TOOL_CALL_START": return ev.toolCallName + " (" + ev.toolCallId + ")";
+      case "TOOL_CALL_ARGS": return ev.delta;
+      case "TOOL_CALL_RESULT": return (ev.content || "").slice(0, 120);
+      case "STATE_DELTA": return (ev.delta || []).map(d => d.op + " " + d.path).join(", ");
+      case "STATE_SNAPSHOT": return "snapshot keys: " + Object.keys(ev.snapshot || {}).join(",");
+      case "CUSTOM": return ev.name + " (" + ((ev.value && ev.value.source || "").length) + " chars)";
+      default: return "";
+    }
+  }
+
+  function logEvent(ev) {
+    const row = document.createElement("div");
+    row.className = "ev-row " + (TYPE_CLASS[ev.type] || "");
+    const tick = document.createElement("span");
+    tick.className = "tick";
+    tick.textContent = "▸";
+    const body = document.createElement("div");
+    const t = document.createElement("div");
+    t.className = "ev-type " + (TYPE_CLASS[ev.type] || "");
+    t.textContent = ev.type;
+    const meta = document.createElement("div");
+    meta.className = "ev-meta";
+    meta.textContent = metaOf(ev);
+    body.appendChild(t); body.appendChild(meta);
+    row.appendChild(tick); row.appendChild(body);
+    eventLog.appendChild(row);
+    eventLog.parentElement.scrollTop = eventLog.parentElement.scrollHeight;
+  }
+
+  /* ---------------- 运行 ---------------- */
+  function run() {
+    client && client.close();
+    eventLog.innerHTML = "";
+    textBubble.textContent = "—";
+    openuiHost.innerHTML = "";
+    stateJson.textContent = "{}";
+    ouiSrc.textContent = "";
+
+    const matterId = matterSelect.value || "PAC-2026-0417";
+    currentRun = { matterId, t0: Date.now() };
+
+    client = new AGUIClient();
+
+    client.on("status", (s) => {
+      setStatus(s.status);
+      if (s.status === "finished") {
+        runBtn.disabled = false; stopBtn.disabled = true;
+      }
+    });
+
+    client.on("event", logEvent);
+
+    client.on("state", ({ state }) => {
+      stateJson.textContent = JSON.stringify(state, null, 2);
+    });
+
+    client.on("text", ({ full, phase }) => {
+      textBubble.textContent = full || "—";
+      if (phase === "delta") textBubble.innerHTML = escapeHtml(full) + '<span class="caret"></span>';
+    });
+
+    client.on("openui", ({ source }) => {
+      ouiSrc.textContent = source;
+      OpenUI.render(source, { into: openuiHost, root: "root" });
+    });
+
+    client.on("error", (e) => console.warn("[agui]", e.message));
+
+    runBtn.disabled = true; stopBtn.disabled = false;
+    setStatus("connecting");
+    client.run("agui/run?matterId=" + encodeURIComponent(matterId));
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+  }
+
+  runBtn.addEventListener("click", run);
+  stopBtn.addEventListener("click", () => {
+    if (client) client.close();
+    runBtn.disabled = false; stopBtn.disabled = true;
+    setStatus("stopped");
+  });
+  toggleSrc.addEventListener("click", () => {
+    ouiSrc.classList.toggle("hidden");
+    toggleSrc.textContent = ouiSrc.classList.contains("hidden") ? "查看 DSL 源码" : "隐藏 DSL 源码";
+  });
+
+  // 首次自动跑一次
+  window.addEventListener("load", () => setTimeout(run, 300));
+})();
+</script>
+</body>
+</html>
