@@ -138,6 +138,17 @@ foreach ($pdf in $tracked) {
     # crying wolf otherwise.
     $pdfMt = (Get-Item $pdf).LastWriteTimeUtc
     $mdMt = (Get-Item $src).LastWriteTimeUtc
+    # A real local re-render changes the PDF bytes, but the PDF's HEAD commit
+    # time still points at the older shipped copy. Treat that working-tree render
+    # as fresh for validation; a commit is not required merely to run the gate.
+    # Require a real content difference, so touching the PDF without changing
+    # bytes does not waive the commit-time failure.
+    $pdfDirty = $false
+    if ($byCommit) {
+        $pdfDirtyOut = (& git @GitPathArgs status --porcelain -- $pdf 2>$null | Out-String)
+        $pdfDirty = -not [string]::IsNullOrWhiteSpace($pdfDirtyOut)
+        if ($pdfDirty) { $byCommit = $false }
+    }
     $mdDirty = $false
     if ($mdMt -gt $pdfMt) {
         $dirtyOut = (& git @GitPathArgs status --porcelain -- $src 2>$null | Out-String)
