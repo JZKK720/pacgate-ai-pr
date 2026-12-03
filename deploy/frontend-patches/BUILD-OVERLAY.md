@@ -15,6 +15,8 @@ step.
 | `pnpm-workspace.yaml` | Adds one `overrides` entry: `next` / `eslint-config-next` -> `16.4.6`. Upstream pins 16.4.1, which the registry flags and `next build` refuses to run (SecurityFatalError). The Dockerfile and CI both install before building, so without this file the build cannot start. |
 | `pnpm-lock.yaml` | Resolved against that override. Without it `pnpm install --frozen-lockfile` fails because the lockfile names 16.4.1. |
 | everything under `src/` | Branding, zh-CN strings, model selector fix, sanitizer UI, and the gateway `/api/*` proxy behaviour. |
+| `src/components/workspace/agui/`, `src/app/workspace/agui/`, `src/app/api/agui/run/route.ts`, `src/core/agui/` | The AG-UI console: a sidebar entry, a page at `/workspace/agui`, a same-origin SSE proxy route that injects the server-side `PACGATE_JWT_TOKEN` + `PACGATE_MATTER_ID`, and the shared stream reducer / OpenUI renderer. |
+| `tests/unit/core/agui/` | Unit tests for the AG-UI reducer, SSE parser, JSON Patch, and OpenUI evaluator. Run with the frontend suite. |
 
 `package.json` itself is **not** overridden: the override lives in
 `pnpm-workspace.yaml`, matching how upstream already carries its own two

@@ -168,12 +168,11 @@ services:
       # installer never ran.
       PACGATE_MODEL_MID: ${PACGATE_MODEL_MID:-nemotron-3.5-bolt:e4b-q8_0}
       PACGATE_MODEL_LOW: ${PACGATE_MODEL_LOW:-nemotron-3.5-bolt:e4b-q8_0}
-      # AG-UI (agent<->client streaming). Shipped ON by default so the endpoint is
-      # not a silent 404 in a release the release process produced on purpose.
-      # The route is auth-gated (MatterPrincipal) exactly like every other
-      # protected route, 404s when disabled, and is safe to switch off with
-      # PACGATE_AGUI_ENABLED=0. No client in the bundle consumes it yet; this only
-      # makes the endpoint real instead of dead code.
+      # AG-UI (agent<->client streaming). The deer-flow frontend ships an AG-UI
+      # console at /workspace/agui that proxies this route same-origin, so the
+      # endpoint has a real consumer rather than being dead code. Auth-gated
+      # (MatterPrincipal) like every other protected route; 404s when disabled.
+      # Off-switch: PACGATE_AGUI_ENABLED=0.
       PACGATE_AGUI_ENABLED: ${PACGATE_AGUI_ENABLED:-1}
       RUST_LOG: info
     # Load ALL secrets from .env so pacgate-search's default_router() can read

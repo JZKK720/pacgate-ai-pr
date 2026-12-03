@@ -11,6 +11,7 @@ use axum::{
     Json,
 };
 use futures::StreamExt;
+use pacgate_agent::AgentEvent;
 use pacgate_core::{AgentMessage, MatterId, MessageId};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -50,11 +51,30 @@ struct AgUiEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    delta: Option<String>,
+    delta: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
     #[serde(rename = "protocolVersion", skip_serializing_if = "Option::is_none")]
     protocol_version: Option<String>,
+    #[serde(rename = "stepName", skip_serializing_if = "Option::is_none")]
+    step_name: Option<String>,
+    #[serde(rename = "toolCallId", skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(rename = "toolCallName", skip_serializing_if = "Option::is_none")]
+    tool_call_name: Option<String>,
+    // AG-UI result payload. Only TOOL_CALL_RESULT sets this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+    // AG-UI CUSTOM payload: { name, value }.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<serde_json::Value>,
+    // STATE_SNAPSHOT payload. STATE_DELTA uses the shared `delta` field above,
+    // which carries a string for TEXT_MESSAGE_CONTENT and a JSON Patch array
+    // for STATE_DELTA - the field is typed as raw JSON so both fit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<serde_json::Value>,
 }
 
 fn event(kind: &str) -> AgUiEvent {
@@ -67,12 +87,62 @@ fn event(kind: &str) -> AgUiEvent {
         delta: None,
         message: None,
         protocol_version: None,
+        step_name: None,
+        tool_call_id: None,
+        tool_call_name: None,
+        result: None,
+        name: None,
+        value: None,
+        snapshot: None,
     }
 }
 
 fn sse_event(payload: &AgUiEvent) -> Result<Event, Infallible> {
     let json = serde_json::to_string(payload).unwrap_or_else(|_| "{\"type\":\"RUN_ERROR\",\"message\":\"serialization failed\"}".to_string());
     Ok(Event::default().data(json))
+}
+
+/// Escape a value for use inside a single-quoted OpenUI string literal.
+/// OpenUI has no escape hatch for a raw newline, so those are flattened.
+fn openui_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' | '\r' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Build the OpenUI source for the active matter.
+///
+/// Rendered by the deer-flow overlay (`openui-view.tsx`), which supports
+/// Card / Header / Badge / KeyValue / Text / Divider. Only components that
+/// exist there are emitted, and only from values already loaded under the
+/// matter-scoped tenant check — nothing here is invented or fetched extra.
+fn build_openui_source(matter_name: &str, description: Option<&str>, external_key: Option<&str>, matter_id: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("root = Card({}, [", openui_quote(matter_name)));
+    lines.push(format!("  Header({}),", openui_quote(&format!("Matter {matter_id}"))));
+    if let Some(key) = external_key.filter(|k| !k.trim().is_empty()) {
+        lines.push(format!("  Badge({}, tone='neutral'),", openui_quote(key)));
+    }
+    let mut rows: Vec<String> = Vec::new();
+    rows.push(format!("[{}, {}]", openui_quote("Matter ID"), openui_quote(matter_id)));
+    if let Some(desc) = description.map(str::trim).filter(|d| !d.is_empty()) {
+        rows.push(format!("[{}, {}]", openui_quote("Description"), openui_quote(desc)));
+    }
+    if let Some(key) = external_key.map(str::trim).filter(|k| !k.is_empty()) {
+        rows.push(format!("[{}, {}]", openui_quote("Reference"), openui_quote(key)));
+    }
+    lines.push(format!("  KeyValue(rows=[{}]),", rows.join(", ")));
+    lines.push("])".to_string());
+    lines.join("\n")
 }
 
 fn enabled() -> bool {
@@ -127,7 +197,7 @@ pub async fn run(
     // does not name, and the check runs before the matter is even fetched.
     principal.ensure_matter(&matter_id)?;
 
-    state
+    let matter = state
         .matter_store
         .get(&tenant_id, &matter_id)
         .await
@@ -165,6 +235,15 @@ pub async fn run(
     let run_id = input.run_id.clone();
     let protocol_version = input.protocol_version.clone();
     let agent_loop = state.agent_loop.clone();
+    // Real matter metadata, captured now so the stream task does not need to
+    // borrow `state`. No invented values: every field below comes from the
+    // matter row we already fetched under the same tenant scope.
+    let matter_snapshot = serde_json::json!({
+        "matterId": matter.id.to_string(),
+        "name": matter.name,
+        "description": matter.description,
+        "externalKey": matter.external_key,
+    });
 
     let event_stream = tokio_stream::wrappers::ReceiverStream::new({
         let (tx, rx) = tokio::sync::mpsc::channel::<AgUiEvent>(16);
@@ -175,13 +254,70 @@ pub async fn run(
             started.protocol_version = protocol_version.clone();
             let _ = tx.send(started).await;
 
+            // Real matter state, not a fixture. The frontend renders this as
+            // JSON Patch targets, so it must come from the same row the turn
+            // is scoped to.
+            let mut snapshot = event("STATE_SNAPSHOT");
+            snapshot.snapshot = Some(serde_json::json!({ "matter": matter_snapshot.clone() }));
+            let _ = tx.send(snapshot).await;
+
+            // The OpenUI panel renders this. Built from the same matter row,
+            // never from model output, so it cannot leak another tenant's data.
+            let openui_source = build_openui_source(
+                &matter_snapshot["name"].as_str().unwrap_or("Matter"),
+                matter_snapshot["description"].as_str(),
+                matter_snapshot["externalKey"].as_str(),
+                &matter_snapshot["matterId"].as_str().unwrap_or_default(),
+            );
+            let mut openui = event("CUSTOM");
+            openui.name = Some("openui".to_string());
+            openui.value = Some(serde_json::json!({ "source": openui_source }));
+            let _ = tx.send(openui).await;
+
+            // Forward tool boundaries as AG-UI TOOL_CALL_* frames. The agent
+            // loop reports name-only boundaries (no args/result payloads), so
+            // the ids here are per-run ordinals, not model-supplied call ids.
+            let tool_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let tool_tx = tx.clone();
+            let emit = move |evt: AgentEvent| {
+                let txv = tool_tx.clone();
+                match evt {
+                    AgentEvent::ToolStart { name } => {
+                        let seq = tool_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let mut frame = event("TOOL_CALL_START");
+                        frame.tool_call_id = Some(format!("tool-{seq}"));
+                        frame.tool_call_name = Some(name);
+                        let _ = txv.try_send(frame);
+                    }
+                    AgentEvent::ToolEnd { name, is_error } => {
+                        // The agent loop reports tool boundaries without the id it
+                        // assigned; TOOL_CALL_END therefore reuses the latest
+                        // started id, which is correct because calls are dispatched
+                        // sequentially within a round.
+                        let seq = tool_seq.load(std::sync::atomic::Ordering::SeqCst);
+                        let mut frame = event("TOOL_CALL_END");
+                        frame.tool_call_id = Some(format!("tool-{seq}"));
+                        frame.tool_call_name = Some(name);
+                        frame.result = Some(serde_json::json!({ "ok": !is_error }));
+                        let _ = txv.try_send(frame);
+                    }
+                    AgentEvent::RoundStart { round } => {
+                        let mut frame = event("STEP_STARTED");
+                        frame.step_name = Some(format!("round-{round}"));
+                        let _ = txv.try_send(frame);
+                    }
+                    AgentEvent::Final { .. } => {}
+                }
+            };
+
             let outcome = agent_loop
-                .run_with_router(
+                .run_with_router_and_progress(
                     &router,
                     history,
                     &user_message,
                     persona_prompt,
                     Some(&matter_id),
+                    Some(&emit),
                 )
                 .await;
 
@@ -195,7 +331,7 @@ pub async fn run(
                     if let Some(text) = result.content {
                         let mut content = event("TEXT_MESSAGE_CONTENT");
                         content.message_id = Some(message_id.clone());
-                        content.delta = Some(text);
+                        content.delta = Some(serde_json::Value::String(text));
                         let _ = tx.send(content).await;
                     }
                     let mut end = event("TEXT_MESSAGE_END");
@@ -253,6 +389,12 @@ mod tests {
             "TEXT_MESSAGE_END",
             "RUN_FINISHED",
             "RUN_ERROR",
+            "STATE_SNAPSHOT",
+            "STATE_DELTA",
+            "TOOL_CALL_START",
+            "TOOL_CALL_END",
+            "STEP_STARTED",
+            "CUSTOM",
         ] {
             let payload = event(kind);
             let json = serde_json::to_string(&payload).expect("serializes");
@@ -285,6 +427,45 @@ mod tests {
     }
 
     #[test]
+    fn openui_source_only_carries_the_matter_row() {
+        let src = build_openui_source(
+            "Matter 'X' \\n dropped",
+            Some("desc with 'quote' and \n newline"),
+            Some("REF-2026-0001"),
+            "matter-123",
+        );
+        // The DSL the console renders must parse back through the same rules.
+        assert!(src.starts_with("root = Card("));
+        assert!(src.contains("KeyValue(rows=["));
+        assert!(src.contains("Matter ID"));
+        assert!(src.contains("REF-2026-0001"));
+        // No raw newline may survive inside a quoted literal: the parser
+        // treats a newline as end-of-token, so an injected newline would let
+        // a matter name inject a second statement into the DSL.
+        for line in src.lines() {
+            let mut in_str = false;
+            let mut prev = '\0';
+            for ch in line.chars() {
+                if ch == '\'' && prev != '\\' {
+                    in_str = !in_str;
+                }
+                prev = ch;
+            }
+            assert!(!in_str, "unbalanced quote in line: {line}");
+        }
+    }
+
+    #[test]
+    fn openui_source_omits_absent_optional_fields() {
+        let src = build_openui_source("Only Name", None, None, "m-1");
+        assert!(src.contains("Only Name"));
+        assert!(src.contains("Matter ID"));
+        assert!(!src.contains("Description"));
+        assert!(!src.contains("Reference"));
+        assert!(!src.contains("Badge("));
+    }
+
+    #[test]
     fn agui_enabled_flag_is_explicit() {
         std::env::remove_var("PACGATE_AGUI_ENABLED");
         assert!(!enabled());
@@ -297,7 +478,7 @@ mod tests {
     fn cjk_event_payload_survives_serialization() {
         let mut payload = event("TEXT_MESSAGE_CONTENT");
         payload.message_id = Some("msg-1".to_string());
-        payload.delta = Some("甲方应于2026年11月30日前支付合同价款。".to_string());
+        payload.delta = Some(serde_json::Value::String("甲方应于2026年11月30日前支付合同价款。".to_string()));
         let json = serde_json::to_string(&payload).unwrap();
         assert!(json.contains("甲方应于2026年11月30日前支付合同价款"));
     }

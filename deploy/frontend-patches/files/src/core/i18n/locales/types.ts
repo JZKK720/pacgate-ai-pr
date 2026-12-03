@@ -509,6 +509,7 @@ export interface Translations {
     scheduledTasks: string;
     agentsDisabledTooltip: string;
     channels: string;
+    agui: string;
   };
   // Sidebar projects section
   projects: {
