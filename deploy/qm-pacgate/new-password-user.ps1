@@ -18,13 +18,22 @@
 # so the hash is guaranteed to be one qm accepts - a hand-rolled scrypt call would be rejected
 # with "the hash for <email> was not produced by the password helper".
 #
+# WHERE THE LINE GOES
+#
+# Not in .env. compose.qm.yaml loads the password hashes from .env.secrets via an
+# env_file with format: raw, precisely because a scrypt hash is full of \$ bytes: in a
+# plain .env they expand as variable references and the hash is silently truncated, after
+# which the auth broker refuses to start with 'AUTH_PASSWORD_USERS: the hash for <email>
+# was not produced by the password helper'. .env.secrets is gitignored and is never
+# committed or rendered into a tracked file.
+#
 # USAGE
 #   .\new-password-user.ps1 -Email a@firm.com                 # prompt for the password
 #   .\new-password-user.ps1 -Email a@firm.com -Password ...   # non-interactive (testing)
-#   .\new-password-user.ps1 -Email a@firm.com -Append         # add to the staged .env
+#   .\new-password-user.ps1 -Email a@firm.com -Append         # add to .env.secrets
 #
 # The password is never echoed, and the generated hash is a one-way scrypt digest - but it
-# still belongs in .env (gitignored), never in a tracked file.
+# still belongs in .env.secrets (gitignored), never in a tracked file.
 
 [CmdletBinding()]
 param(
@@ -33,7 +42,7 @@ param(
     [string]$Password = '',
     # Container whose image carries the hash helper.
     [string]$Container = 'qm-pacgate-core',
-    # Append the entry to the staged .env, merging with any existing AUTH_PASSWORD_USERS.
+    # Append the entry to .env.secrets, merging with any existing AUTH_PASSWORD_USERS.
     [switch]$Append,
     # Print the line only.
     [switch]$DryRun
@@ -80,18 +89,20 @@ if ($DryRun) {
 
 if (-not $Append) {
     Write-Host ''
-    Write-Host 'Add this to the deployment .env as AUTH_PASSWORD_USERS (comma-separate multiple users):' -ForegroundColor Yellow
+    Write-Host 'Add this to .env.secrets (NOT .env - compose reads hashes from there) as AUTH_PASSWORD_USERS (comma-separate multiple users):' -ForegroundColor Yellow
     Write-Host "  AUTH_PASSWORD_USERS=$out"
     exit 0
 }
 
-# Append/merge into the staged .env.
-$envPath = Join-Path $PSScriptRoot '.env'
+# Append/merge into .env.secrets (consumed by compose.qm.yaml via env_file format: raw).
+# .env.secrets sits next to compose.qm.yaml. Never .env: an scrypt hash
+# full of $ bytes would be expanded as variable references there.
+$envPath = Join-Path $PSScriptRoot '.env.secrets'
 if (-not (Test-Path $envPath)) {
     # Fall back to the staged client-bundle copy, which is where the live stack keeps it.
-    $envPath = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'client-bundle/qm-pacgate/.env'
+    $envPath = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'client-bundle/qm-pacgate/.env.secrets'
 }
-if (-not (Test-Path $envPath)) { Fail "no .env found to append to (looked in the deploy dir and client-bundle)" }
+if (-not (Test-Path $envPath)) { Fail "no .env.secrets found (looked in the deploy dir and client-bundle)" }
 
 Copy-Item $envPath "$envPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" -Force
 $txt = Get-Content $envPath -Raw

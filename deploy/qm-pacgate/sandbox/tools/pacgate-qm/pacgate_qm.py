@@ -70,11 +70,10 @@ def load_config(environ: dict[str, str] | None = None) -> RuntimeConfig:
         email=email,
         password=password,
         openviking_url=(env.get("OPENVIKING_URL", "").strip() or None),
-        # OpenViking's /mcp endpoint authenticates against the ROOT key, not the
-        # application key. Prefer OPENVIKING_ROOT_API_KEY (the key the
-        # deer-flow-extensions-config.json sends as X-API-Key); fall back to the
-        # legacy OPENVIKING_API_KEY for backward compatibility with older sandbox
-        # envs. Using the app key against /mcp returns 401 "Invalid API Key".
+        # OpenViking 0.5.x /mcp refuses the ROOT key on every tenant-scoped data
+        # API (HTTP 403). compose.qm.yaml therefore feeds the SERVICE key into
+        # FLY_RESIDENT_ENV_OPENVIKING_ROOT_API_KEY. The fallback to the legacy
+        # application key is kept for older envs; it is NOT a data-plane key either.
         openviking_api_key=(
             env.get("OPENVIKING_ROOT_API_KEY", "").strip()
             or env.get("OPENVIKING_API_KEY", "").strip()

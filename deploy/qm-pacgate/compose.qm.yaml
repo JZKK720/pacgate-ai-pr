@@ -69,6 +69,10 @@ services:
     env_file:
       - path: .env.secrets
         required: false
+        # Raw format is required: the scrypt hash in AUTH_PASSWORD_USERS contains
+        # $ signs, and compose would interpolate them as variable references,
+        # truncating the hash so the auth broker refuses to start.
+        format: raw
     depends_on:
       - pg
     # ISOLATION, AND WHY THIS SYSCTL IS MANDATORY.
