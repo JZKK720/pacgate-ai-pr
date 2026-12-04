@@ -495,7 +495,10 @@ jobs:
         run: |
           git clone --depth 1 --branch v2.2.0 --filter=blob:none --sparse \
             https://github.com/bytedance/deer-flow.git deploy/deer-flow-src
-          git -C deploy/deer-flow-src sparse-checkout set frontend
+          # contracts/ + examples/ + skills/ are test fixtures for the frontend
+          # unit suite (tests/core/messages/*, tests/components/*); without them those
+          # tests error out with ENOENT in CI.
+          git -C deploy/deer-flow-src sparse-checkout set frontend contracts examples skills
 
       # Apply the PacGate frontend source overrides (branded UI, zh-CN strings,
       # thread hooks). build-frontend.ps1 does this locally; CI must do the
@@ -510,6 +513,28 @@ jobs:
             echo "ERROR: deploy/frontend-patches/files missing from checkout" && exit 1
           fi
           cp -rv deploy/frontend-patches/files/. deploy/deer-flow-src/frontend/
+
+      # Run the overlay's unit suite BEFORE publishing, so a red gate blocks the
+      # release instead of shipping an image nobody tested. Only the overlay-
+      # owned tests run here: the upstream suite has pre-existing failures on
+      # happy-dom localStorage (see BUILD-OVERLAY.md) and we do not want to gate
+      # releases on upstream's baseline. pnpm install --frozen-lockfile proves
+      # package.json and pnpm-lock.yaml agree, which is the other CI contract.
+      - name: Install frontend dependencies (overlay lockfile)
+        working-directory: deploy/deer-flow-src/frontend
+        run: |
+          corepack enable
+          corepack install -g pnpm@10.26.2
+          pnpm install --frozen-lockfile
+
+      - name: Unit-test PacGate overlay
+        working-directory: deploy/deer-flow-src/frontend
+        run: |
+          pnpm exec rstest run \
+            tests/unit/core/agui \
+            tests/unit/core/streamdown \
+            tests/unit/core/models/reasoning.test.ts \
+            tests/unit/app/api
 
       - name: Build & push deer-flow-frontend-pacgate
         uses: docker/build-push-action@v6

@@ -123,7 +123,9 @@ services:
       # AG-UI (agent<->client streaming). On by default. The deer-flow frontend
       # ships an AG-UI console at /workspace/agui that proxies this route
       # same-origin via a server-side route (the browser never sees a scoped
-      # token). Auth-gated like every protected route; 404s when disabled.
+      # token). Auth-gated at BOTH layers: the Next.js route requires a
+      # deer-flow session (401 without one) and pacgate-api requires a scoped
+      # service token with matter scope. 404s when disabled.
       # Off-switch: PACGATE_AGUI_ENABLED=0.
       PACGATE_AGUI_ENABLED: ${PACGATE_AGUI_ENABLED:-1}
       RUST_LOG: info

@@ -299,6 +299,42 @@ else {
     }
 }
 
+# ── Lane 1a: frontend service token freshness ─────────────────────────────
+# The deer-flow frontend proxies /api/agui/run and /api/pacgate/* to pacgate-api
+# with the service token in the frontend container env. That token EXPIRES after
+# 8h (pacgate-api pins ServiceToken TTL). When it does, the AG-UI console and the
+# sanitizer review panel fail with 401/503 while deer-flow itself keeps working,
+# which is exactly the failure operators cannot see from outside the container.
+# This lane decodes the token AS CONFIGURED IN THE CONTAINER and reports how much
+# life it has left. It never prints the token.
+Lane 'frontend AG-UI token freshness'
+$svcToken = (docker exec deer-flow-frontend sh -lc 'echo -n "$PACGATE_JWT_TOKEN"' 2>&1 | Out-String).Trim()
+if (-not $svcToken) {
+    Skip 'no PACGATE_JWT_TOKEN in the deer-flow-frontend container (AG-UI console disabled)'
+}
+else {
+    $parts = $svcToken -split '\.'
+    $claims = $null
+    if ($parts.Count -eq 3) {
+        $pad = $parts[1].Replace('-', '+').Replace('_', '/')
+        while ($pad.Length % 4) { $pad += '=' }
+        try { $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pad)) | ConvertFrom-Json } catch { }
+    }
+    if (-not $claims -or -not $claims.exp) { Bad 'PACGATE_JWT_TOKEN in the frontend container is not a decodable JWT with an exp claim'
+    } else {
+        $ttl = [int]([DateTimeOffset]::FromUnixTimeSeconds([long]$claims.exp) - [DateTimeOffset]::UtcNow).TotalMinutes
+        if ($ttl -le 0) {
+            Bad "PACGATE_JWT_TOKEN in the deer-flow-frontend container EXPIRED $([math]::Abs($ttl)) minute(s) ago - the AG-UI console and /api/pacgate proxy are 401/503 right now. Mint a fresh service token (see deploy/client-bundle/.env.example) and recreate deer-flow-frontend."
+        } elseif ($ttl -le 60) {
+            Skip "PACGATE_JWT_TOKEN expires in $ttl minute(s) - re-mint before the next restart or clients lose the AG-UI console"
+        } else {
+            Ok "PACGATE_JWT_TOKEN valid for $ttl more minute(s) (subject $($claims.sub))"
+        }
+        $mt = $claims.matter_ids
+        if ($mt -and @($mt).Count -ge 1) { Ok "frontend token is matter-scoped ($(@($mt) -join ', '))" }
+        else { Bad 'frontend token carries no matter_ids - it is broader than the AG-UI use requires' }
+    }
+}
 # ── Lane 1b: AG-UI (the 0.3.8 addition) ────────────────────────────────────
 # The route was added in 0.3.7 but shipped OFF (PACGATE_AGUI_ENABLED unset), so a
 # client would get 404 and read it as "not deployed". This lane proves the
