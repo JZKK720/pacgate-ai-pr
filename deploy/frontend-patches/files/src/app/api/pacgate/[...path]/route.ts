@@ -1,5 +1,7 @@
 import type { NextRequest } from "next/server";
 
+import { getServerSideUser } from "@/core/auth/server";
+
 // Pacgate: proxy to the pacgate-api metadata spine (plan 020 sanitize
 // endpoints). Mirrors src/app/api/memory/[...path]/route.ts. The upstream
 // memory proxy talks to deer-flow; this one talks to pacgate-api, which is a
@@ -17,9 +19,12 @@ async function proxyRequest(request: NextRequest, pathname: string) {
   headers.delete("host");
   headers.delete("connection");
   headers.delete("content-length");
-  // The deer-flow session cookie authenticates deer-flow, not pacgate-api.
-  // The review panel's reads are service-to-service on the compose network,
-  // authenticated by the pacgate service JWT the compose env already holds.
+  // The session cookie authenticates deer-flow, not pacgate-api. The reads
+  // are service-to-service on the compose network, authenticated by the
+  // pacgate service JWT the compose env already holds. The session is
+  // checked before this point: the proxy carries a deployment-wide bearer,
+  // so without the check anyone who can reach the frontend port reads
+  // matter-scoped metadata with no login.
   headers.delete("cookie");
   if (PACGATE_JWT) {
     headers.set("Authorization", `Bearer ${PACGATE_JWT}`);
@@ -42,5 +47,16 @@ export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ path: string[] }> },
 ) {
+  const auth = await getServerSideUser();
+  if (auth.tag !== "authenticated") {
+    return jsonError(401, "authentication required");
+  }
   return proxyRequest(request, `/api/${(await params).path.join("/")}`);
+}
+
+function jsonError(status: number, message: string) {
+  return new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
 }

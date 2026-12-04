@@ -1,5 +1,7 @@
 import type { NextRequest } from "next/server";
 
+import { getServerSideUser } from "@/core/auth/server";
+
 // Pacgate AG-UI proxy. The browser never holds a pacgate credential; the
 // Next.js server attaches the service token that the compose bundle already
 // injects as PACGATE_JWT_TOKEN. The matter this deployment serves is fixed
@@ -10,6 +12,12 @@ import type { NextRequest } from "next/server";
 // the browser consumes them incrementally. Buffering the whole body and
 // returning it at once (the pattern used by /api/pacgate/[...path]) would
 // collapse the stream into a single chunk and defeat AG-UI.
+//
+// The session check is NOT optional. This route spends model tokens and can
+// invoke tools against the deployment's matter, and Next.js route handlers
+// take precedence over the /workspace layout that gates the page - without
+// this, an unauthenticated caller who can reach the frontend port gets the
+// matter's identity and a free run. The page gate is not a substitute.
 
 const PACGATE_BASE_URL =
   process.env.PACGATE_API_URL ?? "http://pacgate-api:8080";
@@ -21,6 +29,11 @@ function upstreamUrl() {
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await getServerSideUser();
+  if (auth.tag !== "authenticated") {
+    return jsonError(401, "authentication required");
+  }
+
   if (!PACGATE_JWT) {
     return jsonError(
       503,
