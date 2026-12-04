@@ -1,0 +1,36 @@
+name: ghcr retention
+
+# Keeps the newest 3 build stacks per package and prunes the rest.
+# Runs with this repository's own GITHUB_TOKEN (package admin for its own
+# packages) — no PAT required. Dry run weekly; pass delete=true to prune.
+
+on:
+  schedule:
+    - cron: '0 5 * * 0'
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: 'Actually delete superseded versions'
+        type: boolean
+        default: false
+      keep-waves:
+        description: 'build stacks to keep'
+        type: string
+        default: '3'
+      grace-hours:
+        description: 'never touch versions newer than N hours'
+        type: string
+        default: '6'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  pruner:
+    uses: JZKK720/ghcr-retention/.github/workflows/reusable-prune.yml@main
+    with:
+      packages: pacgate-api,deer-flow-pacgate,pacgate-mcp,deer-flow-frontend-pacgate,ocr-service,laya-serve,openviking-postgres,qm-pacgate-sandbox-local
+      keep-waves: ${{ inputs.keep-waves || '3' }}
+      grace-hours: ${{ inputs.grace-hours || '6' }}
+      delete: ${{ inputs.delete || false }}
