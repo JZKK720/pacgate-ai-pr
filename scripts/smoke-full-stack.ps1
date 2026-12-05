@@ -84,7 +84,7 @@ if (-not $expectedVersion) {
     Write-Host '  exit 2 - could not derive the expected version from pacgate-ai/Cargo.toml' -ForegroundColor Yellow
     exit 2
 }
-Write-Host "=== FULL STACK SMOKE — $expectedVersion ===" -ForegroundColor White
+Write-Host "=== FULL STACK SMOKE - $expectedVersion ===" -ForegroundColor White
 
 # Preflight: if the stack is not running, this is CANNOT-CHECK (exit 2), not a
 # failure. Without this, every lane would report FAIL on a clean machine and the
@@ -300,17 +300,17 @@ else {
 }
 
 # ── Lane 1a: frontend service token freshness ─────────────────────────────
-# The deer-flow frontend proxies /api/agui/run and /api/pacgate/* to pacgate-api
-# with the service token in the frontend container env. That token EXPIRES after
-# 8h (pacgate-api pins ServiceToken TTL). When it does, the AG-UI console and the
-# sanitizer review panel fail with 401/503 while deer-flow itself keeps working,
-# which is exactly the failure operators cannot see from outside the container.
-# This lane decodes the token AS CONFIGURED IN THE CONTAINER and reports how much
-# life it has left. It never prints the token.
-Lane 'frontend AG-UI token freshness'
+# The deer-flow frontend proxies /api/pacgate/* to pacgate-api with the service
+# token in the frontend container env. That token EXPIRES after 8h (pacgate-api
+# pins ServiceToken TTL). When it does, the sanitizer review panel fails with
+# 401/503 while deer-flow itself keeps working, which is exactly the failure
+# operators cannot see from outside the container. This lane decodes the token
+# AS CONFIGURED IN THE CONTAINER and reports how much life it has left.
+# It never prints the token.
+Lane 'frontend service-token freshness'
 $svcToken = (docker exec deer-flow-frontend sh -lc 'echo -n "$PACGATE_JWT_TOKEN"' 2>&1 | Out-String).Trim()
 if (-not $svcToken) {
-    Skip 'no PACGATE_JWT_TOKEN in the deer-flow-frontend container (AG-UI console disabled)'
+    Skip 'no PACGATE_JWT_TOKEN in the deer-flow-frontend container (the /api/pacgate proxy and sanitizer review panel need it)'
 }
 else {
     $parts = $svcToken -split '\.'
@@ -324,23 +324,23 @@ else {
     } else {
         $ttl = [int]([DateTimeOffset]::FromUnixTimeSeconds([long]$claims.exp) - [DateTimeOffset]::UtcNow).TotalMinutes
         if ($ttl -le 0) {
-            Bad "PACGATE_JWT_TOKEN in the deer-flow-frontend container EXPIRED $([math]::Abs($ttl)) minute(s) ago - the AG-UI console and /api/pacgate proxy are 401/503 right now. Mint a fresh service token (see deploy/client-bundle/.env.example) and recreate deer-flow-frontend."
+            Bad "PACGATE_JWT_TOKEN in the deer-flow-frontend container EXPIRED $([math]::Abs($ttl)) minute(s) ago - the /api/pacgate proxy and sanitizer review panel are 401/503 right now. Mint a fresh service token (see deploy/client-bundle/.env.example) and recreate deer-flow-frontend."
         } elseif ($ttl -le 60) {
-            Skip "PACGATE_JWT_TOKEN expires in $ttl minute(s) - re-mint before the next restart or clients lose the AG-UI console"
+            Skip "PACGATE_JWT_TOKEN expires in $ttl minute(s) - re-mint before the next restart or clients lose the /api/pacgate proxy and the review panel"
         } else {
             Ok "PACGATE_JWT_TOKEN valid for $ttl more minute(s) (subject $($claims.sub))"
         }
         $mt = $claims.matter_ids
         if ($mt -and @($mt).Count -ge 1) { Ok "frontend token is matter-scoped ($(@($mt) -join ', '))" }
-        else { Bad 'frontend token carries no matter_ids - it is broader than the AG-UI use requires' }
+        else { Bad 'frontend token carries no matter_ids - it is broader than the /api/pacgate proxy and review panel require' }
     }
 }
-# ── Lane 1b: AG-UI (the 0.3.8 addition) ────────────────────────────────────
-# The route was added in 0.3.7 but shipped OFF (PACGATE_AGUI_ENABLED unset), so a
-# client would get 404 and read it as "not deployed". This lane proves the
-# OPPOSITE: that the bundle actually serves the route. SKIP rather than FAIL when
-# the flag is off, because an operator may legitimately disable it; FAIL only when
-# it is on and the stream is broken.
+# ── Lane 1b: AG-UI (optional; off by default since 0.3.11) ──────────────────
+# No first-party client consumes /api/agui/run anymore: the deer-flow chat
+# renders OpenUI cards from ```openui fences in the model's reply. The route
+# remains for integrators that speak AG-UI. Default off (PACGATE_AGUI_ENABLED=0),
+# so this lane SKIPS by default; SKIP is not a failure. When an operator turns it
+# on, this lane proves the route actually serves a stream rather than 404/401.
 Lane 'pacgate-api AG-UI'
 $aguiOn = (docker exec pacgate-api sh -lc 'echo $PACGATE_AGUI_ENABLED' 2>&1 | Out-String).Trim().ToLower()
 if ($aguiOn -notin @('1', 'true', 'yes')) {

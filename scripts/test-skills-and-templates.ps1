@@ -296,12 +296,30 @@ else {
             $badSeed++
             continue
         }
-        # See scripts/test-skill-evolution.ps1 E5: a partial allowed-tools list is
-        # a union that amputates the tool surface for EVERY skill.
-        if ($fm -match '(?m)^allowed-tools:') {
-            Write-Fail "deer-flow skill '$($s.Name)' declares allowed-tools - allowed_tools is a UNION, so a partial list silently removes tools from every skill's surface"
-            $badSeed++
-            continue
+        # deer-flow 2.2.0: `allowed-tools` is non-enforced compatibility metadata.
+        # It does not filter the tool surface, so a partial list is not dangerous.
+        # What IS dangerous is an unparseable value: parse_allowed_tools raises,
+        # the loader logs one line and drops the skill from the registry.
+        $at = [regex]::Match($fm, '(?m)^allowed-tools:[ \t]*(.+)$')
+        if ($at.Success) {
+            $raw = $at.Groups[1].Value.Trim()
+            $openParen = ([regex]::Matches($raw, '\(')).Count
+            $closeParen = ([regex]::Matches($raw, '\)')).Count
+            $single = ([regex]::Matches($raw, "'")).Count
+            $double = ([regex]::Matches($raw, '"')).Count
+            $bad = ($openParen -ne $closeParen) -or (($single % 2) -ne 0) -or (($double % 2) -ne 0)
+            if ($raw.StartsWith('[')) {
+                if ($raw -notmatch '^\[.*\]$') { $bad = $true }
+                else {
+                    $inner = $raw.Substring(1, $raw.Length - 2)
+                    if ($inner -match '(^|,)\s*,' -or $inner -match ',\s*$') { $bad = $true }
+                }
+            }
+            if ($bad) {
+                Write-Fail "deer-flow skill '$($s.Name)' declares allowed-tools with unbalanced brackets/quotes or an empty entry - the loader drops the skill from the registry with only a log line"
+                $badSeed++
+                continue
+            }
         }
     }
     if ($badSeed -eq 0) {

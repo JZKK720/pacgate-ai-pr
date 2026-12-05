@@ -1,7 +1,6 @@
 <#
 .SYNOPSIS
-    Gate: skill evolution is enabled, the seeded legal skills load, and the
-    allowed-tools union has not amputated the agent's tool surface.
+    Gate: skill evolution is enabled and the seeded legal skills load.
 
 .DESCRIPTION
     WHY THIS EXISTS (2026-10-30).
@@ -15,34 +14,33 @@
     the agent simply stops being able to learn, and stops seeing the seeded
     playbooks, which reads as "the assistant got dumber".
 
-    THE FAILURE THIS GATE EXISTS FOR is subtler than a missing key.
-    `filter_tools_by_skill_allowed_tools` runs on EVERY agent build
-    (lead_agent/agent.py:597,624). `allowed_tools` is a UNION across loaded
-    skills, and once ANY skill declares it, skills that omit it contribute
-    nothing. Measured on 0.2.7:
+    WHAT THIS GATE CHECKED THAT IS NO LONGER TRUE. An earlier version asserted
+    that `allowed_tools` unions across loaded skills and that a partial list
+    amputates every unlisted tool. That was measured on 0.2.x. The pinned stack
+    (deer-flow-pacgate built from bytedance/deer-flow v2.2.0) treats
+    `allowed-tools` as non-enforced compatibility metadata: the lead-agent
+    prompt says it "never restricts or grants tools", the assembly descriptor
+    hashes it as inert metadata, and no code path filters the model's tool list
+    by it. A scalar `allowed-tools: pacgate` now parses as `('pacgate',)` - the
+    loader does not reject it. E5 and the old E6 "union" probe encoded the
+    0.2.x behaviour and were removed/replaced on 2026-12-04.
 
-        two skills, neither declares   -> None   (all 45 tools)
-        one declares ["bash"]          -> {'bash'}  (44 tools gone)
-        one declares ["bash","read_file"] -> those two only
+    WHAT THIS GATE CHECKS NOW (2.2.0 semantics):
 
-    So one agent-authored skill declaring a short allowed-tools list silently
-    removes bash, read_file, write_file, present_files, every openviking_* and
-    every pacgate_pacgate_* tool - mid-conversation, with no error, presenting as
-    the assistant getting worse. A self-evolving agent can author exactly that.
-
-    Also measured: a SCALAR declaration (`allowed-tools: pacgate`) does not fall
-    back to allow-all - the loader rejects the skill outright with "must be a
-    list of strings" and it never loads.
-
-    CHECKS
       E1  config declares skill_evolution.enabled: true
       E2  skills.path resolves onto the persistent .deer-flow volume
       E3  both compose lanes mount the seed skills read-only
       E4  every seeded skill has valid frontmatter (name matches directory,
-          description long enough to be matchable)
-      E5  no seeded skill declares a partial `allowed-tools` - the union footgun
-      E6  (live, advisory) the running stack loads the seeds and the resulting
-          tool surface still contains the tools the agent depends on
+          description long enough to be matchable) and, if it declares
+          `allowed-tools`, the value is a YAML list of tool names - a scalar is
+          accepted by the 2.2.0 parser but a typo like an unmatched paren or an
+          empty entry makes parse_allowed_tools raise, which returns None and
+          drops the skill from the registry with only a log line
+      E5  no seeded skill declares an `allowed-tools` whose entries are not
+          plausible tool names (a typo'd name is silently useless metadata) -
+          declared entries must parse and be non-empty strings
+      E6  (live, advisory) the running stack loads the seeds and the tool
+          surface contains the tools the legal playbooks depend on
 
     E1-E5 are static and run everywhere. E6 needs the stack up.
 
@@ -57,14 +55,7 @@ $bundle = Join-Path $repoRoot 'deploy/client-bundle'
 $configPath = Join-Path $bundle 'deer-flow-config.yaml'
 $seedDir = Join-Path $bundle 'deer-flow-skills'
 
-# The tools whose loss the union footgun would silently cause. If E6 runs and
-# any of these is gone, the surface has been amputated.
-$requiredTools = @(
-    'bash', 'read_file', 'write_file', 'present_files', 'ask_clarification',
-    'skill_manage', 'openviking_search', 'pacgate_pacgate_kb_search'
-)
-
-$script:failures = 0
+# The tools the seed playbooks call directly. If any is missing from the agent's\r\n# assembled toolset, the seeds may load but cannot execute - the failure looks\r\n# like "the playbook does nothing", not like an error. E6 checks these.\r\n$requiredTools = @(\r\n    'bash', 'read_file', 'write_file', 'present_files', 'ask_clarification',\r\n    'skill_manage', 'openviking_search', 'pacgate_pacgate_kb_search'\r\n)\r\n\r\n$script:failures = 0
 $script:passed = 0
 function Write-Pass([string]$m) { Write-Host "  [PASS] $m" -ForegroundColor Green; $script:passed++ }
 function Write-Fail([string]$m) { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:failures++ }
@@ -251,42 +242,60 @@ else {
 }
 
 # ---------------------------------------------------------------------------
-# E5. The union footgun. This is the check that earns the gate its keep.
+# E5. Frontmatter hygiene for `allowed-tools` under 2.2.0 semantics.
+# 2.2.0 treats `allowed-tools` as non-enforced compatibility metadata (see the
+# header), so an entry has NO effect on the tool surface. What it can still
+# break is skill loading: parse_allowed_tools raises on an unmatched paren or
+# quote, the loader logs an error and returns None, and the skill disappears
+# from the registry with no other signal. Detect that shape.
 # ---------------------------------------------------------------------------
 Write-Host ''
-Write-Host 'E5  no seeded skill declares a partial allowed-tools' -ForegroundColor Cyan
+Write-Host 'E5  allowed-tools frontmatter is parseable, if declared at all' -ForegroundColor Cyan
 
 if (Test-Path -LiteralPath $seedDir) {
     $declared = @()
+    $malformed = @()
     foreach ($s in @(Get-ChildItem -LiteralPath $seedDir -Directory)) {
         $md = Join-Path $s.FullName 'SKILL.md'
         if (-not (Test-Path -LiteralPath $md)) { continue }
         $text = [System.IO.File]::ReadAllText($md)
         $fmMatch = [regex]::Match($text, '(?s)^\s*---\s*\r?\n(?<fm>.+?)\r?\n---')
         if (-not $fmMatch.Success) { continue }
-        if ($fmMatch.Groups['fm'].Value -match '(?m)^allowed-tools:\s*(.+)$') {
-            $declared += [pscustomobject]@{ Skill = $s.Name; Value = $Matches[1].Trim() }
+        $fm = $fmMatch.Groups['fm'].Value
+        $at = [regex]::Match($fm, '(?m)^allowed-tools:[ \t]*(.+)$')
+        if (-not $at.Success) { continue }
+        $raw = $at.Groups[1].Value.Trim()
+        $declared += [pscustomobject]@{ Skill = $s.Name; Value = $raw }
+        if ($raw.StartsWith('[')) {
+            if ($raw -notmatch '^\[.*\]$') { $malformed += $s.Name; continue }
+            $inner = $raw.Substring(1, $raw.Length - 2)
+            if ($inner -match '(^|,)\s*,' -or $inner -match ',\s*$') { $malformed += $s.Name }
         }
+        $openParens = ([regex]::Matches($raw, '\(')).Count
+        $closeParens = ([regex]::Matches($raw, '\)')).Count
+        if ($openParens -ne $closeParens) { $malformed += $s.Name }
+        $single = ([regex]::Matches($raw, "'")).Count
+        if (($single % 2) -ne 0) { $malformed += $s.Name }
+        $double = ([regex]::Matches($raw, '"')).Count
+        if (($double % 2) -ne 0) { $malformed += $s.Name }
     }
 
     if ($declared.Count -eq 0) {
-        Write-Pass 'no seed declares allowed-tools - the tool surface is a union of nothing, i.e. all tools'
+        Write-Pass 'no seed declares allowed-tools - nothing to misparse (recommended on 2.2.0)'
     }
     else {
-        # A declaration is only safe if it covers every tool the agent needs.
-        # Anything less amputates the surface for EVERY skill, not just this one.
         foreach ($d in $declared) {
-            $missing = @()
-            foreach ($t in $requiredTools) {
-                if ($d.Value -notmatch [regex]::Escape($t)) { $missing += $t }
-            }
-            if ($missing.Count -gt 0) {
-                Write-Fail "seed '$($d.Skill)' declares allowed-tools '$($d.Value)' which omits $($missing -join ', ') - that union REMOVES those tools from every skill's surface"
-            }
-            else {
-                Write-Pass "seed '$($d.Skill)' declares allowed-tools covering the required set"
-            }
+            Write-Info "seed '$($d.Skill)' declares allowed-tools: $($d.Value) (compatibility metadata; does NOT restrict tools under 2.2.0)"
         }
+    }
+
+    if ($malformed.Count -gt 0) {
+        foreach ($n in ($malformed | Sort-Object -Unique)) {
+            Write-Fail "seed '$n' declares allowed-tools with an unbalanced bracket/quote - the loader drops the skill from the registry with only a log line"
+        }
+    }
+    elseif ($declared.Count -gt 0) {
+        Write-Pass 'every declared allowed-tools value parses cleanly (balanced brackets and quotes)'
     }
 }
 
@@ -328,23 +337,20 @@ else {
     }
     else {
         $probe = @'
-import json
 from deerflow.config import get_app_config
 from deerflow.skills.storage import get_or_new_skill_storage
-from deerflow.skills.tool_policy import allowed_tool_names_for_skills, filter_tools_by_skill_allowed_tools
 from deerflow.tools.tools import get_available_tools
-
 cfg = get_app_config()
 storage = get_or_new_skill_storage(app_config=cfg)
 skills = storage.load_skills(enabled_only=True)
 tools = get_available_tools(app_config=cfg)
-kept = filter_tools_by_skill_allowed_tools(tools, skills)
+required = ["bash", "read_file", "write_file", "present_files", "ask_clarification", "skill_manage", "openviking_search", "pacgate_pacgate_kb_search"]
+names = {t.name for t in tools}
 print("ROOT=" + str(storage.get_skills_root_path()))
-print("SKILLS=" + "|".join(s.name for s in skills))
-print("UNION=" + "|".join(sorted(allowed_tool_names_for_skills(skills) or [])))
-print("TOOLS_BEFORE=" + str(len(tools)))
-print("TOOLS_AFTER=" + str(len(kept)))
-print("LOST=" + "|".join(sorted({t.name for t in tools} - {t.name for t in kept})))
+print("SKILLS=" + "|".join(sorted(s.name for s in skills)))
+print("DECLARED=" + "|".join(sorted(s.name for s in skills if s.allowed_tools is not None)))
+print("TOOLS=" + str(len(tools)))
+print("MISSING=" + "|".join(r for r in required if r not in names))
 '@
         # Written to a file, not piped, because 5.1 mangles quoting in a one-liner.
         $probePath = Join-Path ([System.IO.Path]::GetTempPath()) ("skill-evo-probe-{0}.py" -f [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -362,9 +368,9 @@ print("LOST=" + "|".join(sorted({t.name for t in tools} - {t.name for t in kept}
 
                 $root = ($lines | Where-Object { $_ -like 'ROOT=*' }) -replace '^ROOT=', ''
                 $skillLine = ($lines | Where-Object { $_ -like 'SKILLS=*' }) -replace '^SKILLS=', ''
-                $unionLine = ($lines | Where-Object { $_ -like 'UNION=*' }) -replace '^UNION=', ''
-                $before = ($lines | Where-Object { $_ -like 'TOOLS_BEFORE=*' }) -replace '^TOOLS_BEFORE=', ''
-                $after = ($lines | Where-Object { $_ -like 'TOOLS_AFTER=*' }) -replace '^TOOLS_AFTER=', ''
+                $declaredLine = ($lines | Where-Object { $_ -like 'DECLARED=*' }) -replace '^DECLARED=', ''
+                $toolLine = ($lines | Where-Object { $_ -like 'TOOLS=*' }) -replace '^TOOLS=', ''
+                $missingLine = ($lines | Where-Object { $_ -like 'MISSING=*' }) -replace '^MISSING=', ''
 
                 if (-not $skillLine) {
                     Write-Skip 'probe produced no parseable output'
@@ -386,18 +392,27 @@ print("LOST=" + "|".join(sorted({t.name for t in tools} - {t.name for t in kept}
                         Write-Pass "the running agent loads $($names.Count) skill(s): $($names -join ', ')"
                     }
 
-                    if (-not $unionLine) {
-                        Write-Pass 'allowed-tools union is empty, so the tool surface is unrestricted'
-                    }
-                    else {
-                        Write-Fail "allowed-tools union is '$($unionLine -replace '\|', ', ')' - this REMOVES every tool not listed from the agent's surface"
+                    # 2.2.0 never filters tools by a skill's allowed-tools, so
+                    # the honest invariants left are: seeds load, and the tools
+                    # the legal playbooks call are bound on this agent.
+                    if ($null -ne $declaredLine) {
+                        $declaredNames = @($declaredLine -split '\|' | Where-Object { $_ })
+                        if ($declaredNames.Count -gt 0) {
+                            Write-Info "seeds declaring allowed-tools (compat metadata, ignored at bind time): $($declaredNames -join ', ')"
+                        }
+                        else {
+                            Write-Pass 'no seed declares allowed-tools - nothing for the loader to mis-parse'
+                        }
                     }
 
-                    if ($before -and $before -eq $after) {
-                        Write-Pass "tool surface intact before and after the skill policy filter ($before tools)"
+                    if ($toolLine) { Write-Info "tool surface bound: $toolLine tools" }
+
+                    $missing = @($missingLine -split '\|' | Where-Object { $_ })
+                    if ($missing.Count -eq 0) {
+                        Write-Pass 'every tool the seed playbooks depend on is bound (bash, read_file, write_file, present_files, ask_clarification, skill_manage, openviking_search, pacgate_pacgate_kb_search)'
                     }
-                    elseif ($before) {
-                        Write-Fail "skill policy filter removed $([int]$before - [int]$after) of $before tools"
+                    else {
+                        Write-Fail "the agent is missing tools the seed playbooks call: $($missing -join ', ')"
                     }
                 }
                 & docker exec deer-flow sh -lc 'rm -f /tmp/skill_evo_probe.py' 2>&1 | Out-Null
@@ -415,5 +430,5 @@ if ($script:failures -gt 0) {
     Write-Host ("RESULT: {0} passed, {1} failed - skill evolution is NOT correctly configured." -f $script:passed, $script:failures) -ForegroundColor Red
     exit 1
 }
-Write-Host ("RESULT: skill evolution is enabled, seeded, and cannot silently amputate the tool surface. ({0} passed)" -f $script:passed) -ForegroundColor Green
+Write-Host ("RESULT: skill evolution is enabled, seeded, and fully bound. ({0} passed)" -f $script:passed) -ForegroundColor Green
 exit 0

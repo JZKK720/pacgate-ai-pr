@@ -1229,18 +1229,19 @@ $gates += 'scripts/test-skills-and-templates.ps1'
 # on a volume. Turning it on is two keys and one path, and a future edit could
 # silently revert any of them.
 #
-# The subtle half is the one worth a gate. `allowed_tools` is a UNION across
-# loaded skills, and once ANY skill declares it, skills that omit it contribute
-# nothing (measured: one declaring ["bash"] collapses 45 tools to 1). A
-# self-evolving agent can author exactly that, so this checks the union cannot
-# amputate the surface, not just that the flag is on.
+# The second half is the one worth a gate. On the 0.2.x stack a skill's
+# `allowed_tools` was unioned across loaded skills and could amputate the tool
+# surface; 2.2.0 made it non-enforced compatibility metadata. What still breaks
+# silently in 2.2.0 is a seed whose `allowed-tools` fails to parse - the loader
+# drops the skill with a single log line and the agent ships without a playbook
+# the firm relies on. This asserts the seeds load and the playbooks' tools bind.
 #
 # E1 skill_evolution.enabled is true                (else skill_manage is unbound)
 # E2 skills.path is on the persistent .deer-flow volume
 # E3 both compose lanes mount the seed corpus read-only
 # E4 every seed's name matches its directory and has a matchable description
-# E5 no seed declares a partial allowed-tools
-# E6 live: the running stack loads the seeds with the surface intact
+# E5 any declared allowed-tools parses (a parse failure silently drops the skill)
+# E6 live: the running stack loads the seeds and the playbooks' tools are bound
 $gates += 'scripts/test-skill-evolution.ps1'
 
 # LAYA DECISION ENGINE, registered 2026-11-29.

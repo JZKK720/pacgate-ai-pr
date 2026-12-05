@@ -512,6 +512,14 @@ jobs:
           if [ ! -d deploy/frontend-patches/files ]; then
             echo "ERROR: deploy/frontend-patches/files missing from checkout" && exit 1
           fi
+          # Delete paths the overlay used to ship (deploy/frontend-patches/removed.txt)
+          # so a removed overlay file cannot survive in the image.
+          if [ -f deploy/frontend-patches/removed.txt ]; then
+            while IFS= read -r rel || [ -n "$rel" ]; do
+              case "$rel" in ''|\#*) continue ;; esac
+              rm -rf "deploy/deer-flow-src/frontend/$rel"
+            done < deploy/frontend-patches/removed.txt
+          fi
           cp -rv deploy/frontend-patches/files/. deploy/deer-flow-src/frontend/
 
       # Run the overlay's unit suite BEFORE publishing, so a red gate blocks the
@@ -531,10 +539,10 @@ jobs:
         working-directory: deploy/deer-flow-src/frontend
         run: |
           pnpm exec rstest run \
-            tests/unit/core/agui \
             tests/unit/core/streamdown \
             tests/unit/core/models/reasoning.test.ts \
-            tests/unit/app/api
+            tests/unit/core/openui \
+            tests/unit/components/workspace/openui-fence.dom.test.tsx
 
       - name: Build & push deer-flow-frontend-pacgate
         uses: docker/build-push-action@v6
