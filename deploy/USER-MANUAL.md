@@ -147,13 +147,17 @@ To see it: ask the assistant **"Show me this matter's workspace."** To retrieve 
 
 ### Research skills available
 
-The research workspace ships three Chinese-law playbooks:
+The research workspace ships six seed skills: three Chinese-law playbooks, two
+common-law counterparts, and one for rendering structured cards inline:
 
 | Skill | What it does |
 |---|---|
-| `cn-contract-review` | Reviews a commercial contract from a specified party's position, and runs the firm's workflow template when one matches the contract type |
-| `cn-nda-review` | Reviews a confidentiality agreement clause by clause, flags unbalanced terms, and proposes redlines |
+| `cn-contract-review` | Reviews a commercial contract from a specified party's position (Chinese law), and runs the firm's workflow template when one matches the contract type |
+| `cn-nda-review` | Reviews a confidentiality agreement clause by clause (Chinese law), flags unbalanced terms, and proposes redlines |
+| `en-contract-review` | Reviews a commercial contract under common-law principles (England & Wales, US, Hong Kong, Singapore) |
+| `en-nda-review` | Reviews a confidentiality agreement under common-law principles |
 | `matter-scoping` | Binds the conversation to the right matter before any document, search, memory or workflow call |
+| `openui-cards` | Renders a structured answer (table, fact panel, chart) inside the reply when prose would bury it |
 
 The AI selects the right skill from your request; you do not need to choose
 manually. You can also invoke one explicitly by typing `/` followed by its name.
@@ -187,7 +191,7 @@ Things to know:
   generic for this reason.
 - **Skills persist** across restarts and updates. They live in the deployment's
   data volume alongside your threads and settings.
-- **The three seeded skills are read-only.** The agent cannot edit them. What it
+- **The six seeded skills are read-only.** The agent cannot edit them. What it
   *can* do is save an improved copy under the same name, and a saved copy takes
   precedence over the seed - that is the intended way to customise. Deleting the
   saved copy restores the original seed, so a bad edit is always recoverable.

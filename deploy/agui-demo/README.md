@@ -17,17 +17,16 @@ What this is **not**:
 - Not the `pacgate-api` `/api/agui/run` implementation. The production route is
   `pacgate-ai/crates/pacgate-api/src/agui.rs`; it emits a simpler event set
   (`RUN_STARTED` / `TEXT_MESSAGE_START|CONTENT|END` / `RUN_FINISHED` / `RUN_ERROR`)
-  and has no `STATE_*`, `STEP_*`, `TOOL_CALL_*` or `CUSTOM(openui)` events.
-- Not wired into the shipped deer-flow frontend overlay
-  (`deploy/frontend-patches/files/`). The production chat consumes deer-flow's own
-  gateway stream, not this demo.
-- Not evidence that AG-UI or OpenUI are integrated into the product.
+  with no `STATE_*` or `CUSTOM(openui)` events.
+- Not wired into the shipped deer-flow frontend overlay. The shipped integration is different: the chat renders a fenced ```openui block emitted by the model, via `@openuidev/react-ui`; there is no AG-UI proxy in the frontend.
 
-Use it as the fixture/reference when a real consumer is built. To wire AG-UI for
-real, pick a surface in `deploy/frontend-patches/files/`, add a consumer of
-`/api/agui/run` (or the deer-flow gateway equivalent), and decide whether the
-OpenUI DSL is the chosen rendering path or gets replaced by a real component
-library before any of this ships in an image.
+Superseded 2026-12-04. The product path is now: `openui-cards` skill -> model emits
+a fenced ```` ```openui ```` block -> `splitOpenUiFences` -> `OpenUiView` (`@openuidev/react-ui`)
+rendered inline by `MarkdownContent`. There is no `/workspace/agui` page and no
+`/api/agui/run` proxy in the frontend. This directory is kept as a reference for the
+AG-UI wire format only; do not build against it. To resurrect an AG-UI client,
+use `pacgate-api`'s `/api/agui/run` (gate: `PACGATE_AGUI_ENABLED=1`) and add an
+overlay route — do not extend this demo into production.
 
 ---
 

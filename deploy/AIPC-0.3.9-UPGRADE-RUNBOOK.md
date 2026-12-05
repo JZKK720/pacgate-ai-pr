@@ -1,5 +1,18 @@
 # Pacgate AI — upgrade an EXISTING client AIPC from any earlier release to v0.3.9
 
+> **Reading this against v0.3.10 or later?** This runbook is still written against
+> the 0.3.9 line. One thing changed afterwards and is not yet folded in: the
+> 0.3.10 release added the AG-UI endpoint (off by default) and OpenViking 0.5.7.
+> Section 4b item 9 describes the `openui` fence renderer. v0.3.10 shipped the fence
+> parser and renderer but **no card-action wiring** — a button in a card rendered
+> and did nothing. Item 9's expectation (a rendered card) therefore holds on
+> 0.3.10; the click-to-continue behaviour does not.
+> In the *unreleased* work tracked in `plans/037-release-0.3.11.md` the AG-UI
+> console (`/workspace/agui`, `/api/agui/run`, `PACGATE_MATTER_ID` on the frontend
+> service) is deleted in favour of fenced ```openui cards wired to the owning
+> thread, and card clicks become a user turn. None of that is in any published
+> image yet, so do not expect it on a client box.
+
 This is the upgrade runbook for a machine that **already has a working pacgate-ai
 install with real client data** (matters, documents, chat history, memory, qm
 workspace). It is not an install runbook. If the machine has never installed
@@ -199,7 +212,7 @@ Sign in at `http://localhost:8089` and check, in order:
 6. **qm portal** (`http://<this-host>:8181`) — existing workspace and conversations present.
 7. **Connectors** — admin → connectors: same configured set, same masked credentials (not reset to "not configured").
 8. **New work** — create one new matter and one new document. This proves the write path, not just reads.
-9. **New chat rendering** — ask for a markdown table, inline math `$E = mc^2$`, a fenced ```mermaid``` block, and a `<details>` block. Table / math / diagram / collapsible should all render. **AG-UI or OpenUI blobs appearing as plain text is expected** — no client is wired for them yet; do not file this as a defect.
+9. **New chat rendering** — ask a question whose answer suits a card (e.g. "show me the documents on matter X as a table") and check that an ```openui fence renders as an inline card via the `openui-cards` skill, alongside a fenced ```mermaid``` block and a `<details>` block. Table / math / diagram / collapsible should all render. If the model emits literal ```openui text instead of a rendered card, the fence parser or the `openui` skill is the defect — not a missing feature.
 
 ### 4c. Decision
 
