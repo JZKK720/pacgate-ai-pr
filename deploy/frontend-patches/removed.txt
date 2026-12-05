@@ -1,0 +1,14 @@
+# Paths (relative to deploy/deer-flow-src/frontend) that the Pacgate overlay
+# used to ship and no longer does. deploy/build-frontend.ps1 and the release
+# workflow delete these from the cloned upstream tree BEFORE copying the overlay,
+# so a deleted overlay file cannot linger in the built image.
+#
+# One path per line. Directories are removed recursively. Keep this list in sync
+# when an overlay file is retired; deleting the file from frontend-patches/files/
+# alone is NOT enough.
+src/app/workspace/agui
+src/app/api/agui
+src/core/agui
+src/components/workspace/agui
+tests/unit/core/agui
+tests/unit/app/api/agui-run.test.ts

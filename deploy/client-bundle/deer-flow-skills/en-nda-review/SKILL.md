@@ -3,12 +3,8 @@ name: en-nda-review
 description: Review a confidentiality agreement (NDA) clause by clause under common-law principles, flag unbalanced terms, and propose redlines. Use for English-law or US-style NDAs, mutual or one-way, when a client asks whether an NDA is safe to sign or a counterparty template needs marking up.
 ---
 
-<!-- Pacgate 2026-11-01: this skill deliberately declares NO `allowed-tools`.
-     `allowed_tools` is a UNION across every loaded skill, and once ANY skill
-     declares it, skills that omit it contribute nothing. A partial list
-     silently amputates the rest of the agent's surface, mid-conversation, with
-     no error. Omitting the declaration keeps the surface intact.
-     See cn-nda-review for the measured detail and the scalar-rejection case. -->
+<!-- Pacgate 2026-12-04: no `allowed-tools` on purpose - see cn-nda-review.
+     deer-flow 2.2.0 treats it as non-enforced compatibility metadata. -->
 
 # NDA review - common law
 

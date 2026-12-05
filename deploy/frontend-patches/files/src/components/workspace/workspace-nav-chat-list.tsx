@@ -5,7 +5,6 @@ import {
   CalendarClock,
   MessagesSquare,
   BlocksIcon,
-  RadioIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -92,17 +91,6 @@ export function WorkspaceNavChatList() {
             >
               <CalendarClock />
               <span>{t.sidebar.scheduledTasks}</span>
-            </Link>
-          </SidebarMenuButton>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <SidebarMenuButton
-            isActive={pathname.startsWith("/workspace/agui")}
-            asChild
-          >
-            <Link className="text-muted-foreground" href="/workspace/agui">
-              <RadioIcon />
-              <span>{t.sidebar.agui}</span>
             </Link>
           </SidebarMenuButton>
         </SidebarMenuItem>

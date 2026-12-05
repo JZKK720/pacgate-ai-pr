@@ -22,3 +22,9 @@ deploy/deer-flow-src/frontend/playwright-report
 
 # Rust build artifacts (never needed in any image build context)
 pacgate-ai/target
+# Frontend build context (deploy/deer-flow-frontend-pacgate/Dockerfile COPYs the
+# deer-flow clone from the repo root). The clone's .env.local holds local-dev
+# gateway/pacgate URLs and a service token; a local image build must never bake
+# it in. CI checks out fresh, so this only closes the local-build path.
+deploy/deer-flow-src/**/.env
+deploy/deer-flow-src/**/.env.*

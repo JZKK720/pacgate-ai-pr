@@ -366,8 +366,8 @@ class SkillStorage(ABC):
         # Pacgate patch 2026-10-08: skill-reviewer eval fixtures live under
         # `*/evals/fixtures/` and are test data, not user-facing skills.
         # Loading them polluted the registry (5 phantom skills, one declaring
-        # an empty allowed-tools) and fed the tool-policy union. Exclude any
-        # skill whose relative path contains an `evals/fixtures` segment.
+        # an empty allowed-tools). Exclude any skill whose relative path
+        # contains an `evals/fixtures` segment.
         skills = [
             s
             for s in skills_by_name.values()

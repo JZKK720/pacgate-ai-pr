@@ -3,10 +3,8 @@ name: en-contract-review
 description: Review a commercial contract from a specified party's position under common law (England & Wales, US, Hong Kong, Singapore), run the firm's review workflow when one matches, and produce a clause-by-clause risk table with redlines. Use when a client asks whether an English-language contract is safe to sign, or when a counterparty template needs marking up.
 ---
 
-<!-- Pacgate 2026-11-01: no `allowed-tools` on purpose. `allowed_tools` is a UNION
-     across every loaded skill, so once ANY skill declares it, skills that omit it
-     contribute nothing. A partial list silently amputates the agent's surface.
-     See cn-nda-review for the measured detail and the scalar-rejection case. -->
+<!-- Pacgate 2026-12-04: no `allowed-tools` on purpose - see cn-nda-review.
+     deer-flow 2.2.0 treats it as non-enforced compatibility metadata. -->
 
 # Commercial contract review - common law
 

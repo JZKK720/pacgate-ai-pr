@@ -688,7 +688,6 @@ export const enUS: Translations = {
     demoChats: "Demo chats",
     agents: "Agents",
     scheduledTasks: "Scheduled tasks",
-    agui: "AG-UI Console",
     agentsDisabledTooltip: "Feature not enabled",
   },
 

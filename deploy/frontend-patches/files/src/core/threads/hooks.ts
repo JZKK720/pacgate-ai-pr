@@ -15,6 +15,13 @@ import { toast } from "sonner";
 
 import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
 
+import type { ActionEvent } from "@openuidev/react-lang";
+
+import {
+  planOpenUiCardAction,
+  registerOpenUiCardActionHandler,
+  type OpenUiCardActionResult,
+} from "../openui/card-actions";
 import { getAPIClient } from "../api";
 import { fetch } from "../api/fetcher";
 import { getBackendBaseURL } from "../config";
@@ -2485,6 +2492,59 @@ export function useThreadStream({
   ).length;
   const latestMessageCountsRef = useRef({ humanMessageCount });
   const sendInFlightRef = useRef(false);
+  const openUiRegistrationKeyRef = useRef<string | null>(null);
+  const unregisterOpenUiKeyRef = useRef<(() => void) | null>(null);
+  const threadRef = useRef(thread);
+  threadRef.current = thread;
+  const sendMessageRef = useRef<
+    | ((
+        threadId: string,
+        message: PromptInputMessage,
+        extraContext?: Record<string, unknown>,
+        options?: SendMessageOptions,
+      ) => Promise<void>)
+    | null
+  >(null);
+  const openUiCardActionHandlerRef = useRef(
+    async (event: ActionEvent): Promise<OpenUiCardActionResult> => {
+      const plan = planOpenUiCardAction(event);
+      if (plan.kind === "open") {
+        if (typeof window !== "undefined") {
+          window.open(plan.url, "_blank", "noopener,noreferrer");
+        }
+        return "opened";
+      }
+      if (plan.kind === "unsupported") {
+        console.warn("[openui] unsupported card action", event);
+        return "unsupported";
+      }
+      if (sendInFlightRef.current || threadRef.current.isLoading)
+        return "busy";
+      const key = openUiRegistrationKeyRef.current;
+      const send = sendMessageRef.current;
+      if (!key || !send) return "unavailable";
+      try {
+        await send(key, { text: plan.message, files: [] }, undefined, {
+          additionalKwargs: plan.additionalKwargs,
+        });
+        return "sent";
+      } catch (error) {
+        // sendMessage surfaces its own toast on failure; the renderer only
+        // needs to know the action did not land.
+        console.error("[openui] card action send failed", error);
+        return "error";
+      }
+    },
+  );
+  const registerOpenUiKey = (key: string | null) => {
+    const previous = openUiRegistrationKeyRef.current;
+    if (previous === key) return;
+    if (previous) unregisterOpenUiKeyRef.current?.();
+    openUiRegistrationKeyRef.current = key;
+    unregisterOpenUiKeyRef.current = key
+      ? registerOpenUiCardActionHandler(key, openUiCardActionHandlerRef.current)
+      : null;
+  };
   const messagesRef = useRef<Message[]>([]);
   // Non-null only after a turn submitted by this mounted client. Keep it after
   // finish/stop/error because the SDK can retain its transient event order in
@@ -2634,6 +2694,9 @@ export function useThreadStream({
         return;
       }
       sendInFlightRef.current = true;
+      // Register this submit's thread id so OpenUI card actions in that thread
+      // reach this stream even before a view id exists (new chat flow).
+      registerOpenUiKey(threadId);
 
       const text = message.text.trim();
 
@@ -2843,6 +2906,8 @@ export function useThreadStream({
     ],
   );
 
+  sendMessageRef.current = sendMessage;
+
   const submitPreparedReplay = useCallback(
     async <TPrepared extends RegeneratePrepareResponse>({
       threadId,
@@ -2859,6 +2924,7 @@ export function useThreadStream({
         return false;
       }
       sendInFlightRef.current = true;
+      registerOpenUiKey(threadId);
       prevHumanMsgCountRef.current = humanMessageCount;
       pendingUsageBaselineMessageIdsRef.current = new Set(
         persistedMessages
@@ -3261,6 +3327,24 @@ export function useThreadStream({
     thread.isLoading,
     threadId,
   ]);
+  // A view thread change (new chat, switching threads) re-keys the registry;
+  // registration also happens from the two send paths, which covers threads
+  // whose id exists only after the first submit.
+  useEffect(() => {
+    if (currentViewThreadId) registerOpenUiKey(currentViewThreadId);
+    // registerOpenUiKey is stable for the lifetime of the hook.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentViewThreadId]);
+  // Drop the registration on unmount so a stale handler cannot outlive the
+  // chat surface it belonged to.
+  useEffect(() => {
+    return () => {
+      unregisterOpenUiKeyRef.current?.();
+      unregisterOpenUiKeyRef.current = null;
+      openUiRegistrationKeyRef.current = null;
+    };
+  }, []);
+
   const pendingUsageMessages = thread.isLoading
     ? getMessagesAfterBaseline(
         persistedMessages,
@@ -3768,7 +3852,6 @@ export function useBranchThread() {
     },
   });
 }
-
 export function usePinThread() {
   const queryClient = useQueryClient();
   return useMutation({

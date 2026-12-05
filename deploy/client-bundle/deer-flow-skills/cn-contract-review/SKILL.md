@@ -3,9 +3,9 @@ name: cn-contract-review
 description: Review a commercial contract from a specified party's position under Chinese law, run the firm's review workflow when one matches, and produce a clause-by-clause risk table with redlines. Use for 合同审阅, 合同审查, or when a user asks whether a contract is safe to sign.
 ---
 
-<!-- Pacgate 2026-10-30: no `allowed-tools` on purpose - see cn-nda-review for the
-     measured reason (union semantics amputate the surface; a scalar is rejected
-     by the loader outright). -->
+<!-- Pacgate 2026-12-04: no `allowed-tools` on purpose - see cn-nda-review. deer-flow 2.2.0 treats
+     `allowed-tools` as non-enforced compatibility metadata (it neither grants
+     nor filters tools), so declaring one here would be a claim nothing enforces. -->
 
 # Commercial contract review - Chinese law
 

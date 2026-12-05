@@ -17,13 +17,44 @@ step.
 | `pnpm-lock.yaml` | Resolved against the overlay `package.json` and `pnpm-workspace.yaml`. Regenerate with `pnpm install` in the clone after any dependency change, then copy both back into `files/`. |
 | `rstest.config.ts` | Upstream `bundleDependencies` plus `@openuidev/react-ui`. Without it the DOM suite dies on `Unknown file extension ".css"` because `openui-view.tsx` imports the package's `index.css` side effect, and every `.dom.test.tsx` reaching the chat renderer fails. The whole file is copied so the entry cannot be silently dropped on an overlay refresh. |
 | everything under `src/` | Branding, zh-CN strings, model selector fix, sanitizer UI, and the gateway `/api/*` proxy behaviour. |
-| `src/components/workspace/agui/`, `src/app/workspace/agui/`, `src/app/api/agui/run/route.ts`, `src/core/agui/` | The AG-UI console: a sidebar entry, a page at `/workspace/agui`, a same-origin SSE proxy route that injects the server-side `PACGATE_JWT_TOKEN` + `PACGATE_MATTER_ID`, and the shared stream reducer / OpenUI renderer. |
-| `tests/unit/core/agui/` | Unit tests for the AG-UI reducer, SSE parser and JSON Patch. Run with the frontend suite. The OpenUI fence splitter has its own tests under `src/core/streamdown/`. |
+| `src/components/workspace/openui/` | The shared OpenUI renderer (`openui-view.tsx`) mounted by `markdown-content.tsx` for every ```openui fence the model emits in a normal chat turn. This is the only OpenUI path: there is no console page and no dedicated proxy route. |
+| `src/components/workspace/openui/surface.tsx` | Tiny context that tells a rendered card thread id it should target when the user clicks it. `MessageList` provides it with its own `threadId` prop (sidecar and main chat each provide their own), so a fenced card in the sidecar replies to the sidecar thread instead of the main chat. |
+| `src/core/openui/card-actions.ts` | Fenced-card click dispatcher. A card click becomes the same kind of user turn a typed message would, sent through the owning stream's `sendMessage` with `additional_kwargs.openui_action`. Open-URL actions never enter the model; `javascript:`/`data:` URLs are refused. |
+| `src/core/threads/hooks.ts` | Fork of the upstream stream hook. Adds the OpenUI card-action registration: both send paths register the submit's thread id with the card-action registry, and the mounted stream unregisters on unmount. Keeps `sendMessageRef` current after definition. |
+| `src/components/workspace/messages/message-list.tsx` | Fork of the upstream `MessageList`. Only change: wraps the rendered tree in `<OpenUiSurfaceContext.Provider value={threadId}>` so fenced cards know which thread they belong to. Minimal diff - do not add behaviour here. |
+| `src/core/streamdown/openui-fence.ts` | The fence splitter that separates ```openui blocks from markdown. Pairs with `openui-view.tsx`. |
+| `tests/e2e/openui-card-actions.spec.ts` | Playwright e2e for the card click. Runs against a mocked gateway (mockLangGraphAPI) with `DEER_FLOW_AUTH_DISABLED=1` on the Next.js process; asserts clicking a fenced-card button produces a `runs/stream` POST whose last message carries `additional_kwargs.openui_action`. The upstream e2e suite is not part of the image build; run it locally via `pnpm exec playwright test tests/e2e/openui-card-actions.spec.ts` after copying the overlay. |
+| `removed.txt` | Paths the overlay used to ship and no longer does (the AG-UI console, its `/api/agui/run` proxy, `src/core/agui/`). `build-frontend.ps1` and the CI overlay step delete these from the cloned upstream tree BEFORE copying the overlay, so a retired file cannot survive in the image. Delete the overlay file AND add the path here. |
+
+The OpenUI fence renderer is driven by the model, not by a route: the
+`openui-cards` skill in `deploy/client-bundle/deer-flow-skills/` teaches the
+agent to emit a ```openui fence. Nothing else renders it, and there is no
+server-side OpenUI state.
 
 `package.json` used to be upstream-only; it is now overlay-owned for the
 four OpenUI packages above (see the table). Everything else in it is
 byte-identical to upstream v2.2.0 plus those additions. The `pnpm-workspace.yaml`
 `overrides` still hold the Next.js pin and the two upstream-carried escapes.
+
+The root `.dockerignore` is part of this contract. It must exclude
+`deploy/deer-flow-src/**/.env*`, `node_modules`, `.next` and the other generated
+paths listed there. The Dockerfile copies the entire clone from the repository
+root, so a gitignored dev `.env.local` can otherwise bake a dev-machine gateway
+URL and service token into a locally built image. CI starts from a fresh clone
+and therefore cannot expose this failure; local wrapper builds can.
+
+## Forked upstream files (keep the diff small)
+
+These overlay files shadow an upstream file of the same path. They do **not**
+auto-merge when upstream changes, so re-apply the local edits onto the new
+upstream file on every pin bump and keep the delta to the smallest hunk that
+works. Verify by diffing overlay vs. freshly-cloned upstream, not by memory.
+
+| Overlay fork | Local change |
+|---|---|
+| `src/components/workspace/messages/message-list.tsx` | One `<OpenUiSurfaceContext.Provider value={threadId}>` wrapper around the returned tree |
+| `src/core/threads/hooks.ts` | OpenUI card-action registry wiring (`openUiCardActionHandlerRef`, `registerOpenUiKey`), the provider keyed off `currentViewThreadId`, and a `sendMessageRef` so the dispatcher can reach `sendMessage` after definition |
+| `src/components/workspace/messages/markdown-content.tsx` | Splits ```openui fences out of the markdown stream and renders `openui-view.tsx` instead |
 
 ## If this breaks, the symptom is
 

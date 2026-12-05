@@ -3,9 +3,8 @@ name: matter-scoping
 description: Bind the conversation to the correct Pacgate matter before any document, search, memory or workflow call, and read/write the matter's working memory. Use at the start of substantive legal work, or whenever a tool fails with an invalid or missing matter id.
 ---
 
-<!-- Pacgate 2026-10-30: no `allowed-tools` on purpose - see cn-nda-review for the
-     measured reason (union semantics amputate the surface; a scalar is rejected
-     by the loader outright). -->
+<!-- Pacgate 2026-12-04: no `allowed-tools` on purpose - see cn-nda-review.
+     deer-flow 2.2.0 treats it as non-enforced compatibility metadata. -->
 
 # Matter scoping
 

@@ -3,20 +3,27 @@ name: cn-nda-review
 description: Review a confidentiality agreement (NDA / 保密协议) clause by clause from a Chinese-law perspective, flag unbalanced terms, and propose redlines. Use when a client asks whether an NDA is safe to sign, or when one party's template needs marking up.
 ---
 
-<!-- Pacgate 2026-10-30: this skill deliberately declares NO `allowed-tools`.
+<!-- Pacgate 2026-12-04: this skill deliberately declares NO `allowed-tools`.
 
-     `allowed_tools` is a UNION across every loaded skill, and once ANY skill
-     declares it, skills that omit it contribute nothing (verified: two
-     un-declaring skills -> None = all tools; one declaring ["bash"] -> {'bash'}).
-     So a correct declaration here must list bash, read_file, write_file,
-     str_replace, glob, grep, ls, present_files, ask_clarification, skill_manage,
-     every openviking_*, every pacgate_pacgate_* AND officecli. Any partial list
-     silently amputates the rest of the agent's surface, mid-conversation, with
-     no error. Omitting the declaration keeps the surface intact.
+     What the pinned runtime (deer-flow 2.2.0, deer-flow-pacgate:0.3.10) actually
+     does with it, verified on the running container 2026-12-04:
 
-     Also verified: a SCALAR `allowed-tools: pacgate` does not fall back to
-     allow-all - the loader rejects the skill outright ("must be a list of
-     strings") and it never loads at all. -->
+     - parser.py splits a SCALAR into a list, so `allowed-tools: pacgate` loads
+       as ('pacgate',) instead of being rejected. The earlier "rejected as
+       non-string" claim was true of an older build and is no longer true here.
+     - describe.py and the lead-agent prompt both say explicitly that
+       `allowed-tools` is compatibility metadata and never restricts or grants
+       tools: agent assembly and execution authorization own the ceiling.
+     - No call site in the shipped code filters the model's tool list by a
+       skill's `allowed_tools` (grep of packages/harness confirms no such read).
+
+     History for the next person who reads an old note: on 0.2.x builds the
+     loader had no `_split_portable_allowed_tools`, and an earlier revision
+     wired skills into the tool assembly; the union semantics documented in
+     docs/ideas/2026-10-30-deerflow-skill-evolution.md were measured there,
+     against that build. They do not describe 2.2.0. Gate
+     scripts/test-skill-evolution.ps1 E5 now asserts what 2.2.0 actually
+     guarantees instead of the obsolete union rule. -->
 
 # NDA review - Chinese law
 

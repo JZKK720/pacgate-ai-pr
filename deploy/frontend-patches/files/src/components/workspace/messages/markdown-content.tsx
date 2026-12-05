@@ -20,7 +20,7 @@ import {
   streamdownChatPlugins,
   streamdownSmoothStreamingAnimation,
 } from "@/core/streamdown";
-import { OpenUiView } from "@/components/workspace/agui/openui-view";
+import { OpenUiView } from "@/components/workspace/openui/openui-view";
 import {
   SafeMessageResponse,
   type StreamdownComponentOverrides,

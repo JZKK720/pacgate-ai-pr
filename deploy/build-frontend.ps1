@@ -72,7 +72,26 @@ if (-not (Test-Path $FrontendDir)) {
 # source tree). We copy tracked files over the cloned tree because these
 # changes contain long Chinese strings that break git-patch parsing. Each file
 # under deploy/frontend-patches/files/ mirrors the path in src/.
+#
+# Files the overlay used to ship but no longer does are listed in
+# deploy/frontend-patches/removed.txt and are deleted here first. Without this
+# step a retired overlay file would stay in the cloned tree forever: the clone
+# is only created once (`if (-not (Test-Path $FrontendDir))`), so a plain copy
+# never removes anything.
 $PatchFiles = Join-Path $Root "deploy/frontend-patches/files"
+$RemovedList = Join-Path $Root "deploy/frontend-patches/removed.txt"
+if (Test-Path $RemovedList) {
+    Write-Host "[1b/3] Removing retired overlay files..." -ForegroundColor Cyan
+    foreach ($line in Get-Content $RemovedList) {
+        $rel = $line.Trim()
+        if (-not $rel -or $rel.StartsWith('#')) { continue }
+        $target = Join-Path $FrontendDir $rel
+        if (Test-Path $target) {
+            Remove-Item -LiteralPath $target -Recurse -Force
+            Write-Host "  rm: $rel" -ForegroundColor DarkGray
+        }
+    }
+}
 if (Test-Path $PatchFiles) {
     Write-Host "[1b/3] Applying PacGate frontend source overrides..." -ForegroundColor Cyan
     $overrides = Get-ChildItem -Path $PatchFiles -Recurse -File

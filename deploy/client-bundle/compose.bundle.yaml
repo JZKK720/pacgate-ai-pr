@@ -120,14 +120,14 @@ services:
       # installer writes it into .env instead of this default.
       PACGATE_MODEL_MID: ${PACGATE_MODEL_MID:-nemotron-3.5-bolt:e4b-q8_0}
       PACGATE_MODEL_LOW: ${PACGATE_MODEL_LOW:-nemotron-3.5-bolt:e4b-q8_0}
-      # AG-UI (agent<->client streaming). On by default. The deer-flow frontend
-      # ships an AG-UI console at /workspace/agui that proxies this route
-      # same-origin via a server-side route (the browser never sees a scoped
-      # token). Auth-gated at BOTH layers: the Next.js route requires a
-      # deer-flow session (401 without one) and pacgate-api requires a scoped
-      # service token with matter scope. 404s when disabled.
-      # Off-switch: PACGATE_AGUI_ENABLED=0.
-      PACGATE_AGUI_ENABLED: ${PACGATE_AGUI_ENABLED:-1}
+      # AG-UI (agent<->client streaming) at the pacgate-api boundary. No client
+      # in this bundle calls it: the deer-flow chat renders OpenUI cards from
+      # ```openui fences in the model's own reply (see the openui-cards skill),
+      # not from a second stream. The route stays available for integrations
+      # that speak AG-UI, is off by default, and is gated twice when on:
+      # pacgate-api requires a matter-scoped service token (MatterPrincipal).
+      # 404s when the flag is off.
+      PACGATE_AGUI_ENABLED: ${PACGATE_AGUI_ENABLED:-0}
       RUST_LOG: info
     # Load ALL secrets from .env so pacgate-search's default_router() can read
     # the connector API keys (YUANDIAN_API_KEY, PKULAW_API_KEY, QCC_API_KEY,
@@ -402,10 +402,11 @@ services:
       BETTER_AUTH_SECRET: ${PACGATE_JWT_SECRET}
       PACGATE_API_URL: http://pacgate-api:8080
       PACGATE_JWT_TOKEN: ${PACGATE_JWT_TOKEN}
-      # The 0.3.10 AG-UI console (/workspace/agui) POSTs to /api/agui/run, which
-      # forwards to pacgate-api with the service JWT above. The matter is fixed
-      # per deployment; without this the route answers 503 by design.
-      PACGATE_MATTER_ID: ${PACGATE_MATTER_ID}
+      # No PACGATE_MATTER_ID here: the frontend proxy attaches the service
+      # token and lets pacgate-api enforce the matter scope carried by the
+      # token itself. The matter for the agent run comes from the model's tool
+      # calls (pacgate_list_matters / pacgate_get_workspace), not from a
+      # frontend-pinned env var.
       NEXT_PUBLIC_PACGATE_REVIEW_ENABLED: "true"
     ports:
       - "8090:3000"

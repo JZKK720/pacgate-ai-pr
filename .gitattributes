@@ -42,3 +42,9 @@ deploy/client-bundle/patches/** text eol=lf
 # Adapter package: LF endings so bind-mount parity holds cross-platform.
 pacgate-adapters/** text eol=lf
 deploy/client-bundle/memory-prompts/** text eol=lf
+
+# Frontend overlay (deploy/frontend-patches/**) is copied into a freshly cloned
+# Linux build tree by build-frontend.ps1 and by the release workflow, so a Windows
+# checkout with CRLF would ship CRLF sources into the image and break byte parity
+# with the clone. Same rule as the deer-flow patches above.
+deploy/frontend-patches/** text eol=lf
