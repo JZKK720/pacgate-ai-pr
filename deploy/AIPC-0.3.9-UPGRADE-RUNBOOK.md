@@ -1,17 +1,14 @@
 # Pacgate AI — upgrade an EXISTING client AIPC from any earlier release to v0.3.9
 
-> **Reading this against v0.3.10 or later?** This runbook is still written against
-> the 0.3.9 line. One thing changed afterwards and is not yet folded in: the
-> 0.3.10 release added the AG-UI endpoint (off by default) and OpenViking 0.5.7.
-> Section 4b item 9 describes the `openui` fence renderer. v0.3.10 shipped the fence
-> parser and renderer but **no card-action wiring** — a button in a card rendered
-> and did nothing. Item 9's expectation (a rendered card) therefore holds on
-> 0.3.10; the click-to-continue behaviour does not.
-> In the *unreleased* work tracked in `plans/037-release-0.3.11.md` the AG-UI
-> console (`/workspace/agui`, `/api/agui/run`, `PACGATE_MATTER_ID` on the frontend
-> service) is deleted in favour of fenced ```openui cards wired to the owning
-> thread, and card clicks become a user turn. None of that is in any published
-> image yet, so do not expect it on a client box.
+> **Reading this against v0.3.11 or later?** This runbook is still written against
+> the 0.3.9 line. Two releases landed afterwards: v0.3.10 added the AG-UI
+> endpoint (off by default) and OpenViking 0.5.7, with the fence parser/renderer
+> but no card-action wiring; v0.3.11 deleted the AG-UI console
+> (`/workspace/agui`, `/api/agui/run`, `PACGATE_MATTER_ID` on the frontend
+> service) and replaced it with fenced ```openui cards wired to the owning
+> thread, so a card click becomes a user turn. Section 4b item 9 describes the
+> `openui` fence path as shipped in v0.3.11. The backend AG-UI route remains in
+> `pacgate-api` and is still off by default.
 
 This is the upgrade runbook for a machine that **already has a working pacgate-ai
 install with real client data** (matters, documents, chat history, memory, qm

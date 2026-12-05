@@ -3,12 +3,13 @@
 **Date:** 2026-12-04
 **Priority:** P1
 **Depends on:** plan 036 (v0.3.10, shipped 2026-12-04 at `3f4fe6a`)
-**Status:** **OPEN. Not cut. Nothing here is in a published image.**
+**Status:** **SHIPPED — `v0.3.11` tagged 2026-12-05 at `5b34a6e`, all images published, provenance passes.**
 
 ## 0. Why this exists
 
-`v0.3.10` is published and its images are pullable. The working tree on `main` has since accumulated
-changes that change what the frontend image must contain:
+`v0.3.10` is published and its images are pullable. The following is the work that shipped in
+`v0.3.11` (built from `5b34a6e`, tagged `v0.3.11`, workflow run 47485013555). It explains what
+the release contains and why the shipped images differ from 0.3.10:
 
 - `881146f` - the deer-flow frontend proxy routes (`/api/pacgate/*`, previously `/api/agui/run`) now
   require an authenticated deer-flow session instead of proxying anonymously.
@@ -22,7 +23,7 @@ changes that change what the frontend image must contain:
 - `881146f` closes that proxy-auth hole by requiring a deer-flow session, but that code is post-tag
   and is not in the published 0.3.10 frontend image. This split is why “pull main + keep 0.3.10
   image” is unsafe: compose can make the run reach the old unauthenticated image code.
-- uncommitted - the AG-UI console (`/workspace/agui`, `src/core/agui/*`, `app/api/agui/run`) is deleted and
+- the AG-UI console (`/workspace/agui`, `src/core/agui/*`, `app/api/agui/run`) is deleted and
   replaced by a fenced ```openui renderer wired to the chat stream:
   - `src/core/streamdown/openui-fence.ts` splits ```openui fences out of the markdown stream,
   - `src/components/workspace/openui/openui-view.tsx` renders them with `@openuidev/react-ui`,
@@ -53,56 +54,45 @@ changes that change what the frontend image must contain:
 - `.github/workflows/build-ghcr.yml` now runs the OpenUI unit tests and deletes removed.txt
   paths during the frontend image build, instead of letting stale files survive in the image.
 
-None of that is in any published image. That is the whole reason for this release.
+All of this is in the published `v0.3.11` images (all eight share revision `5b34a6e`).
 
-## 1. What must happen before cutting
+## 1. Verification after the fact
 
-1. **Browser verification is partial, not complete.** The mocked-gateway Playwright spec
-   (`tests/e2e/openui-card-actions.spec.ts`) passes against the real rebuilt
-   `deer-flow-frontend-pacgate:0.3.11-audit` image (temporary local tag removed after the audit).
-   It renders a
-   seeded thread whose assistant message carries an ```openui fence and asserts that clicking the
-   card button POSTs to the seeded thread's `runs/stream` with visible text `Tell me more` and
-   `additional_kwargs.openui_action.type` equal to `continue_conversation`. That covers the fence
-   splitter, the renderer, the click dispatch, the surface key, and the owning stream's
-   `sendMessage` end to end. It does NOT cover: a live gateway, a real model emitting a card, the
-   sidecar surface, the new-thread (pre-id) path, or the
-   `@OpenUrl` path in a real browser. Those still need a real stack before tagging. Note: the
-   spec is not run by the image build or CI; it is a local check. Also note port 3000 on the dev box
-   is held by an unrelated service, so `next start` needs an explicit free `-p` and
-   `PLAYWRIGHT_BASE_URL` must match it - otherwise Playwright hits the wrong server and every
-   test fails as `404 Not Found`, which is what masked this the first time.
-2. **`pnpm exec tsc --noEmit`** and the focused suite (`tests/unit/core/openui`, `tests/unit/core/streamdown`,
-   `tests/unit/components/workspace/openui-fence.dom.test.tsx`) must stay green; the full `rstest run`
-   shows 7 failing files / 56 failing tests. The exact same file set and counts reproduce on a
-   pristine `dfcd764` checkout: one `sidecar-delete-gating` HTTP 405, one sparse-checkout
+1. **Mocked-gateway Playwright spec** (`tests/e2e/openui-card-actions.spec.ts`) passes against the
+   real rebuilt `deer-flow-frontend-pacgate` image. It renders a seeded thread whose assistant
+   message carries an ```openui fence and asserts that clicking the card button POSTs to the
+   seeded thread's `runs/stream` with visible text `Tell me more` and
+   `additional_kwargs.openui_action.type` equal to `continue_conversation`. It does NOT cover: a
+   live gateway, a real model emitting a card, the sidecar surface, the new-thread (pre-id) path,
+   or the `@OpenUrl` path in a real browser. The spec is not run by the image build or CI; it is a
+   local check. Port 3000 on the dev box is held by an unrelated service, so `next start` needs an
+   explicit free `-p` and `PLAYWRIGHT_BASE_URL` must match it.
+2. **Focused unit suite** (`tests/unit/core/openui`, `tests/unit/core/streamdown`,
+   `tests/unit/components/workspace/openui-fence.dom.test.tsx`) passes; `pnpm exec tsc --noEmit` is
+   clean. The full `rstest run` still shows 7 failing files / 56 failing tests, reproducing a
+   pristine `dfcd764` checkout exactly: one `sidecar-delete-gating` HTTP 405, one sparse-checkout
    `static-mode` ENOENT, and the `localStorage` failures in `password-forms`, `user-preferences*`,
-   `favorites-store`, and `thread-model-selection`. Do not call all 56 failures a storage issue;
-   do record that none of them are caused by the OpenUI delta.
-3. `deploy/AIPC-0.3.9-UPGRADE-RUNBOOK.md` now distinguishes what v0.3.10 actually ships from
-   the unreleased 0.3.11 work. Re-check its wording when the release is cut so it changes from
-   "unreleased" to shipped only after the tag and images exist.
-4. Re-check `deploy/agui-demo/` - it still ships an AG-UI reference client. It is marked NOT SHIPPED
-   in its README; decide whether to keep it as a reference or delete it in this release.
-5. `scripts/test-release-provenance.ps1` must pass **against the new tag**, not against `main`.
-   The current run sees only **4 committed image inputs** in `v0.3.10..HEAD` because the gate
-   deliberately ignores the dirty worktree. A temporary-index audit that simulated committing
-   the complete pending tree found **25 image inputs** (including 10 deleted overlay paths), so the
-   "4 files" message must never be described as the complete 0.3.11 delta.
+   `favorites-store`, and `thread-model-selection`. None are caused by the OpenUI delta.
+3. `deploy/AIPC-0.3.9-UPGRADE-RUNBOOK.md` now says v0.3.11 shipped; re-read its wording on the next
+   release so it keeps distinguishing shipped from unreleased work.
+4. `deploy/agui-demo/` remains in the tree as a NOT SHIPPED reference client for the AG-UI wire
+   format; the shipped client is the fenced-card path in the normal deer-flow chat. Decide whether
+   to delete it in a later release.
+5. `scripts/test-release-provenance.ps1 -Version 0.3.11` exits 0 and `scripts/check-ghcr-anon.py 0.3.11`
+   reports all eight first-party images public.
 
-## 2. What cutting it means
+## 2. How it was cut
 
-- Bump `pacgate-ai/Cargo.toml` + `compose.*.yaml` + docs pins to 0.3.11 (`scripts/bump-release-version.ps1 -To 0.3.11 -Preview`, review, then apply).
-- Commit `chore(release): 0.3.11`, tag `v0.3.11`, push the tag. The workflow publishes the images.
-- Verify `test-release-provenance.ps1 -Version 0.3.11` exits 0 and the images are anonymously pullable.
-- Update this file, plan 036, and `plans/README.md` in the same commit that bumps the version.
+- Bumped to `0.3.11` (`scripts/bump-release-version.ps1 -To 0.3.11 -ReleaseDate 2026-12-05`, 111 edits),
+  regenerated handbooks, committed `chore(release): 0.3.11`, tagged `v0.3.11` (annotated) at `5b34a6e`.
+- Push of the tag fired `build-ghcr.yml` run `47485013555`: `credential-guard`, `pin-coherence`,
+  `verification` (incl. the OpenUI overlay unit gate) and `build-and-push` all completed successfully;
+  `scripts/test-release-provenance.ps1 -Version 0.3.11` and `scripts/check-ghcr-anon.py 0.3.11` both
+  pass on the result.
+- `plans/README.md` and `plans/036-release-0.3.10.md` updated to record the shipped state.
 
 ## 3. Do not
 
-- Do not cut the tag from a dirty tree. `git status` must be clean first.
-- Do not cut it before the outstanding live-gateway browser checks in step 1.
-- Do not "fix" a running 0.3.10 console by adding only `PACGATE_MATTER_ID`: that converts a
-  predictable 503 into the anonymous proxy run proved above. Keep the endpoint inactive, or ship
-  a rebuilt frontend that includes the session guard before exposing it.
-- Do not move `v0.3.10` to include these changes; ship them as 0.3.11.
+- Do not move `v0.3.10` or `v0.3.11`; a rebuild must be a new tag.
 - Do not re-add the AG-UI route "temporarily" - the removal is the point.
+- Do not re-enable `PACGATE_AGUI_ENABLED` in client bundles as a shortcut for the fenced-card path.

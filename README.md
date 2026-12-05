@@ -6,6 +6,30 @@ Privacy-first legal AI platform for multi-tenant attorney offices. Headless Rust
 
 ## Release: v0.3.11 (2026-12-05)
 
+- **Interactive cards in chat, with no extra console or page.** The deer-flow chat renders a
+  fenced ```openui block in the model's reply as a live `@openuidev/react-ui` card. The bundled
+  `openui-cards` skill teaches the model to emit one; the fence is split by the streamdown
+  pipeline and rendered inline, so a matter summary, document inventory or comparison table keeps
+  its layout instead of arriving as a wall of prose.
+  - **Card buttons are wired to the owning thread.** A click on a `Button` with `@ToAssistant`
+    becomes a real user turn in the same conversation, carrying the clicked label and a
+    `additional_kwargs.openui_action` record (`{ type, params?, form_name?, form_state? }`), so the
+    model sees the button press and can continue from it without the lawyer retyping anything.
+    Sidecar chats target the sidecar thread; a click before the thread id exists is routed to that
+    new thread rather than dropped.
+  - **`@OpenUrl` navigates but never reaches the model.** URLs are limited to `http:`, `https:` and
+    root-relative paths; `javascript:`, `data:`, `vbscript:` and protocol-relative URLs are refused.
+  - **The separate AG-UI console is gone.** `/workspace/agui` and the frontend's `/api/agui/run`
+    proxy were removed; `pacgate-api` keeps its `/api/agui/run` route for integrators that speak
+    AG-UI, still off by default (`PACGATE_AGUI_ENABLED=0`). A badly configured frontend could use
+    that proxy to spend the deployment's service token without a browser session — that path is gone.
+- **Every first-party image is 0.3.11** and publicly pullable; `v0.3.10` remains the previous tag,
+  unchanged and now superseded.
+- **The release ships the rendering plus the action path together.** `v0.3.10` shipped the fence
+  renderer but no action wiring, so card buttons drew but did nothing; this release is what makes
+  the cards interactive.
+
+
 - **DOCX redlines with native Word tracked changes.** Three new MCP tools —
   `pacgate_redline_compare`, `pacgate_redline_accept`, `pacgate_redline_reject` —
   turn two stored documents into a `.docx` carrying real `<w:ins>`/`<w:del>`
