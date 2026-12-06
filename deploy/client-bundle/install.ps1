@@ -22,6 +22,11 @@ param(
     #
     # See deploy/AIPC-0.2.37-E2E-VERIFICATION.md 7.1 (options A/B/C).
     [switch]$AllowCloudDefault,
+    # Select an explicit DeerFlow/OpenViking model profile. Omitted on -Update
+    # preserves the profile already recorded in .env; a fresh omitted install
+    # uses Compact.
+    [ValidateSet('Compact', 'Aipc32')]
+    [string]$ModelProfile,
     # Generate fresh PACGATE_JWT_SECRET / PACGATE_SANITIZER_KEY in an existing
     # .env that holds placeholder or weak values. Off by default: rotating JWT
     # invalidates every session, rotating the sanitizer key breaks cross-document
@@ -46,6 +51,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $DataDir = ".\data"
+$ModelProfileWasRequested = $PSBoundParameters.ContainsKey('ModelProfile')
 
 # Resolve the PowerShell to run the two qm helper scripts with. pwsh 7 is
 # PREFERRED (this dev box and the docs assume it), but a client AIPC is not
@@ -67,6 +73,53 @@ function Get-QmPowerShell {
         Select-Object -First 1
     if ($pwsh) { return 'pwsh' }
     return 'powershell'
+}
+
+function Get-EffectiveModelProfile {
+    param(
+        [string]$Requested,
+        [string]$PersistedConfig
+    )
+
+    if ($Requested) { return $Requested }
+    if ($PersistedConfig -match 'deer-flow-config\.aipc-32g\.yaml') {
+        return 'Aipc32'
+    }
+    return 'Compact'
+}
+
+function Set-ClientEnvValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    $sourceLines = [System.Collections.Generic.List[string]]::new()
+    $sourceLines.AddRange([System.IO.File]::ReadAllLines((Resolve-Path $Path)))
+    $outputLines = [System.Collections.Generic.List[string]]::new()
+    $found = $false
+
+    foreach ($line in $sourceLines) {
+        if ($line -match ("^\s*" + [regex]::Escape($Name) + "\s*=")) {
+            if (-not $found) {
+                $outputLines.Add("$Name=$Value")
+                $found = $true
+            }
+            continue
+        }
+        $outputLines.Add($line)
+    }
+    if (-not $found) { $outputLines.Add("$Name=$Value") }
+
+    [System.IO.File]::WriteAllLines(
+        (Resolve-Path $Path),
+        $outputLines,
+        [System.Text.UTF8Encoding]::new($false)
+    )
 }
 $QmPowerShell = Get-QmPowerShell
 
@@ -1060,6 +1113,9 @@ if ($Update -and -not $SkipRepoPull) {
             Write-Host "         re-running now so the new steps actually take effect." -ForegroundColor DarkGray
             $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $selfPath, '-Update')
             if ($SkipRepoPull) { $childArgs += '-SkipRepoPull' }
+            if ($ModelProfileWasRequested) {
+                $childArgs += @('-ModelProfile', $ModelProfile)
+            }
             $env:PACGATE_INSTALL_SCRIPT_HASH = $selfHash
             & $QmPowerShell @childArgs
             exit $LASTEXITCODE
@@ -1092,6 +1148,61 @@ if (Test-Path $envPath) {
         if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$') {
             $envVars[$Matches[1]] = $Matches[2]
         }
+    }
+
+    # 4b-0. Resolve and render the model profile before any consumer reads .env.
+    #
+    # A tracked compact config remains the default. The AIPC 32/16 profile writes an
+    # ignored generated config and uses the same source file on every -Update, so a
+    # new Qwen/Inkling option cannot drift into one machine's hand-edited YAML.
+    $persistedConfig = if ($envVars.ContainsKey('DEER_FLOW_CONFIG_FILE')) {
+        $envVars['DEER_FLOW_CONFIG_FILE']
+    } else {
+        './deer-flow-config.yaml'
+    }
+    $EffectiveModelProfile = Get-EffectiveModelProfile `
+        -Requested $ModelProfile `
+        -PersistedConfig $persistedConfig
+    Write-Host "[OK] Model profile: $EffectiveModelProfile" -ForegroundColor Green
+
+    if ($EffectiveModelProfile -eq 'Aipc32') {
+        $renderer = Join-Path $PSScriptRoot 'render-model-profile.ps1'
+        if (-not (Test-Path $renderer)) {
+            Write-Host "[FAIL] Aipc32 model profile requested but render-model-profile.ps1 is missing." -ForegroundColor Red
+            exit 1
+        }
+        $profileConfig = Join-Path $PSScriptRoot 'deer-flow-config.aipc-32g.yaml'
+        & $renderer `
+            -Profile Aipc32 `
+            -SourceConfig (Join-Path $PSScriptRoot 'deer-flow-config.yaml') `
+            -OutputPath $profileConfig
+        if (-not $?) {
+            Write-Host '[FAIL] Could not render the Aipc32 DeerFlow model profile.' -ForegroundColor Red
+            exit 1
+        }
+
+        $profileValues = [ordered]@{
+            DEER_FLOW_CONFIG_FILE  = './deer-flow-config.aipc-32g.yaml'
+            OPENVIKING_VLM_MODEL   = 'qwen4:35b-a3b'
+        }
+    }
+    elseif ($ModelProfileWasRequested) {
+        $profileValues = [ordered]@{
+            DEER_FLOW_CONFIG_FILE  = './deer-flow-config.yaml'
+            OPENVIKING_VLM_MODEL   = ''
+        }
+    }
+    else {
+        $profileValues = [ordered]@{}
+    }
+
+    foreach ($entry in $profileValues.GetEnumerator()) {
+        Set-ClientEnvValue -Path $envPath -Name $entry.Key -Value $entry.Value
+        $envVars[$entry.Key] = $entry.Value
+        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+    }
+    if ($profileValues.Count -gt 0) {
+        Write-Host "     Persisted $($profileValues.Keys -join ', ') for $EffectiveModelProfile" -ForegroundColor DarkGray
     }
 }
 
@@ -1866,9 +1977,24 @@ try {
     Write-Host "[WARN] could not read 'ollama list'; attempting every pull blind" -ForegroundColor Yellow
 }
 
-$requiredModels = @(Get-Content ollama-models.txt -Encoding UTF8 |
-    Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') } |
-    ForEach-Object { $_.Trim() })
+$modelLists = @('ollama-models.txt')
+if ($EffectiveModelProfile -eq 'Aipc32') {
+    $modelLists += 'ollama-models.aipc-32g.txt'
+}
+$requiredModels = @(
+    foreach ($modelList in $modelLists) {
+        $modelListPath = Join-Path $PSScriptRoot $modelList
+        if (-not (Test-Path $modelListPath)) {
+            Write-Host "[FAIL] Model profile list not found: $modelListPath" -ForegroundColor Red
+            exit 1
+        }
+        Get-Content $modelListPath -Encoding UTF8 |
+            Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') } |
+            ForEach-Object { $_.Trim() }
+    }
+)
+$requiredModels = @($requiredModels | Sort-Object -Unique)
+Write-Host "     Required model lists: $($modelLists -join ', ')" -ForegroundColor DarkGray
 
 # A bare name and its :latest form are the same model to Ollama.
 function Test-ModelInstalled([string]$tag) {

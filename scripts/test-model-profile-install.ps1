@@ -1,0 +1,95 @@
+# Proves the installer selects and packages the AIPC model profile without
+# changing pacgate-api's compact Nemotron Mid/Low workflow roles.
+
+$ErrorActionPreference = 'Continue'
+$repo = Split-Path -Parent $PSScriptRoot
+$bundle = Join-Path $repo 'deploy\client-bundle'
+$installPath = Join-Path $bundle 'install.ps1'
+$prodPath = Join-Path $bundle 'compose.prod.yaml'
+$bundleComposePath = Join-Path $bundle 'compose.bundle.yaml'
+$envExamplePath = Join-Path $bundle '.env.example'
+$extraModelsPath = Join-Path $bundle 'ollama-models.aipc-32g.txt'
+$packagePath = Join-Path $repo 'scripts\package-bundle.ps1'
+$failures = 0
+
+function Check([string]$Name, [bool]$Condition, [string]$Detail = '') {
+    if ($Condition) {
+        Write-Host "  [PASS] $Name" -ForegroundColor Green
+    } else {
+        $script:failures++
+        Write-Host "  [FAIL] $Name" -ForegroundColor Red
+        if ($Detail) { Write-Host "         $Detail" -ForegroundColor DarkGray }
+    }
+}
+
+Check 'installer exists' (Test-Path $installPath) $installPath
+Check 'production compose exists' (Test-Path $prodPath) $prodPath
+Check 'bundle compose exists' (Test-Path $bundleComposePath) $bundleComposePath
+
+$install = if (Test-Path $installPath) { Get-Content $installPath -Raw } else { '' }
+$prodCompose = if (Test-Path $prodPath) { Get-Content $prodPath -Raw } else { '' }
+$bundleCompose = if (Test-Path $bundleComposePath) { Get-Content $bundleComposePath -Raw } else { '' }
+$envExample = if (Test-Path $envExamplePath) { Get-Content $envExamplePath -Raw } else { '' }
+$package = if (Test-Path $packagePath) { Get-Content $packagePath -Raw } else { '' }
+
+Check 'installer declares ModelProfile' ($install -match '(?m)^\s*\[ValidateSet\(''Compact'',\s*''Aipc32''\)\]\s*$') `
+    'missing validated Compact/Aipc32 parameter'
+
+$resolver = [regex]::Match(
+    $install,
+    '(?ms)^function Get-EffectiveModelProfile\b.*?^\}'
+)
+Check 'installer defines profile resolution behavior' $resolver.Success
+if ($resolver.Success) {
+    . ([scriptblock]::Create($resolver.Value))
+    Check 'explicit Aipc32 wins' `
+        ((Get-EffectiveModelProfile -Requested Aipc32 -PersistedConfig './deer-flow-config.yaml') -eq 'Aipc32')
+    Check 'explicit Compact wins over persisted Aipc32' `
+        ((Get-EffectiveModelProfile -Requested Compact -PersistedConfig './deer-flow-config.aipc-32g.yaml') -eq 'Compact')
+    Check 'omitted profile preserves persisted Aipc32' `
+        ((Get-EffectiveModelProfile -Requested '' -PersistedConfig './deer-flow-config.aipc-32g.yaml') -eq 'Aipc32')
+    Check 'omitted profile defaults to Compact' `
+        ((Get-EffectiveModelProfile -Requested '' -PersistedConfig './deer-flow-config.yaml') -eq 'Compact')
+}
+
+Check 'AIPC pre-pull list exists' (Test-Path $extraModelsPath) $extraModelsPath
+if (Test-Path $extraModelsPath) {
+    $extra = @(Get-Content $extraModelsPath |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -and -not $_.StartsWith('#') })
+    Check 'AIPC list contains only Qwen4 and Inkling Mini' `
+        (($extra -join '|') -eq 'qwen4:35b-a3b|inkling-2-mini:26b-a5b') `
+        "found: $($extra -join ', ')"
+}
+
+Check 'installer reads the AIPC pre-pull list for Aipc32' `
+    ($install -match 'ollama-models\.aipc-32g\.txt')
+Check 'installer renders DEER_FLOW_CONFIG_FILE for Aipc32' `
+    ($install -match "DEER_FLOW_CONFIG_FILE\s*=\s*'\./deer-flow-config\.aipc-32g\.yaml'")
+Check 'installer pins AIPC OpenViking VLM to Qwen4' `
+    ($install -match 'OPENVIKING_VLM_MODEL.*qwen4:35b-a3b' -and
+     $install -match 'qwen4:35b-a3b')
+Check 'installer does not retarget pacgate-api Mid to Qwen4' `
+    (-not ($install -match 'PACGATE_MODEL_MID\s*=\s*qwen4:35b-a3b'))
+Check 'installer does not retarget pacgate-api Low to Qwen4' `
+    (-not ($install -match 'PACGATE_MODEL_LOW\s*=\s*qwen4:35b-a3b'))
+Check 'self-update handoff preserves explicit profile' `
+    ($install -match '(?s)\$childArgs.*?\$ModelProfile')
+
+$composePattern = '\$\{DEER_FLOW_CONFIG_FILE:-\./deer-flow-config\.yaml\}:/app/backend/config\.yaml:ro'
+Check 'production compose parameterizes DeerFlow config mount' `
+    ($prodCompose -match $composePattern)
+Check 'bundle compose parameterizes DeerFlow config mount' `
+    ($bundleCompose -match $composePattern)
+Check '.env.example persists the compact mount by default' `
+    ($envExample -match '(?m)^DEER_FLOW_CONFIG_FILE=\./deer-flow-config\.yaml\s*$')
+
+Check 'package allowlist includes profile renderer' `
+    ($package -match "(?m)^\s*'render-model-profile\.ps1'\s*$")
+Check 'package allowlist includes AIPC pre-pull list' `
+    ($package -match "(?m)^\s*'ollama-models\.aipc-32g\.txt'\s*$")
+Check 'generated AIPC config remains ignored' `
+    ((Get-Content (Join-Path $repo '.gitignore') -Raw) -match 'deer-flow-config\.aipc-32g\.yaml')
+
+Write-Host ("RESULT: {0} failure(s)" -f $failures)
+if ($failures -ne 0) { exit 1 }

@@ -197,7 +197,7 @@ services:
       PACGATE_GENERATE_SETUP_TOKEN: ${PACGATE_GENERATE_SETUP_TOKEN:-1}
     volumes:
       - ./data:/data
-      - ./deer-flow-config.yaml:/app/backend/config.yaml:ro
+      - ${DEER_FLOW_CONFIG_FILE:-./deer-flow-config.yaml}:/app/backend/config.yaml:ro
       - ./deer-flow-extensions-config.json:/app/deer-flow-extensions-config.json:ro
       # Pacgate: add a unified generated-outputs listing endpoint
       # (GET /api/threads/{id}/outputs). Mounted so it survives container

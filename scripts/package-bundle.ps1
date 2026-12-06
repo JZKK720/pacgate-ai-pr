@@ -77,8 +77,10 @@ $IncludeFiles = @(
     'compose.prod.yaml'
     'compose.bundle.yaml'
     'deer-flow-config.yaml'
+    'render-model-profile.ps1'
     'deer-flow-extensions-config.template.json'
     'ollama-models.txt'
+    'ollama-models.aipc-32g.txt'
     'README-client.md'
     '.env.example'
 )

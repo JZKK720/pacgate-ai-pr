@@ -294,7 +294,7 @@ services:
       # "Could not find a part of the path". Mount a persistent folder so
       # officecli outputs survive recreation and land in ./data/office.
       - ./data/office:/mnt/user-data/workspace
-      - ./deer-flow-config.yaml:/app/backend/config.yaml:ro
+      - ${DEER_FLOW_CONFIG_FILE:-./deer-flow-config.yaml}:/app/backend/config.yaml:ro
       - ./deer-flow-extensions-config.json:/app/deer-flow-extensions-config.json:ro
       # Pacgate: add a unified generated-outputs listing endpoint
       # (GET /api/threads/{id}/outputs). Mounted so it survives container
