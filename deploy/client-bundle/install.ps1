@@ -121,6 +121,71 @@ function Set-ClientEnvValue {
         [System.Text.UTF8Encoding]::new($false)
     )
 }
+
+function Get-OpenVikingDesiredConfig {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TemplatePath,
+        [AllowEmptyString()]
+        [string]$RootApiKey = '',
+        [AllowEmptyString()]
+        [string]$PostgresPassword = '',
+        [AllowEmptyString()]
+        [string]$VlmModel = ''
+    )
+
+    $conf = Get-Content $TemplatePath -Raw -Encoding UTF8
+    if ($RootApiKey) {
+        $conf = $conf.Replace('${OPENVIKING_ROOT_API_KEY}', $RootApiKey)
+    }
+    if ($PostgresPassword) {
+        $conf = $conf.Replace('${POSTGRES_PASSWORD}', $PostgresPassword)
+    }
+    if ($VlmModel -and $VlmModel -notmatch '^change-me') {
+        $conf = [regex]::Replace(
+            $conf,
+            '("vlm"\s*:\s*\{[^}]*?"model"\s*:\s*)"[^"]+"',
+            '${1}"' + $VlmModel + '"',
+            [System.Text.RegularExpressions.RegexOptions]::Singleline
+        )
+    }
+    return $conf
+}
+
+function Merge-OpenVikingConfig {
+    param(
+        [Parameter(Mandatory)] [psobject] $Existing,
+        [Parameter(Mandatory)] [psobject] $Desired,
+        [string] $Path = ''
+    )
+
+    foreach ($property in $Desired.PSObject.Properties) {
+        $childPath = if ($Path) { "$Path.$($property.Name)" } else { $property.Name }
+        if ($childPath -eq 'server.root_api_key' -and
+            $Existing.PSObject.Properties[$property.Name]) {
+            continue
+        }
+
+        $existingProperty = $Existing.PSObject.Properties[$property.Name]
+        if ($property.Value -is [psobject] -and
+            $property.Value.PSObject.Properties.Count -gt 0 -and
+            $existingProperty -and
+            $existingProperty.Value -is [psobject]) {
+            $null = Merge-OpenVikingConfig `
+                -Existing $existingProperty.Value `
+                -Desired $property.Value `
+                -Path $childPath
+        }
+        elseif ($existingProperty) {
+            $existingProperty.Value = $property.Value
+        }
+        else {
+            Add-Member -InputObject $Existing -MemberType NoteProperty `
+                -Name $property.Name -Value $property.Value
+        }
+    }
+    return $Existing
+}
 $QmPowerShell = Get-QmPowerShell
 
 # Discrete VRAM in GiB for THIS host, or 0 when the registry cannot answer.
@@ -1249,10 +1314,6 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
         # silent skip is what hid this class of drift.
         Write-Host "[WARN] OPENVIKING_ROOT_API_KEY is unset or still 'change-me' - not re-rendering OPENVIKING_CONF_CONTENT." -ForegroundColor Yellow
     } else {
-        # -Encoding UTF8: PS 5.1 on a Chinese-locale host decodes BOM-less files as
-        # ANSI/GBK; the template carries Chinese text and must stay UTF-8.
-        $conf = Get-Content $ovTemplate -Raw -Encoding UTF8
-        $conf = $conf.Replace('${OPENVIKING_ROOT_API_KEY}', $ovKey)
         # Account-store DB password: compose wires POSTGRES_PASSWORD from
         # PACGATE_DB_PASSWORD, and the ov.conf template ships the literal placeholder
         # ${POSTGRES_PASSWORD}. It must be substituted from the SAME source or a fresh
@@ -1261,8 +1322,9 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
         # serves the file account store instead).
         $ovDbPw = $envVars['PACGATE_DB_PASSWORD']
         if ($ovDbPw -and $ovDbPw -notmatch '^change-me') {
-            $conf = $conf.Replace('${POSTGRES_PASSWORD}', $ovDbPw)
+            $renderDbPassword = $ovDbPw
         } else {
+            $renderDbPassword = ''
             Write-Host "[WARN] PACGATE_DB_PASSWORD unset or placeholder - leaving `${POSTGRES_PASSWORD} in OPENVIKING_CONF_CONTENT; the account store cannot authenticate." -ForegroundColor Yellow
         }
 
@@ -1276,9 +1338,11 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
         # on a client machine would be overwritten by the next update, silently
         # reverting a deliberate upgrade. Unset = keep the template default.
         $ovVlm = $envVars['OPENVIKING_VLM_MODEL']
-        if ($ovVlm -and $ovVlm -notmatch '^change-me') {
-            $conf = [regex]::Replace($conf, '("vlm"\s*:\s*\{[^}]*?"model"\s*:\s*)"[^"]+"', '${1}"' + $ovVlm + '"', [System.Text.RegularExpressions.RegexOptions]::Singleline)
-        }
+        $conf = Get-OpenVikingDesiredConfig `
+            -TemplatePath $ovTemplate `
+            -RootApiKey $ovKey `
+            -PostgresPassword $renderDbPassword `
+            -VlmModel $ovVlm
         $minified = ($conf -replace '(?m)^\s*//.*$', '' -replace '\r?\n', '' -replace '\s{2,}', ' ')
 
         $ovExisting = if ($envVars.ContainsKey('OPENVIKING_CONF_CONTENT')) { $envVars['OPENVIKING_CONF_CONTENT'] } else { '' }
@@ -1362,67 +1426,27 @@ $script:ovConfChanged = $false
 $ovConfFile = ".\openviking\ov.conf"
 $ovConfTpl = ".\openviking\ov.conf.template"
 if ((Test-Path $ovConfFile) -and (Test-Path $ovConfTpl)) {
-    function Merge-OpenVikingConfig {
-        param(
-            [Parameter(Mandatory)] [psobject] $Existing,
-            [Parameter(Mandatory)] [psobject] $Desired,
-            [string] $Path = ''
-        )
-        foreach ($property in $Desired.PSObject.Properties) {
-            $childPath = if ($Path) { "$Path.$($property.Name)" } else { $property.Name }
-            if ($childPath -eq 'server.root_api_key' -and
-                $Existing.PSObject.Properties[$property.Name]) {
-                continue
-            }
-
-            $existingProperty = $Existing.PSObject.Properties[$property.Name]
-            if ($property.Value -is [psobject] -and
-                $property.Value.PSObject.Properties.Count -gt 0 -and
-                $existingProperty -and
-                $existingProperty.Value -is [psobject]) {
-                $null = Merge-OpenVikingConfig `
-                    -Existing $existingProperty.Value `
-                    -Desired $property.Value `
-                    -Path $childPath
-            }
-            elseif ($existingProperty) {
-                $existingProperty.Value = $property.Value
-            }
-            else {
-                Add-Member -InputObject $Existing -MemberType NoteProperty `
-                    -Name $property.Name -Value $property.Value
-            }
-        }
-        return $Existing
-    }
-
     try {
-        $ovTplRaw = Get-Content $ovConfTpl -Raw -Encoding UTF8
         $ovKey = if ($envVars.ContainsKey('OPENVIKING_ROOT_API_KEY')) {
             $envVars['OPENVIKING_ROOT_API_KEY']
         } else { '' }
-        if ($ovKey) {
-            $ovTplRaw = $ovTplRaw.Replace('${OPENVIKING_ROOT_API_KEY}', $ovKey)
-        }
         # Mirror of the render-site substitution: the account-store password
         # placeholder must resolve to PACGATE_DB_PASSWORD (compose maps
         # POSTGRES_PASSWORD from it), otherwise the merged ov.conf keeps a literal
         # ${POSTGRES_PASSWORD} and the account store cannot authenticate.
         $ovDbPw = $envVars['PACGATE_DB_PASSWORD']
         if ($ovDbPw -and $ovDbPw -notmatch '^change-me') {
-            $ovTplRaw = $ovTplRaw.Replace('${POSTGRES_PASSWORD}', $ovDbPw)
+            $mergeDbPassword = $ovDbPw
         } else {
+            $mergeDbPassword = ''
             Write-Host "[WARN] PACGATE_DB_PASSWORD unset or placeholder - the merged ov.conf will keep `${POSTGRES_PASSWORD}; the account store cannot authenticate." -ForegroundColor Yellow
         }
         $ovVlm = $envVars['OPENVIKING_VLM_MODEL']
-        if ($ovVlm -and $ovVlm -notmatch '^change-me') {
-            $ovTplRaw = [regex]::Replace(
-                $ovTplRaw,
-                '("vlm"\s*:\s*\{[^}]*?"model"\s*:\s*)"[^"]+"',
-                '${1}"' + $ovVlm + '"',
-                [System.Text.RegularExpressions.RegexOptions]::Singleline
-            )
-        }
+        $ovTplRaw = Get-OpenVikingDesiredConfig `
+            -TemplatePath $ovConfTpl `
+            -RootApiKey $ovKey `
+            -PostgresPassword $mergeDbPassword `
+            -VlmModel $ovVlm
 
         $ovDesired = $ovTplRaw | ConvertFrom-Json
         $ovConfBefore = Get-Content $ovConfFile -Raw -Encoding UTF8

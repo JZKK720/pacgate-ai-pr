@@ -10,6 +10,7 @@ $bundleComposePath = Join-Path $bundle 'compose.bundle.yaml'
 $envExamplePath = Join-Path $bundle '.env.example'
 $extraModelsPath = Join-Path $bundle 'ollama-models.aipc-32g.txt'
 $packagePath = Join-Path $repo 'scripts\package-bundle.ps1'
+$qmSetupPath = Join-Path $bundle 'setup-qm.ps1'
 $failures = 0
 
 function Check([string]$Name, [bool]$Condition, [string]$Detail = '') {
@@ -31,6 +32,7 @@ $prodCompose = if (Test-Path $prodPath) { Get-Content $prodPath -Raw } else { ''
 $bundleCompose = if (Test-Path $bundleComposePath) { Get-Content $bundleComposePath -Raw } else { '' }
 $envExample = if (Test-Path $envExamplePath) { Get-Content $envExamplePath -Raw } else { '' }
 $package = if (Test-Path $packagePath) { Get-Content $packagePath -Raw } else { '' }
+$qmSetup = if (Test-Path $qmSetupPath) { Get-Content $qmSetupPath -Raw } else { '' }
 
 Check 'installer declares ModelProfile' ($install -match '(?m)^\s*\[ValidateSet\(''Compact'',\s*''Aipc32''\)\]\s*$') `
     'missing validated Compact/Aipc32 parameter'
@@ -90,6 +92,21 @@ Check 'package allowlist includes AIPC pre-pull list' `
     ($package -match "(?m)^\s*'ollama-models\.aipc-32g\.txt'\s*$")
 Check 'generated AIPC config remains ignored' `
     ((Get-Content (Join-Path $repo '.gitignore') -Raw) -match 'deer-flow-config\.aipc-32g\.yaml')
+
+Check 'in-place update fast-forwards origin/main before render' `
+    ($install -match 'git pull --ff-only')
+Check 'in-place update pulls the full GHCR compose stack' `
+    ($install -match 'docker compose -f compose\.prod\.yaml @composeProfileArgs pull')
+Check 'in-place update recreates DeerFlow for bind-mounted profile changes' `
+    ($install -match 'docker compose -f compose\.prod\.yaml @composeProfileArgs up -d')
+Check 'in-place update restarts DeerFlow bind-mounted config' `
+    ($install -match '(?s)Restarting services with bind-mounted code.*restart deer-flow')
+Check 'in-place update restarts existing OpenViking after ov.conf merge' `
+    ($install -match 'if \(\$script:ovConfChanged\)' -and
+     $install -match 'restart openviking')
+Check 'QM re-stage refreshes tracked definitions while preserving runtime .env' `
+    ($qmSetup -match '\$exclude\s*=\s*@\(''\.env'',\s*''node_modules'',\s*''\.generated''\)' -and
+     $qmSetup -match '\.env holds the generated secrets and must never be overwritten')
 
 Write-Host ("RESULT: {0} failure(s)" -f $failures)
 if ($failures -ne 0) { exit 1 }
