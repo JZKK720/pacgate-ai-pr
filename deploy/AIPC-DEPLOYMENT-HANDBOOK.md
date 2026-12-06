@@ -3,7 +3,7 @@
 > Clone the repo on each machine, run the same install steps, and both machines become fully operational with deer-flow research and qm collaboration.
 > Targets release 0.1.28 - handbook updated 2026-10-13
 > Chinese version: [AIPC-DEPLOYMENT-HANDBOOK-ZH.md](AIPC-DEPLOYMENT-HANDBOOK-ZH.md)
-> Prerequisites: Docker Desktop, Ollama, Node.js 24+. `install.ps1` pulls the models listed in `ollama-models.txt`. PowerShell 7 (`pwsh`) is optional - the installer runs on the built-in Windows PowerShell 5.1 as well. (Before 2026-10-11 that claim was false, in two ways: PS 5.1 turns *any* native command that writes to stderr into a terminating error when a redirection is attached, and `docker compose up -d` writes progress to stderr on every run, so the installer aborted before bootstrapping the tenant and admin; and the admin-registration call used the PowerShell 7-only `-SkipHttpErrorCheck` parameter, which 5.1 rejects before sending the request. `install.ps1`, `setup-qm.ps1` and `smoke-deer-flow-outputs.ps1` now route every stderr-writing call through `Invoke-WithNativeStderr` and make API calls through `Invoke-ApiRequest`. See `deploy/defects/DEFECT-ps51-native-stderr.md`.)
+> Prerequisites: Docker Desktop, Ollama, Node.js 24+. `install.ps1` reconciles the compact `ollama-models.txt` plus the Aipc32 extra list and skips tags already present in `ollama list`. PowerShell 7 (`pwsh`) is optional - the installer runs on the built-in Windows PowerShell 5.1 as well. (Before 2026-10-11 that claim was false, in two ways: PS 5.1 turns *any* native command that writes to stderr into a terminating error when a redirection is attached, and `docker compose up -d` writes progress to stderr on every run, so the installer aborted before bootstrapping the tenant and admin; and the admin-registration call used the PowerShell 7-only `-SkipHttpErrorCheck` parameter, which 5.1 rejects before sending the request. `install.ps1`, `setup-qm.ps1` and `smoke-deer-flow-outputs.ps1` now route every stderr-writing call through `Invoke-WithNativeStderr` and make API calls through `Invoke-ApiRequest`. See `deploy/defects/DEFECT-ps51-native-stderr.md`.)
 
 ## ⚠️ Significant findings (2026-09-02) — read before deploying AIPC #2
 
@@ -102,7 +102,7 @@ If you later want shared matter data across both machines, connect them with a p
   the previous release (see Stage 1). A PAT or
   `gh auth login` is only required if you intend to push.
 - Docker Desktop running on both AIPCs
-- Ollama running on both AIPCs (`install.ps1` pulls the models it needs)
+- Ollama running on both AIPCs (`install.ps1` pulls only models missing from the selected profile union)
 - `ollama signin` completed on each AIPC if the cloud-tagged deepseek models are in use
 - Node.js 24+ installed on both AIPCs (for qm)
 - **No `docker login ghcr.io` needed** — the Pacgate runtime images are published as
@@ -334,13 +334,31 @@ Generate secrets if you need them:
 Run the installer:
 
 ```powershell
-.\install.ps1
+.\install.ps1 -ModelProfile Aipc32
 ```
 
-The installer pulls the (public, no-login) GHCR images, renders `OPENVIKING_CONF_CONTENT`
-and `deer-flow-extensions-config.json` from the `.env` secrets, starts the Docker Compose
-stack, and pulls the Ollama models listed in `ollama-models.txt`. If models are already
-pulled, this step is fast.
+The AIPC profile renders Qwen4 as local master and Inkling Mini as local sub.
+The installer pulls the public, no-login GHCR images, renders
+`OPENVIKING_CONF_CONTENT` and `deer-flow-extensions-config.json` from the `.env`
+secrets, starts Docker Compose, and reconciles the compact plus AIPC model lists.
+Models already present in `ollama list` are not downloaded again.
+
+### 2026-12 model roles
+
+| Role | Model |
+|---|---|
+| Cloud master | `inkling-2-small:cloud` |
+| Cloud utility | `minimax-m3.1-flash:cloud` |
+| Cloud specialist | `deepseek-v4.1-flash:1017-cloud` |
+| Local master | `qwen4:35b-a3b` |
+| Local sub | `inkling-2-mini:26b-a5b` |
+| Compact / quick fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
+| Embeddings | `nomic-embed-text:latest` |
+
+Qwen4 and Inkling Mini do not fit entirely in the 16 GB dGPU. The Aipc32
+capacity policy explicitly evaluates the 32 GB system-RAM pool, keeps an 8 GB
+host reserve, and reports `FITS_WITH_OFFLOAD`. It is an honest mixed-residency
+profile, not a claim of 100% GPU residency.
 
 Verify the core stack:
 
@@ -437,22 +455,30 @@ curl.exe -s -X POST http://localhost:1933/mcp -H "X-API-Key: $key" -H "Content-T
 
 Expected: a tool list including `find`, `search`, `read`, `remember`.
 
-### The extraction model is a per-machine tier
+### OpenViking uses embedding and VLM roles separately
 
-OpenViking turns sessions into long-term memory with a local model whose size must
-FIT the machine's GPU. **A model that does not fit does not raise an error:**
-extraction still reports memory operations while writing none, so the stack looks
-healthy while memory quietly stops growing. Two settings, both in `.env`:
+OpenViking does not use a chat model as its vector embedding. It keeps
+`nomic-embed-text` at 768 dimensions, while chunking and parsing remain
+algorithmic. The VLM role performs semantic memory extraction and optional image
+understanding.
+
+The installer renders these settings:
 
 | Setting | Purpose |
 |---|---|
-| (template default) | `nemotron-3.5-bolt:e4b-q8_0`, 9.8 GB. Fits the 16 GB card in an HX370/HX470 AIPC. Correct for every standard install. |
-| `OPENVIKING_VLM_MODEL` | Opt UP on a big-memory machine only, e.g. `nemotron-3.5-bolt:74b-a9b-iq2` (24 GB) on a Ryzen AI MAX 395 with 128 GB unified. |
+| Compact template | `nemotron-3.5-bolt:e4b-q8_0`, 9.8 GB. The full-dGPU fallback. |
+| `Aipc32` override | `qwen4:35b-a3b` for the VLM/extraction role, using the same mixed-residency local master as DeerFlow. |
+| `nomic-embed-text` | Dedicated 0.27 GB embedding encoder, unchanged at 768 dimensions. |
 
 `OPENVIKING_VLM_MODEL` lives in `.env` because `.env` survives `git pull`; editing
 `openviking/ov.conf.template` on a client machine would be silently reverted by the
-next update. `scripts/test-aipc-capacity-fit.ps1` fails if the shipping template pin
-plus the embedder exceeds the 16 GB card, so the default cannot regress.
+next update. On an existing bundle, the installer also merges the deploy-owned
+properties into `openviking/ov.conf` and restarts OpenViking when that runtime
+file changes.
+
+Temperature and `top_p` are generation controls for the VLM/chat endpoint. They
+do not replace chunk size or retrieval `top_k`. Any future tuning requires a
+fixed memory/answer regression set and before/after measurements.
 
 When testing memory, do NOT check for a unique token you wrote: extraction
 consolidates facts into entity documents and legitimately rewrites or drops
@@ -733,7 +759,8 @@ Run this checklist on each AIPC independently.
 ### Ollama
 
 - [ ] `ollama list` shows the required models
-- [ ] **The shipped default model (`models[0]`, ~9.8 GB) fits this host, or install was run with `-AllowCloudDefault`** - `install.ps1` stops before finishing when it does not fit; verify with `pwsh -File scripts/test-aipc-capacity-fit.ps1 -VramGB <host VRAM>`. `ollama ps` reporting GPU says nothing about whether the default can load - on a 4 GB iGPU it cannot
+- [ ] `models[0]` is Qwen4 for Aipc32, and the capacity gate reports `FITS_WITH_OFFLOAD` for 32 GB RAM + 16 GB dGPU. This is mixed residency, not a 100% GPU claim.
+- [ ] `ollama list` already contains Qwen4 and Inkling Mini, so the update does not pull them again; missing tags are the only values reconciled.
 - [ ] **`ollama ps` shows a GPU, not `100% CPU`** - run `scripts/test-ollama-gpu-residency.ps1`, it must exit 0
 - [ ] deer-flow can call Ollama for inference
 - [ ] qm can call Ollama for inference
@@ -808,19 +835,21 @@ docker compose -f compose.qm.yaml down
 
 ```powershell
 cd C:\pacgate-ai-pr\deploy\client-bundle
-.\install.ps1 -Update
+.\install.ps1 -Update -ModelProfile Aipc32
 ```
 
-`-Update` now does all of the following, so a separate `git pull` is no longer
-needed (it was the most easily forgotten step, and forgetting it silently ran
-new images against old config):
+Run `-ModelProfile Aipc32` once for every legacy bundle. The profile is persisted,
+so later runs can return to `.\install.ps1 -Update`. `-Update` does all of the
+following, so a separate `git pull` is no longer needed:
 
 | Step | What it does |
 | --- | --- |
-| 1 | Refreshes the repo working tree (fast-forward only) |
-| 2 | Re-renders the MCP config from the template, backing up any change |
-| 3 | Pulls new GHCR images |
-| 4 | Restarts the stack, and reloads nginx |
+| 1 | Fast-forwards `origin/main` only |
+| 2 | Re-renders the AIPC DeerFlow picker and OpenViking VLM config |
+| 3 | Reconciles only missing Ollama tags |
+| 4 | Pulls the full public GHCR compose stack |
+| 5 | Recreates/restarts affected main-stack services |
+| 6 | Refreshes tracked QM definitions while preserving its `.env` secrets |
 
 **It refuses, rather than guessing, when the machine has local work:**
 
@@ -964,17 +993,17 @@ re-running the job there changes nothing. Update first.
 
 ### Switch models
 
-deer-flow (research workspace):
-1. Edit `deer-flow-config.yaml` - reorder the `models` list (first entry = default)
-2. Restart: `docker compose -f compose.prod.yaml restart deer-flow`
+Use the installer profile. Do not edit the tracked `deer-flow-config.yaml` on a
+client and expect an update to preserve it.
 
-qm (co-working workspace):
-1. Edit `deploy/client-bundle/qm-pacgate/qm.config.jsonc` if the model set changes
-2. Recreate core (compose keeps the patch mounts, so the routing stays durable):
-   ```powershell
-   cd C:\pacgate-ai-pr\deploy\client-bundle\qm-pacgate
-   docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core
-   ```
+```powershell
+.\install.ps1 -Update -ModelProfile Aipc32
+# or return to the 9.8 GB compact profile:
+.\install.ps1 -Update -ModelProfile Compact
+```
+
+QM primary generation is Inkling Small, while MiniMax handles detect/title/judge
+calls. DeepSeek 1017 remains registered as a specialist fallback.
 
 ### Register new users
 
@@ -1014,7 +1043,13 @@ docker compose -f compose.prod.yaml logs -f deer-flow
 - The PkuLaw connector token is expired. Regenerate it at `https://mcp.pkulaw.com` and set `PKULAW_API_KEY` in `.env` if China-law search is needed during the pilot.
 - The Firecrawl web lane is off until a key is pasted. Set `FIRECRAWL_API_KEY` in `deploy/client-bundle/.env` and restart; one value arms the `/api/search` connector, the agent's `pacgate_web_search` / `pacgate_web_scrape` tools, and (via `setup-qm.ps1`) the QM sandbox's `firecrawl-qm` CLI. Verify with `curl -s http://localhost:8089/pacgate/api/search/health` - the `firecrawl` row flips to `available=true`. With no key, all three surfaces report "not configured" and nothing else changes.
 - Four WASM crates (citation-check, clause-parser, doc-validator, rule-engine) remain stubs. These are future-blueprint work and do not affect Phase 1 pilot functionality.
-- **Model selection:** the API defaults to models that may not exist on the target machine. After Stage 3, apply per-tenant model overrides so the LLM tiers point at models actually present in `ollama list` on that machine. Recommended pilot set (benchmarked 2026-08-28): `gemma4:12b-it-qat` (Main — 13s/tool-round, schema-valid tool calls, verified end-to-end), `qwen3.8:27b-mtp-q4_K_M` (Mid — 73s/tool-round, stronger quality for batch tabular review), `nomic-embed-text:latest` (embeddings). Avoid reasoning-mode models (e.g. nemotron) for interactive tiers — they can hang long docx generations.
+- **Model selection:** use the role table and the Aipc32/Compact profile commands
+  above. Do not hand-edit a legacy install to match another AIPC; the installer
+  persists `DEER_FLOW_CONFIG_FILE` and rerenders from the tracked source.
+- **Tuning:** temperature and `top_p` are per-lane generation settings. Start
+  with `temperature: 0.1` and `top_p: 0.9` for structured legal work. Change
+  chunk size, retrieval `top_k`, or sampling only with a fixed regression corpus
+  and before/after results.
 - **Large PDFs need the outline lane to work.** Uploaded PDFs are converted to Markdown so the agent can read them. The image prefers `pymupdf4llm` and falls back to MarkItDown; only `pymupdf4llm` reproduces a PDF's heading hierarchy. If the fallback runs, the agent is told "No structural headings detected", gets no section map, and a long document becomes unnavigable — it then re-reads the same file turn after turn until the run hits its step ceiling. This is a real observed failure mode (2026-11-06), not a cosmetic issue. Verify after any image rebuild with:
 
   ```powershell

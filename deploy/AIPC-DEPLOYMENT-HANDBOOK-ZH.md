@@ -3,7 +3,7 @@
 > 在每台机器上克隆仓库，运行相同的安装步骤，两台机器即可完全运行 deer-flow 研究与 qm 协作。
 > 版本 0.1.28 - 2026-10-13
 > 英文版本：[AIPC-DEPLOYMENT-HANDBOOK.md](AIPC-DEPLOYMENT-HANDBOOK.md)
-> 前置条件：Docker Desktop、Ollama、Node.js 24+。`install.ps1` 会拉取 `ollama-models.txt` 中列出的模型。
+> 前置条件：Docker Desktop、Ollama、Node.js 24+。`install.ps1` 会对比紧凑模型表与 Aipc32 附加模型表，已存在于 `ollama list` 的标签不会重复下载。
 
 ## ⚠️ 重要发现（2026-09-02）— 部署 AIPC #2 前请先阅读
 
@@ -98,7 +98,7 @@ AIPC #2 必须拉取**更新后**的代码（见 Stage 1），以获得这些修
   不要克隆 `pacgate-ai/pacgate-ai-pr` 镜像：它落后 44 个提交，compose 仍固定 0.2.32，
   克隆它部署的是**上一个版本**（见 Stage 1）。仅当需要推送时才需 PAT 或 `gh auth login`。
 - 两台 AIPC 上都运行 Docker Desktop
-- 两台 AIPC 上都运行 Ollama（`install.ps1` 会拉取它需要的模型）
+- 两台 AIPC 上都运行 Ollama（`install.ps1` 只拉取所选配置中缺失的模型）
 - 如果使用带 cloud 标签的 deepseek 模型，每台 AIPC 上完成 `ollama signin`
 - 两台 AIPC 上都安装 Node.js 24+（供 qm 使用）
 - PowerShell 7（`pwsh`）可选 —— 安装脚本在系统自带的 PowerShell 5.1 上同样可以
@@ -310,12 +310,34 @@ OPENVIKING_API_KEY=<生成一个 32 字符十六进制字符串>
 运行安装程序：
 
 ```powershell
-.\install.ps1
+.\install.ps1 -ModelProfile Aipc32
 ```
 
-安装程序会拉取（公开、无需登录的）GHCR 镜像，从 `.env` 密钥渲染
-`OPENVIKING_CONF_CONTENT` 和 `deer-flow-extensions-config.json`，启动 Docker Compose
-栈，并拉取 `ollama-models.txt` 中列出的 Ollama 模型。如果模型已拉取，此步骤很快。
+Aipc32 配置把 Qwen4 设为本地主模型、Inkling Mini 设为本地副模型。安装器会
+拉取公开且无需登录的 GHCR 镜像，从 `.env` 密钥渲染
+`OPENVIKING_CONF_CONTENT` 和 `deer-flow-extensions-config.json`，启动 Docker Compose，
+并对比紧凑模型表与 AIPC 模型表。已存在于 `ollama list` 的模型不会重复下载。
+
+### 2026-12 模型角色
+
+| 角色 | 模型 |
+|---|---|
+| 云端主模型 | `inkling-2-small:cloud` |
+| 云端辅助模型 | `minimax-m3.1-flash:cloud` |
+| 云端专家回退模型 | `deepseek-v4.1-flash:1017-cloud` |
+| AIPC 本地主模型 | `qwen4:35b-a3b` |
+| AIPC 本地副模型 | `inkling-2-mini:26b-a5b` |
+| 紧凑/快速回退与 pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
+| 嵌入模型 | `nomic-embed-text:latest` |
+
+Qwen4（36 GB）与 Inkling Mini（19 GB）无法完全装入 16 GB 独显。Aipc32
+容量策略会显式计算 32 GB 系统内存、16 GB 独显，并保留 8 GB 系统预留，最终
+应报告 `FITS_WITH_OFFLOAD`；这不是"100% GPU 驻留"。
+
+OpenViking 保持两个独立角色：`nomic-embed-text` 负责 768 维嵌入，
+Qwen4 负责 VLM/语义抽取或图像理解。分块与解析仍是确定性算法，不需要第三个
+生成模型。`temperature`/`top_p` 是生成参数，不可与检索 `top_k` 混淆；分块
+大小、检索 `top_k` 与采样参数必须各自通过固定回归集验证。
 
 验证核心栈：
 
@@ -641,7 +663,8 @@ docker network connect pacgate-ai-bundle_default qm-pacgate-core
 ### Ollama
 
 - [ ] `ollama list` 显示所需模型
-- [ ] **随包发布的默认模型（`models[0]`，约 9.8 GB）能在本机加载，或安装时使用了 `-AllowCloudDefault`** - 装不下时 `install.ps1` 会在完成前停止；用 `pwsh -File scripts/test-aipc-capacity-fit.ps1 -VramGB <主机显存>` 复核。`ollama ps` 显示 GPU 并不能说明默认模型能加载 - 在 4 GB 核显上它装不下
+- [ ] Aipc32 的 `models[0]` 为 Qwen4，容量检查针对 32 GB 内存 + 16 GB 独显报告 `FITS_WITH_OFFLOAD`，而不是声称完全驻留独显
+- [ ] `ollama list` 已包含 Qwen4 与 Inkling Mini；升级只补缺失标签
 - [ ] **`ollama ps` 的 PROCESSOR 列显示 GPU，而不是 `100% CPU`** - 运行 `scripts/test-ollama-gpu-residency.ps1`，退出码必须为 0
 - [ ] deer-flow 可以调用 Ollama 进行推理
 - [ ] qm 可以调用 Ollama 进行推理
@@ -713,18 +736,21 @@ docker compose -f compose.qm.yaml down
 
 ```powershell
 cd C:\pacgate-ai-pr\deploy\client-bundle
-.\install.ps1 -Update
+.\install.ps1 -Update -ModelProfile Aipc32
 ```
 
-`-Update` 现在会自动完成以下全部工作，因此**不再需要单独执行 `git pull`**
-（那一步最容易被遗忘，而一旦遗忘，就会让新镜像配上旧配置静默运行）：
+每台已有旧版完整套件的机器需显式运行一次 Aipc32 升级。配置会写入
+`.env`；之后的更新可直接执行 `.\install.ps1 -Update`。
+`-Update` 会自动完成以下全部工作，因此**不再需要单独执行 `git pull`**：
 
 | 步骤 | 作用 |
 | --- | --- |
-| 1 | 刷新仓库工作区（仅快进 fast-forward） |
-| 2 | 从模板重新渲染 MCP 配置，变更前先备份 |
-| 3 | 拉取新的 GHCR 镜像 |
-| 4 | 重启技术栈，并重载 nginx |
+| 1 | 仅快进更新 `origin/main` |
+| 2 | 重新渲染 AIPC DeerFlow 选择器与 OpenViking VLM 配置 |
+| 3 | 只补缺失的 Ollama 标签 |
+| 4 | 拉取完整公开 GHCR compose 镜像栈 |
+| 5 | 重建/重启受影响的主栈服务 |
+| 6 | 刷新 QM 的仓库定义，同时保留其 `.env` 密钥 |
 
 **当机器上存在本地改动时，它会拒绝执行而不是猜测：**
 
@@ -858,17 +884,16 @@ Invoke-RestMethod -Uri "http://localhost:8089/pacgate/api/documents/<文档-id>/
 
 ### 切换模型
 
-deer-flow（研究工作空间）：
-1. 编辑 `deer-flow-config.yaml` — 重新排序 `models` 列表（第一项 = 默认）
-2. 重启：`docker compose -f compose.prod.yaml restart deer-flow`
+请使用安装器配置，不要在客户机手改仓库跟踪的 `deer-flow-config.yaml`：
 
-qm（协作工作空间）：
-1. 若模型集变更，编辑 `deploy/client-bundle/qm-pacgate/qm.config.jsonc`
-2. 重建核心（compose 保留补丁挂载，路由持久）：
-   ```powershell
-   cd C:\pacgate-ai-pr\deploy\client-bundle\qm-pacgate
-   docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core
-   ```
+```powershell
+.\install.ps1 -Update -ModelProfile Aipc32
+# 或返回 9.8 GB 紧凑配置：
+.\install.ps1 -Update -ModelProfile Compact
+```
+
+QM 的主生成模型为 Inkling Small；MiniMax 负责 detect/title/judge。
+DeepSeek 1017 仍作为注册的专家回退模型保留。
 
 ### 注册新用户
 
@@ -909,13 +934,11 @@ docker compose -f compose.prod.yaml logs -f deer-flow
   需要中国法律搜索时在 `.env` 中设置 `PKULAW_API_KEY`。
 - 四个 WASM crate（citation-check、clause-parser、doc-validator、rule-engine）
   仍是桩。这些是未来蓝图工作，不影响 Phase 1 试点功能。
-- **模型选择：** API 默认使用目标机器上可能不存在的模型。Stage 3 之后，应用
-  按租户的模型覆盖，使 LLM 层级指向该机器 `ollama list` 中实际存在的模型。
-  推荐的试点集（2026-08-28 基准测试）：`gemma4:12b-it-qat`（Main — 13 秒/工具轮，
-  模式有效的工具调用，端到端验证）、`qwen3.8:27b-mtp-q4_K_M`（Mid — 73 秒/工具轮，
-  批量表格审查质量更强）、`nomic-embed-text:latest`（嵌入）。交互层级避免使用
-  推理模式模型（例如 nemotron）——它们可能挂起长 docx 生成。SQL 模板见
-  `plans/007-aipc-full-installation-handoff.md` 附录 A。
+- **模型选择：** 使用本文角色表与 Aipc32/Compact 安装器配置。不要逐台复制或
+  手改旧版配置；`DEER_FLOW_CONFIG_FILE` 会由安装器持久化，并从仓库跟踪源重新渲染。
+- **参数调优：** 结构化法律工作先用 `temperature: 0.1` 与 `top_p: 0.9`。
+  分块大小、检索 `top_k`、生成 `top_k` 或采样参数的变更，必须有固定回归集和
+  前后证据。
 
 ## 引用的文件
 

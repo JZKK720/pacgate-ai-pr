@@ -106,9 +106,29 @@ heading rather than repeated as release-note bullets.
 - Knowledge graph: 935 nodes, 2220 edges, 49 communities
 - Staff-facing user handbooks (EN/ZH) at `docs/PACGATE-LAW-STAFF-HANDBOOK*.md` with PDF exports
 
-### Model policy (decided 2026-08-30)
+### Model policy (updated 2026-12-06)
 
-Workflow tiers run on-device. The **client runtime** (`deploy/client-bundle/deer-flow-config.yaml`) defaults to local `ornith-1.5:9b/35b` and `nemotron-3.5-lightning:30b` for research; `nomic-embed-text` is used for RAG embeddings. The **dev/CI reference** config (`deploy/deer-flow-pacgate/config.yaml`) uses cloud-routed `deepseek-*-cloud` tags for speed. qm uses `glm-5.3-flash:cloud` via `PI_MODEL`. The firm accepts prompt egress to ollama.com for chat generation; document storage, RAG, and memory extraction never leave the AIPC. `ollama signin` is an install precondition for cloud-tagged models.
+| Role | Model |
+|---|---|
+| Cloud master | `inkling-2-small:cloud` |
+| Cloud utility | `minimax-m3.1-flash:cloud` |
+| Cloud specialist fallback | `deepseek-v4.1-flash:1017-cloud` |
+| AIPC local master | `qwen4:35b-a3b` |
+| AIPC local sub | `inkling-2-mini:26b-a5b` |
+| Compact / quick local fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
+| RAG + OpenViking embeddings | `nomic-embed-text:latest` |
+
+The AIPC 32 GB RAM + 16 GB RX 7600 XT profile uses mixed system-RAM / dGPU
+residency for Qwen4 (36 GB) and Inkling Mini (19 GB); neither is presented as
+fully resident on the dGPU. Nemotron remains the compact, fast fallback. The
+same Nomic embedding model is used by Pacgate RAG and OpenViking, while
+OpenViking chunking is algorithmic and its Qwen4 VLM call handles semantic
+extraction or images. No extra standalone generative model is required.
+
+The firm accepts prompt egress to ollama.com for explicitly selected chat and
+QM generation. Automatic DeerFlow escalation remains local. File storage,
+RAG embeddings, and OpenViking embedding generation stay on the AIPC.
+`ollama signin` remains a precondition for cloud-tagged models.
 
 ## Quick deploy
 
@@ -118,6 +138,17 @@ Clone on each AIPC and follow the handbook:
 git clone https://github.com/JZKK720/pacgate-ai-pr.git
 cd pacgate-ai-pr
 ```
+
+For an existing legacy Pacgate bundle, upgrade in place rather than re-cloning:
+
+```powershell
+cd C:\pacgate-ai-pr\deploy\client-bundle
+.\install.ps1 -Update -ModelProfile Aipc32
+```
+
+The first update records the profile in `.env`; later `-Update` runs preserve it.
+The installer fast-forwards the repo, pulls public GHCR images, reconciles only
+missing Ollama tags, refreshes QM, and updates running config state.
 
 Read `deploy/AIPC-DEPLOYMENT-HANDBOOK.md` for the full step-by-step install guide. GHCR runtime images are public — no `docker login` needed.
 

@@ -60,9 +60,27 @@
 - 知识图谱：935 节点、2220 条边、49 个社区
 - 面向员工的用户手册（中英双语）位于 `docs/PACGATE-LAW-STAFF-HANDBOOK*.md`，附 PDF 导出
 
-### 模型策略（2026年8月30日确定）
+### 模型策略（2026 年 12 月 6 日更新）
 
-工作流各层级在设备本地运行。**客户运行时**（`deploy/client-bundle/deer-flow-config.yaml`）默认使用本地 `ornith-1.5:9b/35b` 与 `nemotron-3.5-lightning:30b` 用于检索；`nomic-embed-text` 用于 RAG 嵌入。**开发/CI 参考配置**（`deploy/deer-flow-pacgate/config.yaml`）使用云端路由的 `deepseek-*-cloud` 标签以提速。qm 通过 `PI_MODEL` 使用 `glm-5.3-flash:cloud`。事务所接受对话生成提示词经 ollama.com 处理；文件存储、RAG 与记忆抽取始终不离开 AIPC。`ollama signin` 为云端标签模型的安装前置条件。
+| 角色 | 模型 |
+|---|---|
+| 云端主模型 | `inkling-2-small:cloud` |
+| 云端辅助模型 | `minimax-m3.1-flash:cloud` |
+| 云端专家回退模型 | `deepseek-v4.1-flash:1017-cloud` |
+| AIPC 本地主模型 | `qwen4:35b-a3b` |
+| AIPC 本地副模型 | `inkling-2-mini:26b-a5b` |
+| 小型/快速回退与 pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
+| RAG + OpenViking 嵌入 | `nomic-embed-text:latest` |
+
+AIPC 的 32 GB 内存 + 16 GB RX 7600 XT 配置采用系统内存与独显混合驻留来
+运行 Qwen4（36 GB）和 Inkling Mini（19 GB）；两者都不能被描述为完全驻留在
+独显中。Nemotron 保留为紧凑、快速回退。Pacgate RAG 与 OpenViking 共用同一
+Nomic 嵌入模型；OpenViking 分块是确定性算法，Qwen4 的 VLM 仅承担语义抽取
+或图像理解，因此暂时不需要第三个生成模型。
+
+事务所接受显式选择聊天与 QM 生成时将提示词发送到 ollama.com；DeerFlow 的
+自动升级仍只走本地。文件存储、RAG 嵌入与 OpenViking 嵌入保持在 AIPC 本地。
+云端标签模型仍需先执行 `ollama signin`。
 
 ## 快速部署
 
@@ -72,6 +90,17 @@
 git clone https://github.com/JZKK720/pacgate-ai-pr.git
 cd pacgate-ai-pr
 ```
+
+已部署旧版完整套件的机器不应重新克隆，而应原地升级：
+
+```powershell
+cd C:\pacgate-ai-pr\deploy\client-bundle
+.\install.ps1 -Update -ModelProfile Aipc32
+```
+
+首次升级会把模型配置写入 `.env`；后续 `-Update` 可不重复传
+`-ModelProfile`。安装器会仅快进更新仓库、拉取公开 GHCR 镜像、只补齐缺失的
+Ollama 标签、刷新 QM，并更新运行中配置。
 
 完整分步安装指南见 `deploy/AIPC-DEPLOYMENT-HANDBOOK.md`。GHCR 运行时镜像为公开包，无需 `docker login`。
 

@@ -4,15 +4,28 @@
 
 1. Install Docker Desktop (https://docs.docker.com/desktop/)
 2. Install Ollama (https://ollama.com) and run `ollama signin` (the research
-   chat models route through ollama.com; see `ollama-models.txt`)
+   chat models route through ollama.com; see `ollama-models.txt` and
+   `ollama-models.aipc-32g.txt`)
 3. Clone the repo: `git clone https://github.com/JZKK720/pacgate-ai-pr.git`
    and work in `pacgate-ai-pr\deploy\client-bundle`
 4. Copy `.env.example` to `.env` and fill in all five values — DB password,
    JWT secret, tenant id, and **both OpenViking keys** (32-char hex each; the
    installer stops without them)
-5. Run: `.\install.ps1` (pulls public GHCR images — no docker login — and the
-   Ollama models, and renders the OpenViking configs)
+5. On the 32 GB RAM + 16 GB RX 7600 XT AIPC, run:
+   `.\install.ps1 -ModelProfile Aipc32`. It renders Qwen4 as local master and
+   Inkling Mini as local sub, pulls public GHCR images (no Docker login), and
+   renders OpenViking config.
 6. Open browser: `http://localhost:8089`
+
+For an existing Pacgate bundle, do not re-clone or overwrite `.env`:
+
+```powershell
+.\install.ps1 -Update -ModelProfile Aipc32
+```
+
+This first in-place update records the profile. Later updates can use
+`.\install.ps1 -Update` and the saved profile is preserved. Already-installed
+Ollama models are not downloaded again.
 
 Full step-by-step (tenant seeding, model overrides, qm, acceptance):
 see `deploy/AIPC-DEPLOYMENT-HANDBOOK.md`.
@@ -74,33 +87,57 @@ qm runs separately from the main Docker Compose stack. To set it up:
 
 ## Switching models
 
-### deer-flow (research workspace)
-1. Edit `deer-flow-config.yaml` — reorder the `models` list (first entry = default)
-2. Restart: `docker compose -f compose.prod.yaml restart deer-flow`
+Use the profile command rather than editing the tracked config:
 
-### qm (co-working workspace)
-1. Edit `qm-pacgate/qm.config.jsonc` — change `MODEL_NAME`
-2. Restart: `cd qm-pacgate && npm exec qm -- down && npm exec qm -- up`
+```powershell
+.\install.ps1 -Update -ModelProfile Aipc32
+```
 
-### If a model does not fit
+The Aipc32 profile renders an ignored `deer-flow-config.aipc-32g.yaml`, so repo
+updates cannot overwrite a machine-local picker. To return to the compact
+Nemotron roster, run `.\install.ps1 -Update -ModelProfile Compact`.
 
-The shipped picker only offers models that fit a 16 GB card. Two large models
-that used to be listed (a 25 GB 30B and a 22 GB 35B) are withdrawn, as is the
-17 GB default for the API's Mid workflow tier. The reason is worth knowing: on
-an AIPC an oversized model does **not** report an error. The machine loads it,
-spills to CPU, and the run looks like a hang with no output. That is the symptom
-that made these machines look broken, and nothing in the logs says "too big".
+| Role | Model |
+|---|---|
+| Cloud master | `inkling-2-small:cloud` |
+| Cloud utility | `minimax-m3.1-flash:cloud` |
+| Cloud specialist fallback | `deepseek-v4.1-flash:1017-cloud` |
+| Local master | `qwen4:35b-a3b` |
+| Local sub | `inkling-2-mini:26b-a5b` |
+| Compact / quick fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
+| Embeddings | `nomic-embed-text:latest` |
 
-If you add a model yourself, check it first:
+Qwen4 (36 GB) and Inkling Mini (19 GB) use explicit mixed RAM/dGPU residency;
+neither is fully resident on the 16 GB card. Automatic DeerFlow utility lanes
+stay on Qwen4 so they do not add another hidden local model swap. Nemotron stays
+available as the compact fallback and pacgate workflow Mid/Low model.
+
+OpenViking has two independent model roles:
+
+- `nomic-embed-text` is the required 768-dimensional embedding encoder. It is not
+  a chat or chunking model.
+- Qwen4 is the Aipc32 VLM/extraction model. Chunk boundaries are still produced
+  by parsers/splitters, not by a third generative model.
+
+Temperature and `top_p` are per-lane generation settings. True fine-tuning is not
+required for this roster. Do not treat generation `top_k` as RAG retrieval
+`top_k`, and do not change chunk size, retrieval `top_k`, temperature, or
+`top_p` without a fixed before/after regression corpus.
+
+To inspect the effective AIPC capacity policy:
 
 ```powershell
 # from the repo root
-.\scripts\test-aipc-capacity-fit.ps1
+.\deploy\client-bundle\render-model-profile.ps1 `
+  -OutputPath "$env:TEMP\deer-flow-aipc32.yaml"
+pwsh -File .\scripts\test-aipc-capacity-fit.ps1 `
+  -Config "$env:TEMP\deer-flow-aipc32.yaml" `
+  -VramGB 16 -SystemRamGB 32 -AllowMixedResidency -Report
 ```
 
-It reports each model's measured size against this machine's budget and says
-whether it fits. A model that does not fit will not produce an error at runtime -
-it will just be slow, or appear stuck.
+The report uses `FITS_VRAM`, `FITS_WITH_OFFLOAD`, or `OVER_CAP`. A model that is
+only offload-fit must be tested for cold-load and warm-generation latency rather
+than described as fully GPU resident.
 
 ## Smoke testing the deer-flow outputs listing
 
@@ -140,12 +177,25 @@ in place for manual inspection.
 
 ## Updating
 
-Run: `.\install.ps1 -Update`
+For the 2026-12 model migration, existing machines run once:
+
+```powershell
+.\install.ps1 -Update -ModelProfile Aipc32
+```
+
+Subsequent updates:
+
+```powershell
+.\install.ps1 -Update
+```
 
 This pulls the latest repository content (`git pull --ff-only`), pulls new GHCR
-images and restarts containers. Your data is preserved:
+images, reconciles only missing Ollama tags, refreshes the QM deployment
+definition, and restarts/recreates affected containers. It preserves:
 - `./data/tenants/` (volume mount) — matters, documents, memory
 - Postgres data (named volume) — metadata database
+- `.env`, QM secrets, existing OpenViking root/service keys, and other machine
+  state
 
 `-Update` also repairs two generated values that older releases left wrong. Both
 are additive: an existing value is never overwritten, and no secret is touched.
