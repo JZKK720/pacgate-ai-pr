@@ -1301,7 +1301,6 @@ if (Test-Path $envPath) {
     foreach ($entry in $profileValues.GetEnumerator()) {
         Set-ClientEnvValue -Path $envPath -Name $entry.Key -Value $entry.Value
         $envVars[$entry.Key] = $entry.Value
-        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
     }
     if ($profileValues.Count -gt 0) {
         Write-Host "     Persisted $($profileValues.Keys -join ', ') for $EffectiveModelProfile" -ForegroundColor DarkGray

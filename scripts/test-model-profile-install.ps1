@@ -118,6 +118,8 @@ Check 'installer renders DEER_FLOW_CONFIG_FILE for Aipc32' `
 Check 'installer pins AIPC OpenViking VLM to Qwen4' `
     ($install -match 'OPENVIKING_VLM_MODEL.*qwen4:35b-a3b' -and
      $install -match 'qwen4:35b-a3b')
+Check 'installer does not write a generic process environment variable' `
+    (-not ($install -match '\[Environment\]::SetEnvironmentVariable'))
 Check 'installer does not retarget pacgate-api Mid to Qwen4' `
     (-not ($install -match 'PACGATE_MODEL_MID\s*=\s*qwen4:35b-a3b'))
 Check 'installer does not retarget pacgate-api Low to Qwen4' `
