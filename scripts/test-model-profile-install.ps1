@@ -309,6 +309,23 @@ Check 'package output tells legacy AIPCs to select Aipc32 once' `
 Check 'package output uses a distinct unreleased artifact identity' `
     ($package -match '\$ArtifactVersion' -and
      $package -match 'git rev-parse --short')
+$pathResolverFunction = [regex]::Match(
+    $package,
+    '(?ms)^function Resolve-PackagePath\b.*?^\}'
+)
+Check 'package path resolver supports host-native separators' `
+    ($pathResolverFunction.Success -and
+     $package -match "TrimEnd\(\s*\n?\s*\[char\[\]\]@\(.*DirectorySeparatorChar" -and
+     $package -notmatch "\.Replace\('/', '\\\\'\)")
+if ($pathResolverFunction.Success) {
+    . ([scriptblock]::Create($pathResolverFunction.Value))
+    $pathProbe = Resolve-PackagePath `
+        ([IO.Path]::GetTempPath()) `
+        'deploy/client-bundle/workflows/合同审查.yaml'
+    Check 'package path resolver preserves nested Unicode package paths' `
+        ((Split-Path -Leaf $pathProbe) -eq '合同审查.yaml' -and
+         $pathProbe -match 'workflows')
+}
 $packageProbe = Join-Path ([IO.Path]::GetTempPath()) ("package-version-{0}" -f [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Path $packageProbe | Out-Null

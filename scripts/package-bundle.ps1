@@ -58,12 +58,15 @@ function Get-RepoRelativePath([string]$Path) {
     } else {
         [IO.Path]::GetFullPath((Join-Path $repoRoot $Path))
     }
-    $rootPath = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
-    $rootPrefix = "$rootPath\"
+    $directorySeparator = [IO.Path]::DirectorySeparatorChar
+    $rootPath = [IO.Path]::GetFullPath($repoRoot).TrimEnd(
+        [char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    )
+    $rootPrefix = "$rootPath$directorySeparator"
     if (-not $fullPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw "package source is outside the repository: $Path"
     }
-    return $fullPath.Substring($rootPrefix.Length).Replace('\', '/')
+    return $fullPath.Substring($rootPrefix.Length) -replace '[\\/]', '/'
 }
 
 if (-not (Test-Path $SourceDir)) {
@@ -261,7 +264,19 @@ function Copy-PackageFile([string]$Source, [string]$Destination) {
 
 # Resolve a repo-relative source path (e.g. 'deploy/qm-pacgate').
 function Resolve-RepoPath($rel) {
-    return (Join-Path $repoRoot ($rel -replace '/', '\'))
+    $resolved = $repoRoot
+    foreach ($segment in ($rel -split '[\\/]')) {
+        if ($segment) { $resolved = Join-Path $resolved $segment }
+    }
+    return $resolved
+}
+
+function Resolve-PackagePath([string]$Root, [string]$Relative) {
+    $resolved = $Root
+    foreach ($segment in ($Relative -split '[\\/]')) {
+        if ($segment) { $resolved = Join-Path $resolved $segment }
+    }
+    return $resolved
 }
 
 function Join-PackagePath([string]$Root, [string]$Relative) {
@@ -332,7 +347,7 @@ New-Item -ItemType Directory -Path $staging -Force | Out-Null
 
 foreach ($f in $IncludeFiles) {
     $repoFile = Join-PackagePath $SourceDir $f
-    $dest = Join-Path $staging $f
+    $dest = Resolve-PackagePath $staging $f
     New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
     Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
 }
@@ -342,13 +357,17 @@ foreach ($d in $IncludeDirs) {
     $prefix = "$repoDir/"
     foreach ($repoFile in Get-TrackedPackageFilesBelow $repoDir) {
         $rel = $repoFile.Substring($prefix.Length)
-        $relWithDir = "$d/$rel".Replace('/', '\')
+        $relWithDir = "$d/$rel"
         $skip = $false
         foreach ($ex in $IncludeDirExcludes) {
-            if ($relWithDir -eq $ex -or $relWithDir.StartsWith("$ex\")) { $skip = $true; break }
+            $excluded = $ex.Replace('\', '/')
+            if ($relWithDir -eq $excluded -or $relWithDir.StartsWith("$excluded/")) {
+                $skip = $true
+                break
+            }
         }
         if ($skip) { continue }
-        $dest = Join-Path $staging $relWithDir
+        $dest = Resolve-PackagePath $staging $relWithDir
         New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
         Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
     }
@@ -362,7 +381,7 @@ foreach ($dep in $StagedDeployments) {
     foreach ($repoFile in Get-TrackedPackageFilesBelow $dep.Source) {
         $rel = $repoFile.Substring($prefix.Length)
         if ($depExclude -contains (($rel -split '/')[0])) { continue }
-        $dest = Join-Path $dstRoot ($rel.Replace('/', '\'))
+        $dest = Resolve-PackagePath $dstRoot $rel
         New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
         Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
     }
@@ -370,7 +389,7 @@ foreach ($dep in $StagedDeployments) {
 
 foreach ($asset in $RepoFileAssets) {
     $src = Resolve-RepoPath $asset.Source
-    $dst = Join-Path $staging $asset.Destination
+    $dst = Resolve-PackagePath $staging $asset.Destination
     New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
     Copy-PackageFile -Source $src -Destination $dst
 }
@@ -384,7 +403,7 @@ Set-Content -Path (Join-Path $staging 'VERSION') -Value $ArtifactVersion -Encodi
 # learn to ignore is how a real leak ships.
 $leaks = @()
 foreach ($bad in $Forbidden) {
-    if (Test-Path -LiteralPath (Join-Path $staging $bad)) { $leaks += $bad; continue }
+    if (Test-Path -LiteralPath (Resolve-PackagePath $staging $bad)) { $leaks += $bad; continue }
     $hit = Get-ChildItem -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName.Substring($staging.Length).TrimStart('\', '/') -eq $bad }
     if ($hit) { $leaks += $bad }
