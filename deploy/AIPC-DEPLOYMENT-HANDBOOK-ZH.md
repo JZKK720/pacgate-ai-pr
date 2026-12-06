@@ -1,7 +1,7 @@
 # Pacgate AI - 双 AIPC 部署手册
 
 > 在每台机器上克隆仓库，运行相同的安装步骤，两台机器即可完全运行 deer-flow 研究与 qm 协作。
-> 版本 0.3.13 - 2026-12-06
+> 版本 0.3.14 - 2026-12-07
 > 英文版本：[AIPC-DEPLOYMENT-HANDBOOK.md](AIPC-DEPLOYMENT-HANDBOOK.md)
 > 前置条件：Docker Desktop、Ollama、Node.js 24+。`install.ps1` 会对比紧凑模型表与 Aipc32 附加模型表，已存在于 `ollama list` 的标签不会重复下载。
 
@@ -121,11 +121,11 @@ AIPC #2 必须拉取**更新后**的代码（见 Stage 1），以获得这些修
 
 | 镜像 | 状态 |
 |---|---|
-| `ghcr.io/jzkk720/pacgate-api:0.3.13` | 即 0.2.36 的脱敏修复内容，未再变更。修正了校验器，使其不再在文档仍含身份证号、统一社会信用代码、律师执业证号、银行账号、港澳通行证、车牌、微信号、纳税人识别号时判为通过（详见下文）。同时保留案件工作区汇总视图，并新增两个补救接口：`POST /api/documents/:id/sanitize-rescan` 与 `PATCH /api/documents/:id/sanitize-reset`。 |
-| `ghcr.io/jzkk720/pacgate-mcp:0.3.13` | **红线可比对版本。** `pacgate_redline_compare` 现在对从未脱敏的文档、以及接口只提供脱敏正文的文档均可用：按需脱敏，并在无法下载 `.docx` 时退化为文本差异（`[-删除-]` / `{+新增+}`），并明确回报所用模式。各类失败均带 `repair_hint`。此前凡是 `sanitized` 文档该工具都不可达，因为 `/download` 拒绝返回二进制。注意 `server.py` 以 bind-mount 挂入容器，因此 `git pull` 加 `pacgate-mcp` 重启即可获得工具变更，无需新镜像。 |
-| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.13` | 收录 `pacgate-docx` crate 的中文粒度修复。中文修订现为词级粒度（`从` `三` `个` `月` `改` `为` `12` `个` `月`），不再整句删除后重插——旧实现按空白分词，而中文没有空白。 |
-| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.13` | 提供 fenced OpenUI 卡片，并将按钮动作绑定到 DeerFlow 所属线程。独立 AG-UI 控制台保持移除状态。 |
-| `ghcr.io/jzkk720/ocr-service:0.3.13` | PaddleOCR 抽取服务；自 0.1.16 起为一等镜像。自 0.1.28 起，其 PP-OCRv4 权重已**内置于镜像**，抽取无需外部模型站点，可离线运行。 |
+| `ghcr.io/jzkk720/pacgate-api:0.3.14` | 即 0.2.36 的脱敏修复内容，未再变更。修正了校验器，使其不再在文档仍含身份证号、统一社会信用代码、律师执业证号、银行账号、港澳通行证、车牌、微信号、纳税人识别号时判为通过（详见下文）。同时保留案件工作区汇总视图，并新增两个补救接口：`POST /api/documents/:id/sanitize-rescan` 与 `PATCH /api/documents/:id/sanitize-reset`。 |
+| `ghcr.io/jzkk720/pacgate-mcp:0.3.14` | **红线可比对版本。** `pacgate_redline_compare` 现在对从未脱敏的文档、以及接口只提供脱敏正文的文档均可用：按需脱敏，并在无法下载 `.docx` 时退化为文本差异（`[-删除-]` / `{+新增+}`），并明确回报所用模式。各类失败均带 `repair_hint`。此前凡是 `sanitized` 文档该工具都不可达，因为 `/download` 拒绝返回二进制。注意 `server.py` 以 bind-mount 挂入容器，因此 `git pull` 加 `pacgate-mcp` 重启即可获得工具变更，无需新镜像。 |
+| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.14` | 收录 `pacgate-docx` crate 的中文粒度修复。中文修订现为词级粒度（`从` `三` `个` `月` `改` `为` `12` `个` `月`），不再整句删除后重插——旧实现按空白分词，而中文没有空白。 |
+| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.14` | 提供 fenced OpenUI 卡片，并将按钮动作绑定到 DeerFlow 所属线程。独立 AG-UI 控制台保持移除状态。 |
+| `ghcr.io/jzkk720/ocr-service:0.3.14` | PaddleOCR 抽取服务；自 0.1.16 起为一等镜像。自 0.1.28 起，其 PP-OCRv4 权重已**内置于镜像**，抽取无需外部模型站点，可离线运行。 |
 | `ghcr.io/volcengine/openviking@sha256:46f9e34c…` | 在 `compose.prod.yaml` 中按摘要固定。上游公开镜像。 |
 
 > **0.2.14 是正确性修复，不是功能版本。** 客户扫描真实扫描件时返回
@@ -137,7 +137,7 @@ AIPC #2 必须拉取**更新后**的代码（见 Stage 1），以获得这些修
 > 现在校验器绝不允许该抑制器触碰规则匹配。修复只对后续生效，因此另有两项能力：`pacgate_rescan_residue` 按**库中实际存储**的分块重扫（仅规则层，不加载模型）并指出残留内容；`pacgate_reset_sanitization` 把 `sanitized` 文档退回 `pending`，使重跑是真正重写而非空操作。在完成一次重扫之前，不要把该机器的 RAG 结果当作干净数据使用。
 
 > 命名空间与版本于 2026-09-22 更正。此表此前列出 `ghcr.io/pacgate-ai/*` 的 0.1.0/0.1.3。`pacgate-ai` 为遗留镜像，实际命名空间为 `jzkk720`，发布自 plan 016 起已迁移。旧表中的
-> `pacgate-ai/...-frontend-pacgate:0.1.0` 行标注“已发布”，实际返回 **404**——从未存在。`jzkk720/*` 第一方镜像按当前固定值（0.3.13，见上表）匿名拉取均返回 HTTP 200。
+> `pacgate-ai/...-frontend-pacgate:0.1.0` 行标注“已发布”，实际返回 **404**——从未存在。`jzkk720/*` 第一方镜像按当前固定值（0.3.14，见上表）匿名拉取均返回 HTTP 200。
 
 **历史发布表（保留以追溯，已被取代）：**
 
@@ -354,7 +354,7 @@ curl http://localhost:8089/pacgate/health
 
 预期：八个容器全部运行（pacgate-db、pacgate-api、deer-flow、deer-flow-frontend、
 pacgate-mcp、ocr-service、openviking、nginx），`/version` 返回
-`{"version":"0.3.13","revision":"<git sha>"}`，且 `/pacgate/health` 返回 `ok`。
+`{"version":"0.3.14","revision":"<git sha>"}`，且 `/pacgate/health` 返回 `ok`。
 
 > **不要在 nginx 根路径探测 `/health`。** nginx 按设计将 `/` 路由到 deer-flow 前端，
 > `curl http://localhost:8089/health` 会返回前端的 404 页面——看似失败，实为正确路由。
