@@ -217,6 +217,8 @@ Check 'package allowlist includes profile renderer' `
     ($package -match "(?m)^\s*'render-model-profile\.ps1'\s*$")
 Check 'package allowlist includes AIPC pre-pull list' `
     ($package -match "(?m)^\s*'ollama-models\.aipc-32g\.txt'\s*$")
+Check 'package allowlist includes OpenViking template' `
+    ($package -match "(?m)^\s*'openviking[/\\]ov\.conf\.template'\s*$")
 Check 'package output tells legacy AIPCs to select Aipc32 once' `
     ($package -match 'install\.ps1 -Update -ModelProfile Aipc32')
 Check 'package output uses a distinct unreleased artifact identity' `

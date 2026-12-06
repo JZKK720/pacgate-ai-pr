@@ -93,6 +93,7 @@ $IncludeFiles = @(
     'deer-flow-extensions-config.template.json'
     'ollama-models.txt'
     'ollama-models.aipc-32g.txt'
+    'openviking/ov.conf.template'
     'README-client.md'
     '.env.example'
 )
@@ -107,8 +108,9 @@ $IncludeDirs = @(
     # directory the client does not have, and the agent silently starts with no
     # skills - the exact failure this seed corpus exists to prevent.
     'deer-flow-skills'
-    # openviking/ is deliberately NOT shipped: ov.conf and workspace/ are
-    # git-ignored per-machine runtime state, created by the client's install.
+    # openviking/ is deliberately NOT copied wholesale: only the tracked
+    # ov.conf.template is allowlisted above. Runtime ov.conf and workspace/
+    # state must stay on the client.
     # qm-pacgate/ is staged from its tracked source - see $StagedDeployments.
 )
 
@@ -176,7 +178,9 @@ if ($missing.Count -gt 0) {
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 
 foreach ($f in $IncludeFiles) {
-    Copy-Item (Join-Path $SourceDir $f) (Join-Path $staging $f) -Force
+    $dest = Join-Path $staging $f
+    New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+    Copy-Item (Join-Path $SourceDir $f) $dest -Force
 }
 
 foreach ($d in $IncludeDirs) {
