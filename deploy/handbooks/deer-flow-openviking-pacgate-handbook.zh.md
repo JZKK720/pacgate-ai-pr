@@ -84,19 +84,24 @@ cd backend && uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port
 
 ### 3.3 模型配置
 
-`config.yaml` 定义了 deer-flow 可用的模型列表（全部通过 Ollama 路由）。以下为**客户 AIPC 部署**实际使用的 `deploy/client-bundle/deer-flow-config.yaml` 模型：
+`config.yaml` 定义 deer-flow 可用的模型列表（全部通过 Ollama 路由）。
+客户旧版机器通过 `install.ps1 -Update -ModelProfile Aipc32` 原地升级；首次
+升级会持久化该配置，后续可直接运行 `install.ps1 -Update`。
 
 | 模型 | 说明 | 用途 |
 |---|---|---|
-| `ornith-1.5:9b` | Ornith 1.5 9B（本地，默认） | 快速非推理模型，默认研究模型 |
-| `ornith-1.5:35b` | Ornith 1.5 35B（本地） | 复杂研究任务 |
-| `nemotron-3.5-lightning:30b-a3b` | Nemotron 3.5 Lightning 30B（本地，1M 上下文） | 法律推理与长上下文 |
-| `gemma4:12b-it-q8_0` | Gemma 4 12B（本地） | 草稿生成 |
-| `qwen3.5:9b-q8_0` | Qwen 3.5 9B（本地） | 通用任务 |
+| `qwen4:35b-a3b` | AIPC 本地主模型，36 GB，视觉/工具/思考 | 研究主模型、记忆抽取辅助车道 |
+| `inkling-2-mini:26b-a5b` | AIPC 本地副模型，19 GB，视觉/工具/思考 | 显式选择的本地复杂任务 |
+| `nemotron-3.5-bolt:e4b-q8_0` | 紧凑快速回退，9.8 GB | Compact 配置与 pacgate Mid/Low |
+| `inkling-2-small:cloud` | 云端主模型 | 长程研究与生成 |
+| `minimax-m3.1-flash:cloud` | 云端辅助模型 | 标题、检测、判断等短任务 |
+| `deepseek-v4.1-flash:1017-cloud` | 云端专家回退 | 工具密集或代码密集任务 |
 
-> **注意**：`deploy/deer-flow-pacgate/config.yaml`（云路由 deepseek-v4、qwen3.8:27b、gemma4:26b）是**开发/CI 参考**，并非客户 AIPC 运行时使用的配置。客户部署通过 `compose.prod.yaml` 挂载 `deploy/client-bundle/deer-flow-config.yaml`。
+Qwen4 与 Inkling Mini 不是完全驻留在 16 GB 独显；Aipc32 使用系统内存加
+独显的混合驻留，并保留 8 GB 主机内存预留。
 
-> **切换模型**：调整 `models` 列表的顺序，把优先模型放在最前。所有模型使用 `api_key: ollama` 与 `base_url: http://host.docker.internal:11434/v1`。
+> **切换模型**：运行 `install.ps1 -Update -ModelProfile Aipc32` 或
+> `-ModelProfile Compact`。不要手改仓库跟踪的 `deer-flow-config.yaml`。
 
 ### 3.4 记忆后端
 
@@ -140,6 +145,12 @@ OpenViking 通过 JSON 配置注入（`OPENVIKING_CONF_CONTENT`）：
       "model": "nomic-embed-text",
       "dimension": 768
     }
+  },
+  "vlm": {
+    "provider": "ollama",
+    "model": "qwen4:35b-a3b",
+    "api_base": "http://host.docker.internal:11434",
+    "temperature": 0.1
   }
 }
 ```
@@ -148,6 +159,8 @@ OpenViking 通过 JSON 配置注入（`OPENVIKING_CONF_CONTENT`）：
 
 - **端口**：`1933`（HTTP，对外暴露）
 - **embedding**：使用 Ollama 的 `nomic-embed-text`（768 维）
+- **VLM/语义抽取**：Aipc32 使用 Qwen4；Compact 使用 Nemotron。分块仍由确定性解析器完成，不需要第三个生成模型。
+- **参数边界**：`temperature`/`top_p` 是生成参数；不能替代 RAG 检索 `top_k`，也不能代替分块回归。
 - **root_api_key**：⚠️ 服务端自身配置使用 `OPENVIKING_ROOT_API_KEY`。**但 deer-flow 的 MCP 客户端（`X-API-Key`）应使用 `OPENVIKING_SERVICE_KEY`**。ROOT 密钥对租户数据 API 返回 403；用应用密钥会导致 OpenViking MCP 加载失败（症状：所有 MCP 工具都不出现）。已于 2026-12-03 实测：service 密钥下 `tools/list` 返回 27 个工具。
 
 ### 4.4 与 pacgate-ai 网关的关系

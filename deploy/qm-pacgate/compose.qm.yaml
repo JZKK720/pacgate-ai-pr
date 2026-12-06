@@ -150,7 +150,7 @@ services:
       # (an SSRF control) and logs "resolves to a private network address" otherwise.
       # Without this every session turn fails with a bare "Connection error."
       PRIVATE_NETWORK_ALLOWED_ORIGINS: http://host.docker.internal:11434,http://pacgate-mcp:8000
-      PI_MODEL: ${PI_MODEL:-minimax-m3.1-flash:cloud}
+      PI_MODEL: ${PI_MODEL:-inkling-2-small:cloud}
       PI_DETECT_MODEL: ${PI_DETECT_MODEL:-minimax-m3.1-flash:cloud}
       PI_TITLE_MODEL: ${PI_TITLE_MODEL:-minimax-m3.1-flash:cloud}
       PI_JUDGE_MODEL: ${PI_JUDGE_MODEL:-minimax-m3.1-flash:cloud}
@@ -182,7 +182,7 @@ services:
       # publishes `ghcr.io/jzkk720/qm-pacgate-sandbox-local:<release>`, so the pin
       # below is what a client actually runs. The installer still builds a local
       # fallback for a machine that is offline.
-      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.11}
+      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.12}
       FLY_SANDBOX_APP_NAME: pacgate-sandboxes
       # nginx routes the metadata API under /pacgate/; sandbox tools follow suit.
       #

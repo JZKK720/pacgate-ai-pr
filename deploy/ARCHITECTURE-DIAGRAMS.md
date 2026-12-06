@@ -51,7 +51,11 @@ graph TB
         OVDATA["./openviking/<br/>conversational memory<br/>(client-owned volume)"]
     end
 
-    OLLAMA["Ollama<br/>native :11434<br/>GPU / NPU"]
+    subgraph Ollama["Ollama model boundary"]
+        OLLAMA["Ollama host :11434<br/>Qwen4 local master<br/>Inkling Mini local sub<br/>Nemotron compact fallback<br/>RX 7600 XT 16 GB + 32 GB RAM"]
+        EMBED["nomic-embed-text<br/>768-dim embedding<br/>local only"]
+    end
+    CLOUD["ollama.com<br/>Inkling Small cloud master<br/>MiniMax utility<br/>DeepSeek specialist"]
 
     NGINX -->|"/research/"| DF
     NGINX -->|"/collab/"| QM
@@ -62,10 +66,13 @@ graph TB
 
     AUTH --> DB
     API --> DB
-    DF -.->|host.docker.internal| OLLAMA
-    QM -.->|host.docker.internal| OLLAMA
-    LLM -.->|host.docker.internal| OLLAMA
-    OV -.->|embedding + VLM| OLLAMA
+    DF -.->|host.docker.internal: chat + VLM role| OLLAMA
+    QM -.->|host.docker.internal: selected chat role| OLLAMA
+    LLM -.->|host.docker.internal: workflow tier| OLLAMA
+    RAG -.->|local embedding| EMBED
+    OV -.->|local VLM extraction| OLLAMA
+    OV -.->|local memory embedding| EMBED
+    OLLAMA -.->|explicit :cloud tag only| CLOUD
 
     DATA -->|volume mount| API
     DATA -->|volume mount| DF

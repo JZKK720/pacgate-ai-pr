@@ -65,11 +65,22 @@ foreach ($cf in $composeFiles) {
     # (1) It must still parse. A mis-indented insertion breaks the whole file, and
     # `docker compose config` is the only authority on that.
     $cfgJson = $null
+    $temporaryEnv = Join-Path $bundle '.env'
+    $createdTemporaryEnv = $false
+    if (-not (Test-Path $temporaryEnv)) {
+        Copy-Item (Join-Path $bundle '.env.example') $temporaryEnv
+        $createdTemporaryEnv = $true
+    }
     Push-Location $bundle
     try {
         $cfgJson = & docker compose -f $cf config --format json 2>$null
         $cfgExit = $LASTEXITCODE
-    } finally { Pop-Location }
+    } finally {
+        Pop-Location
+        if ($createdTemporaryEnv) {
+            Remove-Item $temporaryEnv -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     # docker compose writes some notices to stderr; only a non-zero exit matters.
     Check "$cf parses" ($cfgExit -eq 0 -and $cfgJson)

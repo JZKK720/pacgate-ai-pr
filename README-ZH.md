@@ -4,13 +4,20 @@
 
 **English:** [README.md](README.md) | [Staff Handbook](docs/PACGATE-LAW-STAFF-HANDBOOK.md)
 
-## 版本：v0.3.11（2026年12月5日）
+## 版本：v0.3.12（2026年12月6日）
 
+- **AIPC 2026-12 模型配置，支持原位升级。** 已部署、具备 32 GB 内存与
+  16 GB 独显的客户端只需执行一次
+  `.\install.ps1 -Update -ModelProfile Aipc32`；后续升级会保留所选配置。Aipc32 使用
+  Inkling Small 作为云端主模型、MiniMax 作为云端辅助、DeepSeek 作为专家回退、
+  Qwen4 作为本地主模型、Inkling Mini 作为本地副模型、Nemotron E4B 作为紧凑回退。
+  OpenViking 与 DeerFlow 共用 Qwen4 做抽取，并继续使用 Nomic 生成 768 维嵌入；
+  分块仍是算法处理，不需要再增加生成模型。
 - **交互卡片直接出现在对话流中，不再有单独的控制台页面。** deer-flow 聊天界面把模型回复中的 ```openui 围栏渲染为实时的 `@openuidev/react-ui` 卡片。内置的 `openui-cards` 技能教会模型何时输出。围栏由 streamdown 管线拆分并在原位渲染，matter 摘要、文档清单或对比表因此保持其结构化布局，而不是退化为一段密集文字。
   - **卡片按钮与所在会话绑定。** 带 `@ToAssistant` 的 `Button` 被点击后，会作为该会话中的一条真实用户消息发出，携带被点按钮的标签以及 `additional_kwargs.openui_action` 记录（`{ type, params?, form_name?, form_state? }`），模型无需律师重新输入即可据此继续。侧边栏（sidecar）聊天定位到侧边栏的线程；在尚未生成 thread id 之前点击，也会被路由到即将创建的线程，而不是被丢弃。
   - **`@OpenUrl` 只导航，不进入模型。** 仅允许 `http:`、`https:` 与站点根相对路径；`javascript:`、`data:`、`vbscript:` 及协议相对 URL 一律拒绝。
   - **AG-UI 控制台已移除。** `/workspace/agui` 及前端的 `/api/agui/run` 代理均已删除；`pacgate-api` 侧的 `/api/agui/run` 路由保留给讲 AG-UI 协议的接入方，且默认关闭（`PACGATE_AGUI_ENABLED=0`）。此前若前端配置不当，这条代理路径可以在浏览器未验证会话的情况下消耗部署的 service token —— 该路径现已不存在。
-- **全部第一方镜像均为 0.3.11**，可匿名拉取；`v0.3.10` 仍为上一版本标签，未改动，现被本版本取代。
+- **全部第一方镜像均为 0.3.12**，可匿名拉取；`v0.3.11` 仍为上一版本标签，未改动，现被本版本取代。
 - **本版同时交付渲染与动作链路。** `v0.3.10` 只交付围栏渲染器，按钮能画出来但点击无效；本版本使卡片真正可交互。
 
 
@@ -24,7 +31,7 @@
 - **客户需要做什么。** 拉取下表新标签并重建 `pacgate-mcp`。无 API 变更、无 schema 变更、无配置变更。既有的非红线文档流程不受影响。
 - **校验器不再把模型猜测当作残留证据。** `verdict()` 对**任何**存活片段都返回 `Block`，因此一个 `MatchSource::Model` 片段本身即可定案。循环性在于：`verify()` 会针对**已脱敏**文本重新运行检测器，模型检测器可能对脱敏器早已替换掉的文本、或其相邻碎片重新命中，而 `VerifyScope::inside_placeholder` 只排除完全落在占位符内部的片段。于是一个针对"已不存在的文本"的猜测，成了拒绝整份文档的理由。现按**证据类型**区分：规则命中（校验和、模式、上下文）属结构性证据，无条件阻断；模型命中属猜测，不再单独阻断。模型片段仍保留在 `residue` 与 `notes` 中，审核者依然可见。
 - **解除了什么限制。** 此前因"仅有模型证据"而被 `blocked` 的文档，现在可以通过脱敏。修复前在本机实测：**868 个分块中有 397 个被阻断，涉及四份文档**，包括《合规律师实用Prompts指南》(144)、《基金律师实用Prompts指南》(108)、《presented-pacgate-ai-平台实战教程》(docx 73 + pdf 70)。台账记录的存活片段是教科书式的占位人名（张三）、已注册的连接器名称（yuandian）与公开机构（黄山市人民政府、保定市国资委、平潭综合实验区国有资产管理局），均非客户身份信息。
-- **客户需要做什么。** 拉取 `ghcr.io/jzkk720/pacgate-api:0.3.11`，然后**重新脱敏**受影响的文档：`POST /api/documents/:id/sanitize`，请求体为 `{"data_level":"T3"}`。判定结果在脱敏时计算并存储，因此既有的 `blocked` 记录在重新脱敏前仍为阻断状态，仅拉取镜像不会解除。请使用 `/sanitize`，**不要**用 `/sanitize-rescan`：后者是只读检查，只报告 `chunks_offending`，不会提升任何分块。
+- **客户需要做什么。** 拉取 `ghcr.io/jzkk720/pacgate-api:0.3.12`，然后**重新脱敏**受影响的文档：`POST /api/documents/:id/sanitize`，请求体为 `{"data_level":"T3"}`。判定结果在脱敏时计算并存储，因此既有的 `blocked` 记录在重新脱敏前仍为阻断状态，仅拉取镜像不会解除。请使用 `/sanitize`，**不要**用 `/sanitize-rescan`：后者是只读检查，只报告 `chunks_offending`，不会提升任何分块。
 - **未变更的部分。** 无 API 变更、无 schema 变更、无配置变更、无新增接口。本次为判定规则修复。其余镜像内容未变，仅因流水线没有按路径过滤而一并重建。
 
 ### 承接（未改动，仍有效）
@@ -50,19 +57,37 @@
 - RAG 检索（pgvector + tsvector + Ollama 嵌入，T1-T4 数据分级过滤）— 完全本地运行
 - OpenViking 记忆模块：经 qm 桥接的 ov-remember / ov-search / ov-read，deer-flow 内 MCP 召回
 - 认证体系（JWT + argon2 + SOUL 解析中间件）
-- pacgate-api 镜像：`ghcr.io/jzkk720/pacgate-api:0.3.11`（公开；LLM 路由遵循 `OLLAMA_BASE_URL`，支持按租户模型覆盖）
-- deer-flow 封装镜像：`ghcr.io/jzkk720/deer-flow-pacgate:0.3.11`（公开）
-- pacgate-mcp 桥接镜像：`ghcr.io/jzkk720/pacgate-mcp:0.3.11`（公开；暴露 **29** 个 MCP 工具，含文档/工作流与 DOCX 红线）
-- deer-flow 前端封装镜像：`ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.11`（公开；构建时烘焙网关地址）
-- OCR 服务镜像：`ghcr.io/jzkk720/ocr-service:0.3.11`（公开；PaddleOCR 抽取，自 0.1.16 起为一等镜像）
+- pacgate-api 镜像：`ghcr.io/jzkk720/pacgate-api:0.3.12`（公开；LLM 路由遵循 `OLLAMA_BASE_URL`，支持按租户模型覆盖）
+- deer-flow 封装镜像：`ghcr.io/jzkk720/deer-flow-pacgate:0.3.12`（公开）
+- pacgate-mcp 桥接镜像：`ghcr.io/jzkk720/pacgate-mcp:0.3.12`（公开；暴露 **29** 个 MCP 工具，含文档/工作流与 DOCX 红线）
+- deer-flow 前端封装镜像：`ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.12`（公开；构建时烘焙网关地址）
+- OCR 服务镜像：`ghcr.io/jzkk720/ocr-service:0.3.12`（公开；PaddleOCR 抽取，自 0.1.16 起为一等镜像）
 - qm 协作桥接已验证（Python CLI，HARNESS=pi，真实 Ollama）
 - 客户部署包已入库：`deploy/client-bundle/` — 全新克隆安装路径已验证
 - 知识图谱：935 节点、2220 条边、49 个社区
 - 面向员工的用户手册（中英双语）位于 `docs/PACGATE-LAW-STAFF-HANDBOOK*.md`，附 PDF 导出
 
-### 模型策略（2026年8月30日确定）
+### 模型策略（2026 年 12 月 6 日更新）
 
-工作流各层级在设备本地运行。**客户运行时**（`deploy/client-bundle/deer-flow-config.yaml`）默认使用本地 `ornith-1.5:9b/35b` 与 `nemotron-3.5-lightning:30b` 用于检索；`nomic-embed-text` 用于 RAG 嵌入。**开发/CI 参考配置**（`deploy/deer-flow-pacgate/config.yaml`）使用云端路由的 `deepseek-*-cloud` 标签以提速。qm 通过 `PI_MODEL` 使用 `glm-5.3-flash:cloud`。事务所接受对话生成提示词经 ollama.com 处理；文件存储、RAG 与记忆抽取始终不离开 AIPC。`ollama signin` 为云端标签模型的安装前置条件。
+| 角色 | 模型 |
+|---|---|
+| 云端主模型 | `inkling-2-small:cloud` |
+| 云端辅助模型 | `minimax-m3.1-flash:cloud` |
+| 云端专家回退模型 | `deepseek-v4.1-flash:1017-cloud` |
+| AIPC 本地主模型 | `qwen4:35b-a3b` |
+| AIPC 本地副模型 | `inkling-2-mini:26b-a5b` |
+| 小型/快速回退与 pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
+| RAG + OpenViking 嵌入 | `nomic-embed-text:latest` |
+
+AIPC 的 32 GB 内存 + 16 GB RX 7600 XT 配置采用系统内存与独显混合驻留来
+运行 Qwen4（36 GB）和 Inkling Mini（19 GB）；两者都不能被描述为完全驻留在
+独显中。Nemotron 保留为紧凑、快速回退。Pacgate RAG 与 OpenViking 共用同一
+Nomic 嵌入模型；OpenViking 分块是确定性算法，Qwen4 的 VLM 仅承担语义抽取
+或图像理解，因此暂时不需要第三个生成模型。
+
+事务所接受显式选择聊天与 QM 生成时将提示词发送到 ollama.com；DeerFlow 的
+自动升级仍只走本地。文件存储、RAG 嵌入与 OpenViking 嵌入保持在 AIPC 本地。
+云端标签模型仍需先执行 `ollama signin`。
 
 ## 快速部署
 
@@ -72,6 +97,17 @@
 git clone https://github.com/JZKK720/pacgate-ai-pr.git
 cd pacgate-ai-pr
 ```
+
+已部署旧版完整套件的机器不应重新克隆，而应原地升级：
+
+```powershell
+cd C:\pacgate-ai-pr\deploy\client-bundle
+.\install.ps1 -Update -ModelProfile Aipc32
+```
+
+首次升级会把模型配置写入 `.env`；后续 `-Update` 可不重复传
+`-ModelProfile`。安装器会仅快进更新仓库、拉取公开 GHCR 镜像、只补齐缺失的
+Ollama 标签、刷新 QM，并更新运行中配置。
 
 完整分步安装指南见 `deploy/AIPC-DEPLOYMENT-HANDBOOK.md`。GHCR 运行时镜像为公开包，无需 `docker login`。
 
@@ -120,11 +156,11 @@ Pacgate 运行时镜像均为**公开**（已验证匿名拉取）。源码仓�
 
 | 镜像 | 内容 | 基础镜像 |
 |-------|----------|------|
-| `ghcr.io/jzkk720/pacgate-api:0.3.11` | Rust 二进制 + SQL 迁移 | `rust:1.94-bookworm` -> `debian:bookworm-slim` |
-| `ghcr.io/jzkk720/pacgate-mcp:0.3.11` | pacgate-api MCP 桥接（**29** 个工具，含文档/工作流/红线） | `python:3.12-slim` + `libicu` |
-| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.11` | deer-flow 后端 + Python 适配器 | `ghcr.io/bytedance/deer-flow-backend`（固定 SHA） |
-| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.11` | deer-flow Next.js 检索界面（构建时烘焙网关地址） | `node:22-alpine` |
-| `ghcr.io/jzkk720/ocr-service:0.3.11` | PaddleOCR 抽取服务（自 0.1.16 起为一等镜像） | `python:3.12-slim` |
+| `ghcr.io/jzkk720/pacgate-api:0.3.12` | Rust 二进制 + SQL 迁移 | `rust:1.94-bookworm` -> `debian:bookworm-slim` |
+| `ghcr.io/jzkk720/pacgate-mcp:0.3.12` | pacgate-api MCP 桥接（**29** 个工具，含文档/工作流/红线） | `python:3.12-slim` + `libicu` |
+| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.12` | deer-flow 后端 + Python 适配器 | `ghcr.io/bytedance/deer-flow-backend`（固定 SHA） |
+| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.12` | deer-flow Next.js 检索界面（构建时烘焙网关地址） | `node:22-alpine` |
+| `ghcr.io/jzkk720/ocr-service:0.3.12` | PaddleOCR 抽取服务（自 0.1.16 起为一等镜像） | `python:3.12-slim` |
 
 每个镜像同时带有 `:latest` 标签，与版本标签保持同步。
 

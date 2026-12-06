@@ -250,13 +250,34 @@ models:
   #   max_tokens: 8192
   #   temperature: 0.1
 
-  # ── OPTIONAL: inkling-2-mini (2026-12-03) ─────────────────────────────
-  # NOT a client pre-pull and NOT active here. inkling-2-mini:26b-a5b is 26B
-  # total / 5.4B active, 1M context, vision + tools + thinking - but ~19-20 GB on
-  # disk, which does not fit a 16 GB AIPC card. It is the same class of exception
-  # as the 74B above: enable it only on a machine that can hold it, by adding the
-  # tag to ollama-models.txt AND uncommenting this block together.
-  #   ollama pull inkling-2-mini:26b-a5b   (~19-20 GB, measured tag on ollama.com 2026-12-03)
+  # ── AIPC 32/16 PROFILE: qwen4 master ───────────────────────────────────
+  # Inactive in the compact tracked config. render-model-profile.ps1 activates
+  # this block for the explicit Aipc32 installer profile. The 36 GB weight set
+  # cannot be 100% resident on the 16 GB RX 7600 XT; that profile therefore
+  # requires and verifies mixed VRAM/system-RAM residency.
+  # - name: qwen4-35b-a3b-local
+  #   display_name: Qwen4 35B-A3B (Local master)
+  #   description: AIPC 32/16 local master. 36 GB, vision + tools + thinking + 1M context; mixed RAM/dGPU residency.
+  #   use: langchain_openai:ChatOpenAI
+  #   model: qwen4:35b-a3b
+  #   api_key: ollama
+  #   base_url: http://host.docker.internal:11434/v1
+  #   max_tokens: 8192
+  #   temperature: 0.1
+  #   top_p: 0.9
+  #   stream_chunk_timeout: 600
+  #   supports_thinking: true
+  #   supports_vision: true
+  #   supports_reasoning_effort: true
+  #   when_thinking_disabled:
+  #     reasoning_effort: none
+
+  # ── AIPC 32/16 PROFILE: inkling mini sub ────────────────────────────────
+  # Inactive in the compact tracked config. The renderer activates this block as
+  # the second local picker entry for Aipc32. It is 19 GB and cannot be fully
+  # resident on a 16 GB dGPU, so selecting it deliberately switches the one large
+  # local model resident/offloaded on that AIPC.
+  #   ollama pull inkling-2-mini:26b-a5b
   # supports_* flags assume the same reasoning-channel behaviour as every other
   # thinking-capable entry here; verify with scripts/probe-thinking-suppression.ps1
   # before making it the default on any machine.
@@ -269,6 +290,11 @@ models:
   #   base_url: http://host.docker.internal:11434/v1
   #   max_tokens: 8192
   #   temperature: 0.1
+  #   top_p: 0.9
+  # Inkling's loop can require several hundred tokens even when reasoning is
+  # suppressed: a 300-token title probe consumed 300/300 and returned no content,
+  # while the same prompt completed at 8192. Keep this as an explicit sub, not a
+  # capped title/memory/summary lane.
   #   stream_chunk_timeout: 600
   #   supports_thinking: true
   #   supports_vision: true

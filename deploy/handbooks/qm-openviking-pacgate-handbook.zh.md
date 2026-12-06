@@ -79,26 +79,25 @@ qm 是 Pacgate-ai 的**协作工作空间**。律师在浏览器中打开它，�
 
 - **无 Docker 镜像**：qm 通过 `deploy/qm-pacgate/` 目录里的 `qm up` 运行。
 - **harness**：默认使用 **pi**（`HARNESS=pi`）。pi harness 是**进程内**运行（`src/harness/pi-harness.ts`），无需额外安装。
-- **模型**：`PI_MODEL` 指定模型 ID。`glm-5.3-flash:cloud` 是自定义注册项，路由到 Ollama（`http://host.docker.internal:11434/v1`）。
+- **模型**：`PI_MODEL` 指定模型 ID。`inkling-2-small:cloud` 是 qm 的云端主模型；`minimax-m3.1-flash:cloud` 负责 detect/title/judge，DeepSeek 1017 作为专家回退注册。
 
 ### 3.3 模型配置（qm.config.jsonc）
 
 ```jsonc
 "env": {
   "core": {
-    "HARNESS": "pi",
     "SANDBOX_BACKEND": "local",
-    "MODEL_BASE_URL": "http://host.docker.internal:11434/v1",
-    "PI_MODEL": "glm-5.3-flash:cloud",
-    "PI_DETECT_MODEL": "glm-5.3-flash:cloud",
-    "PI_TITLE_MODEL": "glm-5.3-flash:cloud",
-    "PI_JUDGE_MODEL": "glm-5.3-flash:cloud",
+    "OPENAI_BASE_URL": "http://host.docker.internal:11434/v1",
+    "PI_MODEL": "inkling-2-small:cloud",
+    "PI_DETECT_MODEL": "minimax-m3.1-flash:cloud",
+    "PI_TITLE_MODEL": "minimax-m3.1-flash:cloud",
+    "PI_JUDGE_MODEL": "minimax-m3.1-flash:cloud",
     "NODE_ENV": "development"
   }
 }
 ```
 
-> **为什么设置 PI_DETECT/TITLE/JUDGE_MODEL**：qm 的辅助模型调用（安全屏、标题、判断）默认解析到 `gpt-5.6-luna`（provider=openai），会打到真实 `api.openai.com` 并用假密钥 `ollama-local` 触发 401。设置这三个变量为 `glm-5.3-flash:cloud` 后，辅助调用路由到 Ollama。
+> **为什么设置 PI_DETECT/TITLE/JUDGE_MODEL**：qm 的辅助调用若回落到默认 OpenAI 模型会打真实 `api.openai.com`。MiniMax Flash 明确固定辅助车道，主生成则使用 Inkling Small。
 
 ### 3.4 沙箱与工具
 
@@ -150,6 +149,12 @@ OpenViking 是 Pacgate-ai 的**长期记忆**服务，把跨会话的决策、�
       "model": "nomic-embed-text",
       "dimension": 768
     }
+  },
+  "vlm": {
+    "provider": "ollama",
+    "model": "qwen4:35b-a3b",
+    "api_base": "http://host.docker.internal:11434",
+    "temperature": 0.1
   }
 }
 ```
@@ -158,6 +163,7 @@ OpenViking 是 Pacgate-ai 的**长期记忆**服务，把跨会话的决策、�
 
 - **端口**：`1933`（HTTP，对外暴露）
 - **embedding**：Ollama 的 `nomic-embed-text`（768 维）
+- **VLM/语义抽取**：Aipc32 使用 Qwen4；Compact 使用 Nemotron。分块保持算法式，不需要额外生成模型。
 - **root_api_key**（仅服务端配置）：OpenViking 服务进程自身的根密钥配置项，使用 `OPENVIKING_ROOT_API_KEY`。
 - **客户端数据面密钥**：deer-flow / qm 沙箱访问 `/mcp` 数据接口时用 `OPENVIKING_SERVICE_KEY`（`X-API-Key`）；ROOT 密钥对租户数据 API 返回 403，应用密钥不是数据面密钥。
 
@@ -224,7 +230,7 @@ qm 沙箱中的 `pacgate-qm` CLI 调用 pacgate-api（经 nginx `/pacgate/` 前�
 ### 6.1 前置条件
 
 - Docker Desktop（WSL2 后端）
-- Ollama（Windows 原生）已拉取 `glm-5.3-flash:cloud`、`nomic-embed-text` 等模型
+- Ollama（Windows 原生）已登记 Inkling/MiniMax/DeepSeek 云端标签，并保留 Qwen4、Inkling Mini、Nemotron 与 `nomic-embed-text`
 - Node.js 24+（供 qm 使用）
 - `deploy/qm-pacgate/` 目录与 `qm.config.jsonc`
 
@@ -238,9 +244,9 @@ npm exec qm -- sandbox build  # 必须成功构建沙箱镜像
 npm exec qm -- up     # 启动（会重建所有服务容器）
 ```
 
-> **⚠️ `qm up` 是破坏性的**：它会 `docker rm -f` 所有服务并重新运行，注入 `.env` 中的密钥。这会把两处**手工修复**还原：
-> 1. `pi-models.ts` 的 `glm-5.3-flash:cloud` 条目（在容器可写层），需 `docker cp` 重新应用。
-> 2. dev 模式认证（若设置了 `CORE_SIGNING_SECRET` 会强制 portal 模式，登录失效）。
+> **⚠️ 现有 AIPC 不应运行 `qm up` 作为升级路径。** 使用主安装器的
+> `-Update -ModelProfile Aipc32`：它刷新仓库、QM 跟踪配置和 GHCR 镜像，
+> 保留 QM `.env` 与持久卷，并只迁移已知旧模型默认值。
 
 ### 6.3 验证
 
@@ -282,10 +288,11 @@ docker exec qm-pacgate-pg psql -U postgres -d qm -c "INSERT INTO admin_grants (p
 **症状**：`ollama-local` 被当作真实 API 密钥，请求打到真实 `api.openai.com`。
 **根因**：辅助模型解析到 `gpt-5.6-luna`（provider=openai），或主模型选成 `gpt-5.6-sol`。
 **修复**：
-- 设置 `PI_DETECT_MODEL`/`PI_TITLE_MODEL`/`PI_JUDGE_MODEL` = `glm-5.3-flash:cloud`（辅助调用）
-- 通过管理 API 将 org 基础模型设为 `glm-5.3-flash:cloud`：
+- 设置 `PI_DETECT_MODEL`/`PI_TITLE_MODEL`/`PI_JUDGE_MODEL` =
+  `minimax-m3.1-flash:cloud`
+- 通过管理 API 将 org 基础模型设为 `inkling-2-small:cloud`：
 ```
-PUT /admin/api/scopes/org:pacgate/base-model   body: {"modelId":"glm-5.3-flash:cloud"}
+PUT /admin/api/scopes/org:pacgate/base-model   body: {"modelId":"inkling-2-small:cloud"}
 ```
 
 ### 7.4 沙箱：报 "requires a running Docker daemon"

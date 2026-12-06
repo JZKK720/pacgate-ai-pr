@@ -120,11 +120,15 @@ foreach ($c in $composes) {
     # defaults to /app/backend/config.yaml. If the bind mount moves, the server
     # reads a DEFAULT config whose storage_class is FileMemoryStorage - again
     # without any error at runtime.
-    if ($text -match '\./deer-flow-config\.yaml:/app/backend/config\.yaml') {
-        Pass "$($c.Name) mounts the config at the path the server reads"
+    $mountsCompactOrSelectedProfile = (
+        $text -match '\./deer-flow-config\.yaml:/app/backend/config\.yaml' -or
+        $text -match '\$\{DEER_FLOW_CONFIG_FILE:-\./deer-flow-config\.yaml\}:/app/backend/config\.yaml:ro'
+    )
+    if ($mountsCompactOrSelectedProfile) {
+        Pass "$($c.Name) mounts the selected config at the path the server reads"
     }
     else {
-        Fail "$($c.Name) does not mount ./deer-flow-config.yaml to /app/backend/config.yaml - the server would read a default config selecting FileMemoryStorage"
+        Fail "$($c.Name) does not mount the compact or selected profile to /app/backend/config.yaml - the server would read a default config selecting FileMemoryStorage"
     }
 }
 if ($wired -eq 0) {

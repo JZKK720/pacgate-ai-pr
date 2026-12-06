@@ -22,6 +22,11 @@ param(
     #
     # See deploy/AIPC-0.2.37-E2E-VERIFICATION.md 7.1 (options A/B/C).
     [switch]$AllowCloudDefault,
+    # Select an explicit DeerFlow/OpenViking model profile. Omitted on -Update
+    # preserves the profile already recorded in .env; a fresh omitted install
+    # uses Compact.
+    [ValidateSet('Compact', 'Aipc32')]
+    [string]$ModelProfile,
     # Generate fresh PACGATE_JWT_SECRET / PACGATE_SANITIZER_KEY in an existing
     # .env that holds placeholder or weak values. Off by default: rotating JWT
     # invalidates every session, rotating the sanitizer key breaks cross-document
@@ -46,6 +51,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $DataDir = ".\data"
+$ModelProfileWasRequested = $PSBoundParameters.ContainsKey('ModelProfile')
 
 # Resolve the PowerShell to run the two qm helper scripts with. pwsh 7 is
 # PREFERRED (this dev box and the docs assume it), but a client AIPC is not
@@ -67,6 +73,168 @@ function Get-QmPowerShell {
         Select-Object -First 1
     if ($pwsh) { return 'pwsh' }
     return 'powershell'
+}
+
+function Get-EffectiveModelProfile {
+    param(
+        [string]$Requested,
+        [string]$PersistedConfig
+    )
+
+    if ($Requested) { return $Requested }
+    if ($PersistedConfig -match 'deer-flow-config\.aipc-32g\.yaml') {
+        return 'Aipc32'
+    }
+    return 'Compact'
+}
+
+function Get-ModelProfileEnvValues {
+    param(
+        [ValidateSet('Compact', 'Aipc32')]
+        [string]$Profile,
+        [bool]$Requested,
+        [AllowEmptyString()]
+        [string]$ExistingVlmModel = ''
+    )
+
+    $values = [ordered]@{}
+    if ($Profile -eq 'Aipc32') {
+        $values['DEER_FLOW_CONFIG_FILE'] = './deer-flow-config.aipc-32g.yaml'
+        if ($Requested -or [string]::IsNullOrWhiteSpace($ExistingVlmModel)) {
+            $values['OPENVIKING_VLM_MODEL'] = 'qwen4:35b-a3b'
+        }
+    }
+    elseif ($Requested) {
+        $values['DEER_FLOW_CONFIG_FILE'] = './deer-flow-config.yaml'
+        $values['OPENVIKING_VLM_MODEL'] = ''
+    }
+    return $values
+}
+
+function Set-ClientEnvValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    $sourceLines = [System.Collections.Generic.List[string]]::new()
+    $sourceLines.AddRange([System.IO.File]::ReadAllLines((Resolve-Path $Path)))
+    $outputLines = [System.Collections.Generic.List[string]]::new()
+    $found = $false
+
+    foreach ($line in $sourceLines) {
+        if ($line -match ("^\s*" + [regex]::Escape($Name) + "\s*=")) {
+            if (-not $found) {
+                $outputLines.Add("$Name=$Value")
+                $found = $true
+            }
+            continue
+        }
+        $outputLines.Add($line)
+    }
+    if (-not $found) { $outputLines.Add("$Name=$Value") }
+
+    [System.IO.File]::WriteAllLines(
+        (Resolve-Path $Path),
+        $outputLines,
+        [System.Text.UTF8Encoding]::new($false)
+    )
+}
+
+function Update-KnownLegacyModelPin {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [Parameter(Mandatory = $true)]
+        [string[]]$LegacyValues,
+        [Parameter(Mandatory = $true)]
+        [string]$TargetValue
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $text = [System.IO.File]::ReadAllText((Resolve-Path $Path))
+    $match = [regex]::Match(
+        $text,
+        "(?m)^\s*$([regex]::Escape($Name))\s*=\s*(.*?)\s*$"
+    )
+    if (-not $match.Success) { return $false }
+
+    $current = $match.Groups[1].Value.Trim().Trim('"').Trim("'")
+    if ($LegacyValues -notcontains $current) { return $false }
+
+    Set-ClientEnvValue -Path $Path -Name $Name -Value $TargetValue
+    return $true
+}
+
+function Get-OpenVikingDesiredConfig {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TemplatePath,
+        [AllowEmptyString()]
+        [string]$RootApiKey = '',
+        [AllowEmptyString()]
+        [string]$PostgresPassword = '',
+        [AllowEmptyString()]
+        [string]$VlmModel = ''
+    )
+
+    $conf = Get-Content $TemplatePath -Raw -Encoding UTF8
+    if ($RootApiKey) {
+        $conf = $conf.Replace('${OPENVIKING_ROOT_API_KEY}', $RootApiKey)
+    }
+    if ($PostgresPassword) {
+        $conf = $conf.Replace('${POSTGRES_PASSWORD}', $PostgresPassword)
+    }
+    if ($VlmModel -and $VlmModel -notmatch '^change-me') {
+        $conf = [regex]::Replace(
+            $conf,
+            '("vlm"\s*:\s*\{[^}]*?"model"\s*:\s*)"[^"]+"',
+            '${1}"' + $VlmModel + '"',
+            [System.Text.RegularExpressions.RegexOptions]::Singleline
+        )
+    }
+    return $conf
+}
+
+function Merge-OpenVikingConfig {
+    param(
+        [Parameter(Mandatory)] [psobject] $Existing,
+        [Parameter(Mandatory)] [psobject] $Desired,
+        [string] $Path = ''
+    )
+
+    foreach ($property in $Desired.PSObject.Properties) {
+        $childPath = if ($Path) { "$Path.$($property.Name)" } else { $property.Name }
+        if ($childPath -eq 'server.root_api_key' -and
+            $Existing.PSObject.Properties[$property.Name]) {
+            continue
+        }
+
+        $existingProperty = $Existing.PSObject.Properties[$property.Name]
+        if ($property.Value -is [psobject] -and
+            $property.Value.PSObject.Properties.Count -gt 0 -and
+            $existingProperty -and
+            $existingProperty.Value -is [psobject]) {
+            $null = Merge-OpenVikingConfig `
+                -Existing $existingProperty.Value `
+                -Desired $property.Value `
+                -Path $childPath
+        }
+        elseif ($existingProperty) {
+            $existingProperty.Value = $property.Value
+        }
+        else {
+            Add-Member -InputObject $Existing -MemberType NoteProperty `
+                -Name $property.Name -Value $property.Value
+        }
+    }
+    return $Existing
 }
 $QmPowerShell = Get-QmPowerShell
 
@@ -101,6 +269,285 @@ function Get-DiscreteVramGiB {
             }
     } catch { }
     return $vram
+}
+
+function Get-TotalPhysicalMemoryGiB {
+    try {
+        $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        if ($computer.TotalPhysicalMemory -gt 0) {
+            return [math]::Round([double]$computer.TotalPhysicalMemory / 1GB, 1)
+        }
+    } catch { }
+    return 0
+}
+
+function Get-ClientBundleRepoRoot {
+    param([string]$BundleRoot = $PSScriptRoot)
+
+    if ([string]::IsNullOrWhiteSpace($BundleRoot)) { return $null }
+    $deployRoot = Split-Path -Parent $BundleRoot
+    if ([string]::IsNullOrWhiteSpace($deployRoot) -or
+        (Split-Path -Leaf $deployRoot) -ine 'deploy') {
+        return $null
+    }
+    return (Split-Path -Parent $deployRoot)
+}
+
+# Resolve the selected model's hardware fit before any profile value is persisted.
+function Confirm-ModelCapacityGate {
+    param(
+        [string]$BundleRoot = $PSScriptRoot,
+        [string]$ConfigPath
+    )
+
+    $isAipcProfile = $EffectiveModelProfile -eq 'Aipc32'
+    $gateCandidates = @((Join-Path $BundleRoot 'scripts/test-aipc-capacity-fit.ps1'))
+    $repoRoot = Get-ClientBundleRepoRoot -BundleRoot $BundleRoot
+    if ($repoRoot) {
+        $gateCandidates += (Join-Path $repoRoot 'scripts/test-aipc-capacity-fit.ps1')
+    }
+    $gate = $gateCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $gate) {
+        if ($isAipcProfile) {
+            throw 'Aipc32 requires test-aipc-capacity-fit.ps1, but neither the repo nor bundle copy exists.'
+        }
+        Write-Host '[WARN] capacity gate not found - skipping the models[0] check' -ForegroundColor Yellow
+        return
+    }
+
+    $vram = Get-DiscreteVramGiB
+    if ($vram -le 0) {
+        if ($isAipcProfile) {
+            throw 'Aipc32 requires a readable discrete dGPU capacity, but no discrete VRAM was detected.'
+        }
+        Write-Host '[WARN] could not read discrete VRAM - skipping the models[0] check' -ForegroundColor Yellow
+        return
+    }
+
+    if (-not $ConfigPath) {
+        $ConfigPath = if ($isAipcProfile) {
+            Join-Path $BundleRoot 'deer-flow-config.aipc-32g.yaml'
+        } else {
+            Join-Path $BundleRoot 'deer-flow-config.yaml'
+        }
+    }
+    $gateArgs = @('-VramGB', ([int][math]::Ceiling($vram)), '-Config', $ConfigPath)
+    $systemRam = 0
+    if ($isAipcProfile) {
+        $systemRam = Get-TotalPhysicalMemoryGiB
+        if ($systemRam -le 0) {
+            throw 'Aipc32 requires OS-visible system RAM for the mixed-residency check, but it could not be read.'
+        }
+        $gateArgs += @(
+            '-SystemRamGB', ([int][math]::Floor($systemRam)),
+            '-AllowMixedResidency'
+        )
+    }
+
+    $out = (Invoke-WithNativeStderr {
+        & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $gate @gateArgs 2>$null
+    } | Out-String)
+    $gateExit = $LASTEXITCODE
+    if ($gateExit -ne 0 -or [string]::IsNullOrWhiteSpace($out)) {
+        if ($isAipcProfile) {
+            throw "Aipc32 capacity could not be verified (exit $gateExit)."
+        }
+        Write-Host "[WARN] the capacity gate did not answer (exit $gateExit) - models[0] fit is UNVERIFIED on this host" -ForegroundColor Yellow
+        return
+    }
+
+    $b0 = @($out -split "`n" | Where-Object { $_ -match 'models\[0\].*OVER_CAP' })
+    if ($b0.Count -eq 0) {
+        if ($isAipcProfile) {
+            Write-Host "[OK] default model fits this $vram GB dGPU + $systemRam GB RAM host via the explicit mixed-residency budget" -ForegroundColor Green
+        } else {
+            Write-Host "[OK] default model fits this $vram GB host" -ForegroundColor Green
+        }
+        return
+    }
+
+    $detail = ($b0 -join ' ').Trim()
+    if ($isAipcProfile) {
+        throw "the Aipc32 local master cannot fit this machine with the selected mixed-residency budget: $detail"
+    }
+    if (-not $AllowCloudDefault) {
+        throw "the shipped default model cannot load on this host: $detail"
+    }
+
+    $override = if ($repoRoot) {
+        Join-Path $repoRoot 'scripts/regen-local-model-override.py'
+    } else {
+        $null
+    }
+    if (-not $override -or -not (Test-Path $override)) {
+        throw '-AllowCloudDefault was passed but scripts/regen-local-model-override.py is missing'
+    }
+
+    $cfgPath = Join-Path $BundleRoot 'deer-flow-config.yaml'
+    $cloudEntries = @()
+    $inModels = $false
+    $name = $null
+    foreach ($line in [System.IO.File]::ReadAllLines($cfgPath)) {
+        if ($line -match '^models:\s*$') { $inModels = $true; continue }
+        if ($inModels -and $line -match '^[A-Za-z_]') { break }
+        if (-not $inModels) { continue }
+        if ($line -match '^\s*-\s+name:\s*(\S+)\s*$') { $name = $Matches[1]; continue }
+        if ($name -and $line -match '^\s*model:\s*(\S+)\s*$') {
+            $tag = $Matches[1]
+            if ($tag -match '(:|-)cloud$') {
+                $cloudEntries += [pscustomobject]@{ Entry = $name; Tag = $tag }
+            }
+            $name = $null
+        }
+    }
+    if ($cloudEntries.Count -eq 0) {
+        throw '-AllowCloudDefault was passed but deer-flow-config.yaml has no active :cloud entry.'
+    }
+
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
+    if (-not $py) { throw '-AllowCloudDefault was passed but no python/py interpreter was found' }
+
+    foreach ($candidate in $cloudEntries) {
+        $r = (Invoke-WithNativeStderr { & $py.Source $override --promote $candidate.Entry 2>$null } | Out-String)
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[OK] default promoted to '$($candidate.Entry)' ($($candidate.Tag)) for this machine only" -ForegroundColor Green
+            Write-Host '     Chat now egresses to ollama.com for deer-flow sessions on this host.' -ForegroundColor Yellow
+            return
+        }
+    }
+    throw '-AllowCloudDefault was passed but no active :cloud entry could be promoted.'
+}
+
+function Invoke-OllamaModelPreflight {
+    param(
+        [ValidateSet('Compact', 'Aipc32')]
+        [string]$Profile,
+        [scriptblock]$ListModels,
+        [scriptblock]$PullModel,
+        [scriptblock]$CapacityCheck,
+        [string]$CapacityConfigPath
+    )
+
+    $modelLists = @('ollama-models.txt')
+    if ($Profile -eq 'Aipc32') {
+        $modelLists += 'ollama-models.aipc-32g.txt'
+    }
+    $requiredModels = @(
+        foreach ($modelList in $modelLists) {
+            $modelListPath = Join-Path $PSScriptRoot $modelList
+            if (-not (Test-Path $modelListPath)) {
+                throw "model profile list not found: $modelListPath"
+            }
+            Get-Content $modelListPath -Encoding UTF8 |
+                Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') } |
+                ForEach-Object { $_.Trim() }
+        }
+    )
+    $requiredModels = @($requiredModels | Sort-Object -Unique)
+
+    Write-Host "`nReconciling Ollama models for $Profile..." -ForegroundColor Cyan
+    try {
+        $installedTags = if ($ListModels) {
+            @(& $ListModels)
+        } else {
+            $out = @(Invoke-WithNativeStderr { & ollama list 2>$null })
+            if ($LASTEXITCODE -ne 0) {
+                throw "ollama list exited $LASTEXITCODE"
+            }
+            @($out |
+                Select-Object -Skip 1 |
+                ForEach-Object { ($_ -split '\s+')[0] } |
+                Where-Object { $_ })
+        }
+    } catch {
+        throw "could not read the Ollama model inventory: $($_.Exception.Message)"
+    }
+
+    function Test-SelectedModelInstalled([string]$Tag) {
+        if ($installedTags -contains $Tag) { return $true }
+        $bare = $Tag -replace ':[^:]+$', ''
+        if ($Tag -notmatch ':' -and $installedTags -contains "$Tag`:latest") {
+            return $true
+        }
+        return ($installedTags -contains "$bare`:latest")
+    }
+
+    if ($CapacityCheck) { & $CapacityCheck }
+    else { Confirm-ModelCapacityGate -ConfigPath $CapacityConfigPath }
+
+    $missingModels = @($requiredModels | Where-Object { -not (Test-SelectedModelInstalled $_) })
+    if ($missingModels.Count -eq 0) {
+        Write-Host "[OK] all $($requiredModels.Count) required model(s) already present" -ForegroundColor Green
+        return
+    }
+
+    foreach ($model in $missingModels) {
+        Write-Host "  Pulling $model..." -ForegroundColor Yellow
+        if ($PullModel) {
+            $pullOutput = @(& $PullModel $model)
+            $pullExit = [int]($pullOutput | Select-Object -Last 1)
+        } else {
+            & ollama pull $model
+            $pullExit = $LASTEXITCODE
+        }
+        if ($pullExit -ne 0) {
+            throw "could not pull required model '$model' (exit $pullExit)"
+        }
+    }
+    Write-Host "[OK] model reconciliation complete" -ForegroundColor Green
+}
+
+function Install-Aipc32ModelProfile {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BundleRoot,
+        [Parameter(Mandatory = $true)]
+        [string]$SourceConfig,
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationConfig,
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Preflight
+    )
+
+    $renderer = Join-Path $BundleRoot 'render-model-profile.ps1'
+    if (-not (Test-Path $renderer)) {
+        throw 'Aipc32 model profile requested but render-model-profile.ps1 is missing.'
+    }
+
+    $destinationDir = Split-Path -Parent $DestinationConfig
+    $baseName = [IO.Path]::GetFileNameWithoutExtension($DestinationConfig)
+    $extension = [IO.Path]::GetExtension($DestinationConfig)
+    $activationId = [guid]::NewGuid().ToString('N')
+    $candidate = Join-Path $destinationDir `
+        ("{0}.pending-{1}{2}" -f $baseName, $activationId, $extension)
+    $backup = "$DestinationConfig.backup-$activationId"
+
+    try {
+        & $renderer `
+            -Profile Aipc32 `
+            -SourceConfig $SourceConfig `
+            -OutputPath $candidate | Out-Null
+        if (-not $?) {
+            throw 'Could not render the Aipc32 DeerFlow model profile candidate.'
+        }
+        & $Preflight $candidate | Out-Null
+
+        if (Test-Path $DestinationConfig) {
+            [IO.File]::Replace($candidate, $DestinationConfig, $backup)
+        } else {
+            [IO.File]::Move($candidate, $DestinationConfig)
+        }
+    } finally {
+        if (Test-Path $candidate) {
+            Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $backup) {
+            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    return $DestinationConfig
 }
 
 # Resolve the residency tier for this machine from its OS-visible memory.
@@ -798,15 +1245,16 @@ if ($weakKeys.Count -gt 0) {
 if ($Update -and -not $SkipRepoPull) {
     Write-Host "`nRefreshing repo working tree..." -ForegroundColor Cyan
 
-    # $PSScriptRoot = <repo>\deploy\client-bundle  ->  repo root is two levels up
-    $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    # Repository clones live at <repo>\deploy\client-bundle. Extracted client
+    # bundles intentionally have no repository root.
+    $repoRoot = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
 
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Host "[WARN] git not found - cannot refresh the repo." -ForegroundColor Yellow
         Write-Host "  Only Docker images will be updated. If this machine needs config," -ForegroundColor Yellow
         Write-Host "  workflow, or patch changes, install Git and re-run." -ForegroundColor Yellow
     }
-    elseif (-not (Test-Path (Join-Path $repoRoot '.git'))) {
+    elseif (-not $repoRoot -or -not (Test-Path (Join-Path $repoRoot '.git'))) {
         Write-Host "[WARN] $repoRoot is not a git checkout - cannot refresh." -ForegroundColor Yellow
         Write-Host "  Only Docker images will be updated." -ForegroundColor Yellow
     }
@@ -1060,6 +1508,9 @@ if ($Update -and -not $SkipRepoPull) {
             Write-Host "         re-running now so the new steps actually take effect." -ForegroundColor DarkGray
             $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $selfPath, '-Update')
             if ($SkipRepoPull) { $childArgs += '-SkipRepoPull' }
+            if ($ModelProfileWasRequested) {
+                $childArgs += @('-ModelProfile', $ModelProfile)
+            }
             $env:PACGATE_INSTALL_SCRIPT_HASH = $selfHash
             & $QmPowerShell @childArgs
             exit $LASTEXITCODE
@@ -1092,6 +1543,72 @@ if (Test-Path $envPath) {
         if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$') {
             $envVars[$Matches[1]] = $Matches[2]
         }
+    }
+
+    # 4b-0. Resolve and render the model profile before any consumer reads .env.
+    #
+    # A tracked compact config remains the default. The AIPC 32/16 profile writes an
+    # ignored generated config and uses the same source file on every -Update, so a
+    # new Qwen/Inkling option cannot drift into one machine's hand-edited YAML.
+    $persistedConfig = if ($envVars.ContainsKey('DEER_FLOW_CONFIG_FILE')) {
+        $envVars['DEER_FLOW_CONFIG_FILE']
+    } else {
+        './deer-flow-config.yaml'
+    }
+    $EffectiveModelProfile = Get-EffectiveModelProfile `
+        -Requested $ModelProfile `
+        -PersistedConfig $persistedConfig
+    Write-Host "[OK] Model profile: $EffectiveModelProfile" -ForegroundColor Green
+
+    $profileGenerated = $false
+    if ($EffectiveModelProfile -eq 'Aipc32') {
+        $profileConfig = Join-Path $PSScriptRoot 'deer-flow-config.aipc-32g.yaml'
+        Install-Aipc32ModelProfile `
+            -BundleRoot $PSScriptRoot `
+            -SourceConfig (Join-Path $PSScriptRoot 'deer-flow-config.yaml') `
+            -DestinationConfig $profileConfig `
+            -Preflight {
+                param($CandidateConfig)
+                Invoke-OllamaModelPreflight `
+                    -Profile 'Aipc32' `
+                    -CapacityConfigPath $CandidateConfig
+            } | Out-Null
+        $profileGenerated = $true
+    } else {
+        Invoke-OllamaModelPreflight `
+            -Profile 'Compact' `
+            -CapacityConfigPath (Join-Path $PSScriptRoot 'deer-flow-config.yaml')
+    }
+
+    $existingVlmModel = if ($envVars.ContainsKey('OPENVIKING_VLM_MODEL')) {
+        $envVars['OPENVIKING_VLM_MODEL']
+    } else {
+        ''
+    }
+    $profileValues = Get-ModelProfileEnvValues `
+        -Profile $EffectiveModelProfile `
+        -Requested $ModelProfileWasRequested `
+        -ExistingVlmModel $existingVlmModel
+
+    foreach ($entry in $profileValues.GetEnumerator()) {
+        Set-ClientEnvValue -Path $envPath -Name $entry.Key -Value $entry.Value
+        $envVars[$entry.Key] = $entry.Value
+    }
+    if ($profileValues.Count -gt 0) {
+        Write-Host "     Persisted $($profileValues.Keys -join ', ') for $EffectiveModelProfile" -ForegroundColor DarkGray
+    }
+    elseif ($profileGenerated) {
+        Write-Host "     Preserved custom model-role overrides for $EffectiveModelProfile" -ForegroundColor DarkGray
+    }
+
+    if ($Update -and (Update-KnownLegacyModelPin `
+        -Path $envPath `
+        -Name 'PACGATE_MODEL_MAIN' `
+        -LegacyValues @('deepseek-v4.1-flash:cloud', 'deepseek-v4.1-flash:1017-cloud') `
+        -TargetValue 'inkling-2-small:cloud')) {
+        $envVars['PACGATE_MODEL_MAIN'] = 'inkling-2-small:cloud'
+        $env:PACGATE_MODEL_MAIN = 'inkling-2-small:cloud'
+        Write-Host '[OK] Migrated legacy PACGATE_MODEL_MAIN to inkling-2-small:cloud' -ForegroundColor Green
     }
 }
 
@@ -1128,10 +1645,6 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
         # silent skip is what hid this class of drift.
         Write-Host "[WARN] OPENVIKING_ROOT_API_KEY is unset or still 'change-me' - not re-rendering OPENVIKING_CONF_CONTENT." -ForegroundColor Yellow
     } else {
-        # -Encoding UTF8: PS 5.1 on a Chinese-locale host decodes BOM-less files as
-        # ANSI/GBK; the template carries Chinese text and must stay UTF-8.
-        $conf = Get-Content $ovTemplate -Raw -Encoding UTF8
-        $conf = $conf.Replace('${OPENVIKING_ROOT_API_KEY}', $ovKey)
         # Account-store DB password: compose wires POSTGRES_PASSWORD from
         # PACGATE_DB_PASSWORD, and the ov.conf template ships the literal placeholder
         # ${POSTGRES_PASSWORD}. It must be substituted from the SAME source or a fresh
@@ -1140,8 +1653,9 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
         # serves the file account store instead).
         $ovDbPw = $envVars['PACGATE_DB_PASSWORD']
         if ($ovDbPw -and $ovDbPw -notmatch '^change-me') {
-            $conf = $conf.Replace('${POSTGRES_PASSWORD}', $ovDbPw)
+            $renderDbPassword = $ovDbPw
         } else {
+            $renderDbPassword = ''
             Write-Host "[WARN] PACGATE_DB_PASSWORD unset or placeholder - leaving `${POSTGRES_PASSWORD} in OPENVIKING_CONF_CONTENT; the account store cannot authenticate." -ForegroundColor Yellow
         }
 
@@ -1155,9 +1669,11 @@ if ((Test-Path $envPath) -and (Test-Path $ovTemplate)) {
         # on a client machine would be overwritten by the next update, silently
         # reverting a deliberate upgrade. Unset = keep the template default.
         $ovVlm = $envVars['OPENVIKING_VLM_MODEL']
-        if ($ovVlm -and $ovVlm -notmatch '^change-me') {
-            $conf = [regex]::Replace($conf, '("vlm"\s*:\s*\{[^}]*?"model"\s*:\s*)"[^"]+"', '${1}"' + $ovVlm + '"', [System.Text.RegularExpressions.RegexOptions]::Singleline)
-        }
+        $conf = Get-OpenVikingDesiredConfig `
+            -TemplatePath $ovTemplate `
+            -RootApiKey $ovKey `
+            -PostgresPassword $renderDbPassword `
+            -VlmModel $ovVlm
         $minified = ($conf -replace '(?m)^\s*//.*$', '' -replace '\r?\n', '' -replace '\s{2,}', ' ')
 
         $ovExisting = if ($envVars.ContainsKey('OPENVIKING_CONF_CONTENT')) { $envVars['OPENVIKING_CONF_CONTENT'] } else { '' }
@@ -1241,67 +1757,27 @@ $script:ovConfChanged = $false
 $ovConfFile = ".\openviking\ov.conf"
 $ovConfTpl = ".\openviking\ov.conf.template"
 if ((Test-Path $ovConfFile) -and (Test-Path $ovConfTpl)) {
-    function Merge-OpenVikingConfig {
-        param(
-            [Parameter(Mandatory)] [psobject] $Existing,
-            [Parameter(Mandatory)] [psobject] $Desired,
-            [string] $Path = ''
-        )
-        foreach ($property in $Desired.PSObject.Properties) {
-            $childPath = if ($Path) { "$Path.$($property.Name)" } else { $property.Name }
-            if ($childPath -eq 'server.root_api_key' -and
-                $Existing.PSObject.Properties[$property.Name]) {
-                continue
-            }
-
-            $existingProperty = $Existing.PSObject.Properties[$property.Name]
-            if ($property.Value -is [psobject] -and
-                $property.Value.PSObject.Properties.Count -gt 0 -and
-                $existingProperty -and
-                $existingProperty.Value -is [psobject]) {
-                $null = Merge-OpenVikingConfig `
-                    -Existing $existingProperty.Value `
-                    -Desired $property.Value `
-                    -Path $childPath
-            }
-            elseif ($existingProperty) {
-                $existingProperty.Value = $property.Value
-            }
-            else {
-                Add-Member -InputObject $Existing -MemberType NoteProperty `
-                    -Name $property.Name -Value $property.Value
-            }
-        }
-        return $Existing
-    }
-
     try {
-        $ovTplRaw = Get-Content $ovConfTpl -Raw -Encoding UTF8
         $ovKey = if ($envVars.ContainsKey('OPENVIKING_ROOT_API_KEY')) {
             $envVars['OPENVIKING_ROOT_API_KEY']
         } else { '' }
-        if ($ovKey) {
-            $ovTplRaw = $ovTplRaw.Replace('${OPENVIKING_ROOT_API_KEY}', $ovKey)
-        }
         # Mirror of the render-site substitution: the account-store password
         # placeholder must resolve to PACGATE_DB_PASSWORD (compose maps
         # POSTGRES_PASSWORD from it), otherwise the merged ov.conf keeps a literal
         # ${POSTGRES_PASSWORD} and the account store cannot authenticate.
         $ovDbPw = $envVars['PACGATE_DB_PASSWORD']
         if ($ovDbPw -and $ovDbPw -notmatch '^change-me') {
-            $ovTplRaw = $ovTplRaw.Replace('${POSTGRES_PASSWORD}', $ovDbPw)
+            $mergeDbPassword = $ovDbPw
         } else {
+            $mergeDbPassword = ''
             Write-Host "[WARN] PACGATE_DB_PASSWORD unset or placeholder - the merged ov.conf will keep `${POSTGRES_PASSWORD}; the account store cannot authenticate." -ForegroundColor Yellow
         }
         $ovVlm = $envVars['OPENVIKING_VLM_MODEL']
-        if ($ovVlm -and $ovVlm -notmatch '^change-me') {
-            $ovTplRaw = [regex]::Replace(
-                $ovTplRaw,
-                '("vlm"\s*:\s*\{[^}]*?"model"\s*:\s*)"[^"]+"',
-                '${1}"' + $ovVlm + '"',
-                [System.Text.RegularExpressions.RegexOptions]::Singleline
-            )
-        }
+        $ovTplRaw = Get-OpenVikingDesiredConfig `
+            -TemplatePath $ovConfTpl `
+            -RootApiKey $ovKey `
+            -PostgresPassword $mergeDbPassword `
+            -VlmModel $ovVlm
 
         $ovDesired = $ovTplRaw | ConvertFrom-Json
         $ovConfBefore = Get-Content $ovConfFile -Raw -Encoding UTF8
@@ -1827,234 +2303,9 @@ else {
     }
 }
 
-# 5. Reconcile Ollama models against ollama-models.txt
-#
-# FIXED 2026-11-05. This used to run ONLY on first install:
-#
-#     if (-not $Update) { ... ollama pull ... }
-#
-# That meant a model ADDED to ollama-models.txt by a later release was never
-# pulled on any machine that had already been installed - which is every client
-# AIPC. 0.2.25 promoted `nemotron-3.5-bolt:e4b-q8_0` to the LOW tier and retired
-# gemma4:12b, so an AIPC running `install.ps1 -Update` would get the new compose
-# pin and the new deer-flow roster while the weights were still absent: Ollama
-# returns HTTP 404 for an unknown tag with no fallback, so every LOW-tier call
-# fails. The dev box cannot catch this because the tag was pulled by hand there.
-#
-# `scripts/audit-aipc-update-coverage.ps1` did not report it either: its marker
-# table had no Ollama-models row, so it certified "13 of 13, 0 needing a human"
-# while this gap was live. A coverage tool that omits a component is the same
-# class of defect as one with hardcoded verdicts.
-#
-# Now: list what is installed, pull ONLY what is missing. Idempotent, so the
-# first-install path is unchanged in effect, and `-Update` converges.
-Write-Host "`nReconciling Ollama models against ollama-models.txt..." -ForegroundColor Cyan
-
-# One registry read, not N. `ollama list` is the authority for what this host
-# can serve; the pre-pull file is the authority for what the release requires.
-$installedTags = @()
-try {
-    # Invoke-WithNativeStderr, not a bare `2>$null`: under Windows PowerShell 5.1
-    # a native command's stderr record becomes a terminating error when a caller
-    # sets $ErrorActionPreference = 'Stop', so the redirect alone does not protect
-    # this call. Same pattern as the ollama probe earlier in this file.
-    $installedTags = @(Invoke-WithNativeStderr { & ollama list 2>$null } |
-        Select-Object -Skip 1 |
-        ForEach-Object { ($_ -split '\s+')[0] } |
-        Where-Object { $_ })
-} catch {
-    Write-Host "[WARN] could not read 'ollama list'; attempting every pull blind" -ForegroundColor Yellow
-}
-
-$requiredModels = @(Get-Content ollama-models.txt -Encoding UTF8 |
-    Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') } |
-    ForEach-Object { $_.Trim() })
-
-# A bare name and its :latest form are the same model to Ollama.
-function Test-ModelInstalled([string]$tag) {
-    if ($installedTags -contains $tag) { return $true }
-    $bare = ($tag -replace ':[^:]+$', '')
-    if ($tag -notmatch ':' -and ($installedTags -contains "$tag`:latest")) { return $true }
-    return ($installedTags -contains "$bare`:latest")
-}
-
-$missingModels = @($requiredModels | Where-Object { -not (Test-ModelInstalled $_) })
-
-# ---------------------------------------------------------------------------
-# Model-capacity gate for the DEFAULT model - the "options C now" decision
-# recorded in deploy/AIPC-0.2.37-E2E-VERIFICATION.md 7.1.
-#
-# THE FAILURE THIS PREVENTS. The shipped deer-flow config hardcodes models[0] as
-# a 9.8 GB tag and does not read PACGATE_MODEL_*, so .env cannot retarget it. On a
-# host that cannot load 9.8 GB - a 4 GB iGPU, measured 2026-10-05 - the install
-# completed with [OK] everywhere: the pull succeeded, `ollama list` showed the
-# model, and nothing failed until an agent run three stages later. The failure
-# looked like an Ollama bug and was chased as one for nine days.
-#
-# WHY IT STOPS RATHER THAN ADAPTS. Adapting silently would make every small-GPU
-# client start sending conversations to ollama.com by default. Cloud chat IS the
-# accepted decision for deer-flow, but as a deliberate act - the tracked config
-# says so in prose, and a 7.1 option-B default would invert that for every client
-# who never had the conversation. So the default posture is: stop, name the host
-# limit, print both fixes.
-#
-# -AllowCloudDefault opts into option B: promote an ALREADY-ACTIVE :cloud entry to
-# models[0] via the machine-local override, leaving the tracked config untouched.
-#
-# The capacity verdict itself comes from test-aipc-capacity-fit.ps1 (B0), not from
-# a second copy of the size table here - one source of truth, and the same code the
-# suite runs.
-# ---------------------------------------------------------------------------
-function Confirm-ModelCapacityGate {
-    $gate = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/test-aipc-capacity-fit.ps1'
-    if (-not (Test-Path $gate)) {
-        Write-Host '[WARN] capacity gate not found - skipping the models[0] check' -ForegroundColor Yellow
-        return
-    }
-
-    # The gate defaults to the 16 GB REFERENCE card. Judging that instead of the
-    # machine in front of you is precisely how a 4 GB host passed review, so the
-    # host value is passed explicitly.
-    $vram = Get-DiscreteVramGiB
-    if ($vram -le 0) {
-        Write-Host '[WARN] could not read discrete VRAM - skipping the models[0] check' -ForegroundColor Yellow
-        Write-Host '       (if this host has no discrete card, a local default cannot be proven to fit)' -ForegroundColor DarkGray
-        return
-    }
-
-    # 2>$null, never 2>&1 - same convention as the ollama/API probes above, and
-    # enforced by scripts/test-ps51-native-stderr.ps1. Under PS 5.1 a native
-    # command's stderr record becomes a terminating error when
-    # $ErrorActionPreference='Stop', so an unguarded 2>&1 here could abort the
-    # install on a successful run.
-    $out = (Invoke-WithNativeStderr {
-        & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $gate -VramGB ([int][math]::Ceiling($vram)) 2>$null
-    } | Out-String)
-    $gateExit = $LASTEXITCODE
-
-    # AN EMPTY OR FAILED RUN IS "CANNOT CHECK", NEVER "FITS".
-    #
-    # Reading no OVER_CAP line as a pass is the exact defect class this repo keeps
-    # re-finding: a gate that goes green on absence of evidence. If the capacity
-    # script cannot run at all, this check knows nothing and must say so.
-    if ($gateExit -ne 0 -or [string]::IsNullOrWhiteSpace($out)) {
-        Write-Host "[WARN] the capacity gate did not answer (exit $gateExit) - models[0] fit is UNVERIFIED on this host" -ForegroundColor Yellow
-        Write-Host '       Install is continuing; verify manually with:' -ForegroundColor DarkGray
-        Write-Host "         pwsh -File scripts/test-aipc-capacity-fit.ps1 -VramGB $([int][math]::Ceiling($vram))" -ForegroundColor DarkGray
-        return
-    }
-
-    $b0 = @($out -split "`n" | Where-Object { $_ -match 'models\[0\].*OVER_CAP' })
-    if ($b0.Count -eq 0) {
-        Write-Host "[OK] default model fits this $vram GB host" -ForegroundColor Green
-        return
-    }
-
-    $detail = ($b0 -join ' ').Trim()
-    if (-not $AllowCloudDefault) {
-        Write-Host ''
-        Write-Host '[FAIL] the shipped default model cannot load on this host.' -ForegroundColor Red
-        Write-Host "       $detail" -ForegroundColor Red
-        Write-Host ''
-        Write-Host '       models[0] is the default a new session starts with, so the stack would' -ForegroundColor Yellow
-        Write-Host '       install cleanly and then fail on its first agent run. Two ways forward:' -ForegroundColor Yellow
-        Write-Host ''
-        Write-Host '         1. Promote a cloud entry on THIS machine only (sends chat to ollama.com):' -ForegroundColor Gray
-        Write-Host '              git pull; .\install.ps1 -Update -AllowCloudDefault' -ForegroundColor Gray
-        Write-Host '         2. Or promote a local entry that fits:' -ForegroundColor Gray
-        Write-Host '              py scripts/regen-local-model-override.py --promote <entry>' -ForegroundColor Gray
-        Write-Host '            (the tracked config is never modified by either route)' -ForegroundColor DarkGray
-        Write-Host ''
-        Write-Host '       Refusing to continue rather than shipping a stack that cannot answer.' -ForegroundColor Red
-        exit 1
-    }
-
-    # -AllowCloudDefault: promote an already-active :cloud entry. Never invent one -
-    # --promote only moves entries that EXIST in the tracked config, so the tracked
-    # config stays the single source of truth.
-    #
-    # Candidates are DERIVED from the config, not hardcoded. --promote takes the
-    # roster ENTRY NAME (`glm-5.3-flash-cloud`), which is not the model tag
-    # (`glm-5.3-flash:cloud`) - passing a tag silently matches nothing. And a
-    # hardcoded name is the stale-literal defect this repo keeps re-learning, so
-    # both are read out of the file on every install.
-    $override = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/regen-local-model-override.py'
-    if (-not (Test-Path $override)) {
-        Write-Host '[FAIL] -AllowCloudDefault was passed but scripts/regen-local-model-override.py is missing' -ForegroundColor Red
-        exit 1
-    }
-
-    $cfgPath = Join-Path $PSScriptRoot 'deer-flow-config.yaml'
-    $cloudEntries = @()
-    if (Test-Path $cfgPath) {
-        $inModels = $false; $name = $null
-        foreach ($line in [System.IO.File]::ReadAllLines($cfgPath)) {
-            if ($line -match '^models:\s*$') { $inModels = $true; continue }
-            if ($inModels -and $line -match '^[A-Za-z_]') { break }
-            if (-not $inModels) { continue }
-            if ($line -match '^\s*-\s+name:\s*(\S+)\s*$') { $name = $Matches[1]; continue }
-            if ($name -and $line -match '^\s*model:\s*(\S+)\s*$') {
-                # Bind the capture BEFORE testing it: `-match` overwrites $Matches,
-                # so reading $Matches[1] after an inner test yields ':cloud'.
-                $tag = $Matches[1]
-                if ($tag -match '(:|-)cloud$') { $cloudEntries += [pscustomobject]@{ Entry = $name; Tag = $tag } }
-                $name = $null
-            }
-        }
-    }
-
-    if ($cloudEntries.Count -eq 0) {
-        Write-Host '[FAIL] -AllowCloudDefault was passed but deer-flow-config.yaml has no ACTIVE :cloud entry.' -ForegroundColor Red
-        Write-Host '       Add one to the roster first, then re-run.' -ForegroundColor Red
-        exit 1
-    }
-
-    # 2>$null, never 2>&1: under $ErrorActionPreference='Stop' a native command's
-    # stderr record becomes a terminating error on PS 5.1, so a successful probe
-    # would abort the install. Same convention as the ollama probe above.
-    $py = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
-    if (-not $py) {
-        Write-Host '[FAIL] -AllowCloudDefault was passed but no python/py interpreter was found' -ForegroundColor Red
-        exit 1
-    }
-
-    $promoted = $null
-    foreach ($candidate in $cloudEntries) {
-        $r = (Invoke-WithNativeStderr { & $py.Source $override --promote $candidate.Entry 2>$null } | Out-String)
-        if ($LASTEXITCODE -eq 0) { $promoted = $candidate; break }
-        Write-Host "       '$($candidate.Entry)' not promotable: $($r.Trim())" -ForegroundColor DarkGray
-    }
-    if (-not $promoted) {
-        Write-Host '[FAIL] -AllowCloudDefault was passed but no active :cloud entry could be promoted.' -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "[OK] default promoted to '$($promoted.Entry)' ($($promoted.Tag)) for this machine only" -ForegroundColor Green
-    Write-Host '     Chat now egresses to ollama.com for deer-flow sessions on this host.' -ForegroundColor Yellow
-}
-
-Confirm-ModelCapacityGate
-
-if ($missingModels.Count -eq 0) {
-    Write-Host "[OK] all $($requiredModels.Count) required model(s) already present" -ForegroundColor Green
-}
-else {
-    Write-Host "  $($missingModels.Count) of $($requiredModels.Count) required model(s) missing:" -ForegroundColor Yellow
-    foreach ($m in $missingModels) { Write-Host "    - $m" -ForegroundColor Yellow }
-    foreach ($model in $missingModels) {
-        Write-Host "  Pulling $model..." -ForegroundColor Yellow
-        & ollama pull $model
-        if ($LASTEXITCODE -ne 0) {
-            # A missing tier model is a hard failure, not a warning: the stack
-            # comes up healthy and then 404s on every call that uses that tier.
-            Write-Host "[FAIL] could not pull $model (exit $LASTEXITCODE)" -ForegroundColor Red
-            Write-Host "       The stack would start and then fail at call time with" -ForegroundColor Red
-            Write-Host "       \"model '$model' not found\". Fix the pull before continuing." -ForegroundColor Red
-        }
-    }
-    Write-Host "[OK] model reconciliation complete" -ForegroundColor Green
-}
-
+# 5. Model preflight already completed before profile persistence in step 4b-0.
+# Keeping one reconciliation authority prevents a failed Aipc32 pull from
+# activating .env and OpenViking state and only failing several stages later.
 # 6. Pull Docker images
 Write-Host "`nPulling Docker images..." -ForegroundColor Cyan
 
@@ -2742,9 +2993,14 @@ print("LOOPGUARD=WINDOWED" if "_tool_name_counter" in src else "LOOPGUARD=MONOTO
 # A wrong automatic rebuild would be a worse failure than a visible warning, so
 # this makes the drift loud and leaves the decision to the operator.
 if ($Update) {
-    $qmScript = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/qm-sandbox-fingerprint.ps1'
+    $repoRoot = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
+    $qmScript = if ($repoRoot) {
+        Join-Path $repoRoot 'scripts/qm-sandbox-fingerprint.ps1'
+    } else {
+        $null
+    }
     # Only meaningful if this machine actually runs qm.
-    if ((Test-Path $qmScript) -and (Invoke-WithNativeStderr { docker ps --format '{{.Names}}' 2>$null | Select-String -SimpleMatch 'qm-' })) {
+    if ($qmScript -and (Test-Path $qmScript) -and (Invoke-WithNativeStderr { docker ps --format '{{.Names}}' 2>$null | Select-String -SimpleMatch 'qm-' })) {
         Write-Host "`nChecking qm sandbox provenance..." -ForegroundColor Cyan
         $fpOut = Invoke-WithNativeStderr { & $QmPowerShell -NoProfile -File $qmScript -Json 2>$null }
         $fp = $null
@@ -2966,9 +3222,14 @@ if ($Update) {
 # is a worse failure than a precise instruction.
 if ($Update) {
     $qmRuntime = Join-Path $PSScriptRoot 'qm-pacgate'
-    $qmSource = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'deploy/qm-pacgate'
+    $repoRoot = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
+    $qmSource = if ($repoRoot) {
+        Join-Path $repoRoot 'deploy/qm-pacgate'
+    } else {
+        $null
+    }
 
-    if ((Test-Path $qmRuntime) -and (Test-Path $qmSource)) {
+    if ((Test-Path $qmRuntime) -and $qmSource -and (Test-Path $qmSource)) {
         Write-Host "`nRe-staging the qm runtime config from the tracked source..." -ForegroundColor Cyan
 
         $qmExclude = @('.env', 'node_modules', '.generated')
@@ -3028,6 +3289,34 @@ if ($Update) {
         # otherwise read as "rese t".
         if (Test-Path (Join-Path $qmRuntime '.env')) {
             $qmEnvPath = Join-Path $qmRuntime '.env'
+            $qmModelPinsChanged = @()
+            if (Update-KnownLegacyModelPin `
+                -Path $qmEnvPath `
+                -Name 'PI_MODEL' `
+                -LegacyValues @(
+                    'deepseek-v4.1-flash:cloud',
+                    'deepseek-v4.1-flash:1017-cloud',
+                    'glm-5.3-flash:cloud',
+                    'minimax-m3.1-flash:cloud'
+                ) `
+                -TargetValue 'inkling-2-small:cloud') {
+                $qmModelPinsChanged += 'PI_MODEL -> inkling-2-small:cloud'
+            }
+            foreach ($utilityPin in @('PI_DETECT_MODEL', 'PI_TITLE_MODEL', 'PI_JUDGE_MODEL')) {
+                if (Update-KnownLegacyModelPin `
+                    -Path $qmEnvPath `
+                    -Name $utilityPin `
+                    -LegacyValues @('glm-5.3-flash:cloud') `
+                    -TargetValue 'minimax-m3.1-flash:cloud') {
+                    $qmModelPinsChanged += "$utilityPin -> minimax-m3.1-flash:cloud"
+                }
+            }
+            if ($qmModelPinsChanged.Count -gt 0) {
+                Write-Host '  [OK] Migrated known legacy qm model pins:' -ForegroundColor Green
+                $qmModelPinsChanged | ForEach-Object { Write-Host "       $_" -ForegroundColor DarkGray }
+                Write-Host '       Restart qm core to apply the migrated role split:' -ForegroundColor Yellow
+                Write-Host '         cd qm-pacgate; docker compose -f compose.qm.yaml restart core' -ForegroundColor Gray
+            }
 
             # OpenViking service key propagation. qm's sandbox authenticates to
             # OpenViking with the SAME account-scoped key the deer-flow lane uses,

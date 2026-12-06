@@ -52,8 +52,28 @@ $ErrorActionPreference = 'Continue'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $repoRoot = (Get-Location).Path
 
+function Get-RepoRelativePath([string]$Path) {
+    $fullPath = if ([IO.Path]::IsPathRooted($Path)) {
+        [IO.Path]::GetFullPath($Path)
+    } else {
+        [IO.Path]::GetFullPath((Join-Path $repoRoot $Path))
+    }
+    $rootPath = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
+    $rootPrefix = "$rootPath\"
+    if (-not $fullPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "package source is outside the repository: $Path"
+    }
+    return $fullPath.Substring($rootPrefix.Length).Replace('\', '/')
+}
+
 if (-not (Test-Path $SourceDir)) {
     Write-Host "CANNOT CHECK: source dir not found: $SourceDir" -ForegroundColor Yellow
+    exit 2
+}
+try {
+    $SourceDir = Get-RepoRelativePath $SourceDir
+} catch {
+    Write-Host "CANNOT CHECK: $($_.Exception.Message)" -ForegroundColor Yellow
     exit 2
 }
 
@@ -68,7 +88,27 @@ if (-not $Version) {
     Write-Host 'CANNOT CHECK: no version in pacgate-ai/Cargo.toml; pass -Version' -ForegroundColor Yellow
     exit 2
 }
-if (-not $OutFile) { $OutFile = Join-Path $repoRoot "pacgate-client-bundle-v$Version.zip" }
+
+$ArtifactVersion = $Version
+$expectedTag = "v$Version"
+$head = (& git rev-parse --short=12 HEAD 2>$null | Out-String).Trim()
+if (-not $head) {
+    Write-Host 'CANNOT CHECK: no Git HEAD is available to establish bundle release provenance; pass neither a copied script nor an incomplete checkout as a release.' -ForegroundColor Yellow
+    exit 2
+}
+$tagAtHead = (& git tag --points-at HEAD 2>$null | Where-Object { $_ -eq $expectedTag })
+if (-not $tagAtHead) {
+    $ArtifactVersion = "$Version-git-$head"
+}
+if (-not $OutFile) {
+    $OutFile = Join-Path $repoRoot "pacgate-client-bundle-v$ArtifactVersion.zip"
+}
+elseif ([IO.Path]::GetFileName($OutFile) -notmatch [regex]::Escape($ArtifactVersion)) {
+    Write-Host "REFUSING: explicit output filename must include the full artifact version '$ArtifactVersion'." -ForegroundColor Red
+    Write-Host "  Output: $OutFile" -ForegroundColor Red
+    Write-Host "  Use:   pacgate-client-bundle-v$ArtifactVersion.zip" -ForegroundColor Yellow
+    exit 1
+}
 
 $IncludeFiles = @(
     'install.ps1'
@@ -77,8 +117,11 @@ $IncludeFiles = @(
     'compose.prod.yaml'
     'compose.bundle.yaml'
     'deer-flow-config.yaml'
+    'render-model-profile.ps1'
     'deer-flow-extensions-config.template.json'
     'ollama-models.txt'
+    'ollama-models.aipc-32g.txt'
+    'openviking/ov.conf.template'
     'README-client.md'
     '.env.example'
 )
@@ -93,8 +136,9 @@ $IncludeDirs = @(
     # directory the client does not have, and the agent silently starts with no
     # skills - the exact failure this seed corpus exists to prevent.
     'deer-flow-skills'
-    # openviking/ is deliberately NOT shipped: ov.conf and workspace/ are
-    # git-ignored per-machine runtime state, created by the client's install.
+    # openviking/ is deliberately NOT copied wholesale: only the tracked
+    # ov.conf.template is allowlisted above. Runtime ov.conf and workspace/
+    # state must stay on the client.
     # qm-pacgate/ is staged from its tracked source - see $StagedDeployments.
 )
 
@@ -113,6 +157,77 @@ $StagedDeployments = @(
     # fresh install of OpenViking 0.5.x crash-loops (no ov_accounts table).
     @{ Name = 'openviking-postgres'; Source = 'deploy/openviking-postgres' }
 )
+
+$RepoFileAssets = @(
+    @{
+        Source = 'scripts/test-aipc-capacity-fit.ps1'
+        Destination = 'scripts/test-aipc-capacity-fit.ps1'
+    }
+)
+
+# A commit SHA (or release tag) only identifies the package when every copied
+# input is exactly at HEAD. Runtime secrets and generated AIPC state are ignored
+# by Git; tracked or untracked package inputs are not.
+$provenanceInputs = @(
+    $SourceDir
+    @($StagedDeployments | ForEach-Object { $_.Source })
+    @($RepoFileAssets | ForEach-Object { $_.Source })
+) | Where-Object { $_ } | Sort-Object -Unique
+$statusArgs = @('status', '--porcelain=v1', '--untracked-files=all', '--') + $provenanceInputs
+$packageInputStatus = @(& git @statusArgs 2>$null)
+$statusExit = $LASTEXITCODE
+if ($statusExit -ne 0) {
+    Write-Host 'CANNOT CHECK: Git could not verify the packaged input state.' -ForegroundColor Yellow
+    exit 2
+}
+if ($packageInputStatus.Count -gt 0) {
+    Write-Host 'REFUSING TO PACKAGE: package inputs differ from HEAD.' -ForegroundColor Red
+    $packageInputStatus | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    Write-Host "  Commit, stash, or revert these paths before creating v$ArtifactVersion." -ForegroundColor Yellow
+    exit 1
+}
+
+function Get-GitTrackedFiles {
+    $gitPath = (Get-Command git -ErrorAction Stop).Source
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $gitPath
+    $startInfo.Arguments = '-c core.quotepath=false ls-files -z'
+    $startInfo.WorkingDirectory = $repoRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        throw 'could not start git ls-files'
+    }
+    $stdout = $process.StandardOutput.ReadToEnd()
+    $stderr = $process.StandardError.ReadToEnd()
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        throw "git ls-files exited $($process.ExitCode): $stderr"
+    }
+    return @($stdout.Split(
+        [char[]]@([char]0),
+        [StringSplitOptions]::RemoveEmptyEntries
+    ))
+}
+
+try {
+    $trackedPackageFiles = @(Get-GitTrackedFiles)
+} catch {
+    Write-Host 'CANNOT CHECK: Git could not enumerate tracked package inputs.' -ForegroundColor Yellow
+    Write-Host "  $($_.Exception.Message)" -ForegroundColor DarkGray
+    exit 2
+}
+$trackedFileSet = @{}
+foreach ($trackedFile in $trackedPackageFiles) {
+    $trackedFileSet[$trackedFile.Replace('\', '/')] = $true
+}
 
 $Forbidden = @(
     '.env'
@@ -133,20 +248,82 @@ function Cleanup {
     if (Test-Path $staging) { Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue }
 }
 
+function Copy-PackageFile([string]$Source, [string]$Destination) {
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+    } catch {
+        Write-Host "REFUSING TO PACKAGE: could not copy package input '$Source'." -ForegroundColor Red
+        Write-Host "  $($_.Exception.Message)" -ForegroundColor Red
+        Cleanup
+        exit 1
+    }
+}
+
 # Resolve a repo-relative source path (e.g. 'deploy/qm-pacgate').
 function Resolve-RepoPath($rel) {
     return (Join-Path $repoRoot ($rel -replace '/', '\'))
 }
 
+function Join-PackagePath([string]$Root, [string]$Relative) {
+    return "$($Root.TrimEnd('/'))/$($Relative.TrimStart('/'))"
+}
+
+function Test-PackageFileTracked([string]$RepoRelativePath) {
+    return $trackedFileSet.ContainsKey($RepoRelativePath.Replace('\', '/'))
+}
+
+function Get-TrackedPackageFilesBelow([string]$Root) {
+    $prefix = "$($Root.TrimEnd('/'))/"
+    return @(
+        $trackedFileSet.Keys |
+            Where-Object { $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } |
+            Sort-Object
+    )
+}
+
 # ── Preflight: every allowlisted path must exist ────────────────────────────
 $missing = @()
-foreach ($f in $IncludeFiles) { if (-not (Test-Path (Join-Path $SourceDir $f))) { $missing += $f } }
-foreach ($d in $IncludeDirs) { if (-not (Test-Path (Join-Path $SourceDir $d))) { $missing += "$d/" } }
-foreach ($dep in $StagedDeployments) { if (-not (Test-Path (Resolve-RepoPath $dep.Source))) { $missing += "$($dep.Source)/" } }
+$untrackedAllowlist = @()
+foreach ($f in $IncludeFiles) {
+    $repoFile = Join-PackagePath $SourceDir $f
+    if (-not (Test-Path (Resolve-RepoPath $repoFile))) {
+        $missing += $f
+    } elseif (-not (Test-PackageFileTracked $repoFile)) {
+        $untrackedAllowlist += $repoFile
+    }
+}
+foreach ($d in $IncludeDirs) {
+    $repoDir = Join-PackagePath $SourceDir $d
+    if (-not (Test-Path (Resolve-RepoPath $repoDir))) {
+        $missing += "$d/"
+    } elseif ((Get-TrackedPackageFilesBelow $repoDir).Count -eq 0) {
+        $untrackedAllowlist += "$repoDir/"
+    }
+}
+foreach ($dep in $StagedDeployments) {
+    if (-not (Test-Path (Resolve-RepoPath $dep.Source))) {
+        $missing += "$($dep.Source)/"
+    } elseif ((Get-TrackedPackageFilesBelow $dep.Source).Count -eq 0) {
+        $untrackedAllowlist += "$($dep.Source)/"
+    }
+}
+foreach ($asset in $RepoFileAssets) {
+    if (-not (Test-Path (Resolve-RepoPath $asset.Source))) {
+        $missing += $asset.Source
+    } elseif (-not (Test-PackageFileTracked $asset.Source)) {
+        $untrackedAllowlist += $asset.Source
+    }
+}
 if ($missing.Count -gt 0) {
     Write-Host 'REFUSING: allowlist names paths that do not exist:' -ForegroundColor Red
     $missing | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
     Write-Host '  A silently missing file produces a bundle that fails on the client.' -ForegroundColor Yellow
+    exit 1
+}
+if ($untrackedAllowlist.Count -gt 0) {
+    Write-Host 'REFUSING: allowlisted package source is not tracked by Git:' -ForegroundColor Red
+    $untrackedAllowlist | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    Write-Host '  Add the file to the release commit, or remove it from the package allowlist.' -ForegroundColor Yellow
     exit 1
 }
 
@@ -154,41 +331,51 @@ if ($missing.Count -gt 0) {
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 
 foreach ($f in $IncludeFiles) {
-    Copy-Item (Join-Path $SourceDir $f) (Join-Path $staging $f) -Force
+    $repoFile = Join-PackagePath $SourceDir $f
+    $dest = Join-Path $staging $f
+    New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+    Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
 }
 
 foreach ($d in $IncludeDirs) {
-    $src = Join-Path $SourceDir $d
-    foreach ($item in (Get-ChildItem -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue)) {
-        $rel = $item.FullName.Substring($src.Length).TrimStart('\', '/')
-        $relWithDir = "$d\$rel"
+    $repoDir = Join-PackagePath $SourceDir $d
+    $prefix = "$repoDir/"
+    foreach ($repoFile in Get-TrackedPackageFilesBelow $repoDir) {
+        $rel = $repoFile.Substring($prefix.Length)
+        $relWithDir = "$d/$rel".Replace('/', '\')
         $skip = $false
         foreach ($ex in $IncludeDirExcludes) {
             if ($relWithDir -eq $ex -or $relWithDir.StartsWith("$ex\")) { $skip = $true; break }
         }
         if ($skip) { continue }
         $dest = Join-Path $staging $relWithDir
-        if ($item.PSIsContainer) {
-            New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        } else {
-            New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
-            Copy-Item -LiteralPath $item.FullName -Destination $dest -Force
-        }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
     }
 }
 
 foreach ($dep in $StagedDeployments) {
-    $depSrc = Resolve-RepoPath $dep.Source
     $dstRoot = Join-Path $staging $dep.Name
     New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null
     $depExclude = @('.env', 'node_modules', '.generated', '.codex')
-    foreach ($item in (Get-ChildItem -LiteralPath $depSrc -Force)) {
-        if ($depExclude -contains $item.Name) { continue }
-        Copy-Item -LiteralPath $item.FullName -Destination $dstRoot -Recurse -Force
+    $prefix = "$($dep.Source.TrimEnd('/'))/"
+    foreach ($repoFile in Get-TrackedPackageFilesBelow $dep.Source) {
+        $rel = $repoFile.Substring($prefix.Length)
+        if ($depExclude -contains (($rel -split '/')[0])) { continue }
+        $dest = Join-Path $dstRoot ($rel.Replace('/', '\'))
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
     }
 }
 
-Set-Content -Path (Join-Path $staging 'VERSION') -Value $Version -Encoding ASCII
+foreach ($asset in $RepoFileAssets) {
+    $src = Resolve-RepoPath $asset.Source
+    $dst = Join-Path $staging $asset.Destination
+    New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
+    Copy-PackageFile -Source $src -Destination $dst
+}
+
+Set-Content -Path (Join-Path $staging 'VERSION') -Value $ArtifactVersion -Encoding ASCII
 
 # ── Assert nothing forbidden reached the staging copy ───────────────────────
 #
@@ -210,6 +397,17 @@ if ($leaks.Count -gt 0) {
     exit 1
 }
 
+$forbiddenLeafFiles = @(Get-ChildItem $staging -Recurse -File -Force |
+    Where-Object { $_.Name -in @('.env', '.deer-flow-credentials', 'ov.conf', 'ovcli.settings.conf') })
+if ($forbiddenLeafFiles.Count -gt 0) {
+    Write-Host 'REFUSING TO PACKAGE: secret-bearing leaf file reached the staging copy:' -ForegroundColor Red
+    $forbiddenLeafFiles | ForEach-Object {
+        Write-Host "  $($_.FullName.Substring($staging.Length).TrimStart('\', '/'))" -ForegroundColor Red
+    }
+    Cleanup
+    exit 1
+}
+
 $bytes = (Get-ChildItem $staging -Recurse -File -Force | Measure-Object Length -Sum).Sum
 if ($bytes -gt 500MB) {
     Write-Host ('REFUSING TO PACKAGE: staging is {0:N1} MB - that is data, not config.' -f ($bytes / 1MB)) -ForegroundColor Red
@@ -219,11 +417,12 @@ if ($bytes -gt 500MB) {
 
 $fileCount = (Get-ChildItem $staging -Recurse -File -Force).Count
 Write-Host '=== client bundle ===' -ForegroundColor Cyan
-Write-Host "  version      : $Version"
+Write-Host "  version      : $ArtifactVersion"
+Write-Host "  artifact     : v$ArtifactVersion"
 Write-Host "  source       : $SourceDir"
 Write-Host "  files        : $fileCount"
 Write-Host ('  uncompressed : {0:N2} MB' -f ($bytes / 1MB))
-Write-Host "  ships        : $($IncludeFiles.Count) file(s) + $($IncludeDirs.Count) dir(s) + staged: $($StagedDeployments.Name -join ', ')"
+Write-Host "  ships        : $($IncludeFiles.Count) file(s) + $($IncludeDirs.Count) dir(s) + $($RepoFileAssets.Count) repo asset(s) + staged: $($StagedDeployments.Name -join ', ')"
 Write-Host "  excluded     : $($Forbidden -join ', ')" -ForegroundColor DarkGray
 
 if ($WhatIf) {
@@ -253,8 +452,9 @@ Write-Host ('  wrote        : {0} ({1:N2} MB)' -f $OutFile, ((Get-Item $OutFile)
 Write-Host '  no .env, no .deer-flow-credentials, no qm secrets, no data/ (asserted)' -ForegroundColor Green
 Write-Host ''
 Write-Host 'Next, on the client machine:' -ForegroundColor Cyan
-Write-Host "  Expand-Archive pacgate-client-bundle-v$Version.zip -DestinationPath C:\pacgate -Force"
+Write-Host "  Expand-Archive pacgate-client-bundle-v$ArtifactVersion.zip -DestinationPath C:\pacgate -Force"
 Write-Host '  cd C:\pacgate'
 Write-Host '  copy .env.example .env     # first install only; fill in YOUR secrets'
-Write-Host '  .\install.ps1 -Update      # existing install: applies the new pins'
+Write-Host '  .\install.ps1 -Update -ModelProfile Aipc32  # existing 32 GB/16 GB AIPC: one-time model migration'
+Write-Host '  .\install.ps1 -Update                       # later updates preserve the recorded profile'
 exit 0

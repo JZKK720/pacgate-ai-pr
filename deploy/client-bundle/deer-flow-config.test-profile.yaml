@@ -135,6 +135,21 @@ models:
     base_url: http://host.docker.internal:11434/v1
     max_tokens: 8192
     temperature: 0.1
+    # Pacgate 2026-11-30: PINNED DELIBERATELY, and a NO-OP by design.
+    # top_p/top_k are not first-class fields in deer-flow (ModelConfig declares
+    # only temperature and max_tokens; extra="allow" forwards these to the
+    # provider constructor), so before this they silently inherited the Ollama
+    # default. 0.9 IS that default - pinning changes no output today and stops a
+    # future default change from moving answer quality without a visible diff.
+    #
+    # top_k is deliberately NOT set: for legal research the answer is usually IN
+    # the retrieved chunks, so truncating the tail is pure loss.
+    #
+    # And sampling was never the retrieval defect. Measured 2026-11-30: the
+    # failures were candidate recall (top_k=5 returned the document header five
+    # times while the answering clause scored 6x higher and was never fetched)
+    # and a keyword leg that matched 0 of 119 chunks for a natural question.
+    top_p: 0.9
     # Pacgate 2026-10-20: SUPPRESS THE REASONING CHANNEL on local models.
     #
     # Applies to nemotron-3.5-bolt exactly as it did to gemma4. The two cloud
@@ -174,6 +189,21 @@ models:
     base_url: http://host.docker.internal:11434/v1
     max_tokens: 2048
     temperature: 0.1
+    # Pacgate 2026-11-30: PINNED DELIBERATELY, and a NO-OP by design.
+    # top_p/top_k are not first-class fields in deer-flow (ModelConfig declares
+    # only temperature and max_tokens; extra="allow" forwards these to the
+    # provider constructor), so before this they silently inherited the Ollama
+    # default. 0.9 IS that default - pinning changes no output today and stops a
+    # future default change from moving answer quality without a visible diff.
+    #
+    # top_k is deliberately NOT set: for legal research the answer is usually IN
+    # the retrieved chunks, so truncating the tail is pure loss.
+    #
+    # And sampling was never the retrieval defect. Measured 2026-11-30: the
+    # failures were candidate recall (top_k=5 returned the document header five
+    # times while the answering clause scored 6x higher and was never fetched)
+    # and a keyword leg that matched 0 of 119 chunks for a natural question.
+    top_p: 0.9
     # Same reasoning-channel fix as nemotron-bolt-7b-local above. This
     # entry matters MOST: memory updates are unattended and fire on every turn,
     # so an unbudgeted reasoning burn here is invisible but constant.
@@ -233,24 +263,21 @@ models:
   #   max_tokens: 8192
   #   temperature: 0.1
 
-  # Pacgate 2026-10-19: WITHDRAWN from the shipped picker - 22.0 GB against a
-  # 16 GB AIPC card. Same failure mode as the 30B above: it loads, spills to CPU
-  # and presents as a stall rather than an error. Measured residency 22.0 GB
-  # (scripts/test-aipc-capacity-fit.ps1). Commented rather than deleted so a
-  # machine with more VRAM can restore it deliberately.
-  # ── OPTIONAL: inkling-2-mini (2026-12-03) ─────────────────────────────
-  # Not pre-pulled and not active. inkling-2-mini:26b-a5b (~19-20 GB) does not fit
-  # a 16 GB AIPC. Enable only on a large-memory machine: add the tag to
-  # ollama-models.txt AND uncomment this block together.
-  # - name: inkling-2-mini-local
-  #   display_name: Inkling 2 Mini 26B-A5B (Local, large-memory only)
-  #   description: 26B MoE (5.4B active), 1M context, vision + tools. ~19-20 GB.
+  # ── AIPC 32/16 PROFILE: qwen4 master ───────────────────────────────────
+  # Inactive in the compact tracked config. render-model-profile.ps1 activates
+  # this block for the explicit Aipc32 installer profile. The 36 GB weight set
+  # cannot be 100% resident on the 16 GB RX 7600 XT; that profile therefore
+  # requires and verifies mixed VRAM/system-RAM residency.
+  # - name: qwen4-35b-a3b-local
+  #   display_name: Qwen4 35B-A3B (Local master)
+  #   description: AIPC 32/16 local master. 36 GB, vision + tools + thinking + 1M context; mixed RAM/dGPU residency.
   #   use: langchain_openai:ChatOpenAI
-  #   model: inkling-2-mini:26b-a5b
+  #   model: qwen4:35b-a3b
   #   api_key: ollama
   #   base_url: http://host.docker.internal:11434/v1
   #   max_tokens: 8192
   #   temperature: 0.1
+  #   top_p: 0.9
   #   stream_chunk_timeout: 600
   #   supports_thinking: true
   #   supports_vision: true
@@ -258,6 +285,41 @@ models:
   #   when_thinking_disabled:
   #     reasoning_effort: none
 
+  # ── AIPC 32/16 PROFILE: inkling mini sub ────────────────────────────────
+  # Inactive in the compact tracked config. The renderer activates this block as
+  # the second local picker entry for Aipc32. It is 19 GB and cannot be fully
+  # resident on a 16 GB dGPU, so selecting it deliberately switches the one large
+  # local model resident/offloaded on that AIPC.
+  #   ollama pull inkling-2-mini:26b-a5b
+  # supports_* flags assume the same reasoning-channel behaviour as every other
+  # thinking-capable entry here; verify with scripts/probe-thinking-suppression.ps1
+  # before making it the default on any machine.
+  # - name: inkling-2-mini-local
+  #   display_name: Inkling 2 Mini 26B-A5B (Local, large-memory only)
+  #   description: 26B MoE (5.4B active), 1M context, vision + tools. ~19-20 GB - needs a large-memory machine.
+  #   use: langchain_openai:ChatOpenAI
+  #   model: inkling-2-mini:26b-a5b
+  #   api_key: ollama
+  #   base_url: http://host.docker.internal:11434/v1
+  #   max_tokens: 8192
+  #   temperature: 0.1
+  #   top_p: 0.9
+  # Inkling's loop can require several hundred tokens even when reasoning is
+  # suppressed: a 300-token title probe consumed 300/300 and returned no content,
+  # while the same prompt completed at 8192. Keep this as an explicit sub, not a
+  # capped title/memory/summary lane.
+  #   stream_chunk_timeout: 600
+  #   supports_thinking: true
+  #   supports_vision: true
+  #   supports_reasoning_effort: true
+  #   when_thinking_disabled:
+  #     reasoning_effort: none
+
+  # Pacgate 2026-10-19: WITHDRAWN from the shipped picker - 22.0 GB against a
+  # 16 GB AIPC card. Same failure mode as the 30B above: it loads, spills to CPU
+  # and presents as a stall rather than an error. Measured residency 22.0 GB
+  # (scripts/test-aipc-capacity-fit.ps1). Commented rather than deleted so a
+  # machine with more VRAM can restore it deliberately.
   # - name: ornith-1.5-35b-local
   #   display_name: Ornith 1.5 35B (Local)
   #   description: Heavier local model for complex research. Requires 22 GB VRAM.
@@ -304,8 +366,12 @@ models:
 
   # ── Cloud-routed models (via ollama.com / `ollama signin`) ────────────────
   # Pacgate 2026-12-03: cloud roster rotated. RETIRED: deepseek-v4.1-flash:cloud
-  # and glm-5.3-flash:cloud. ADDED: inkling-2-small:cloud, minimax-m3.1-flash:cloud,
-  # deepseek-v4.1-flash:1017-cloud. Local stays default; escalation stays local.
+  # and glm-5.3-flash:cloud (removed from this file, ollama-models.txt, the baked
+  # image config and the test profile). ADDED: inkling-2-small:cloud,
+  # minimax-m3.1-flash:cloud and deepseek-v4.1-flash:1017-cloud - all three are
+  # published on ollama.com and advertise tools + thinking + vision. The ollama.com
+  # WEEKLY usage limit applies to all of them account-wide; local stays the
+  # default, escalation stays local, and picking cloud is a deliberate act.
   - name: inkling-2-small-cloud
     display_name: Inkling 2 Small (Cloud)
     description: Highest-capacity cloud option (594B, NVFP4, 1M context, vision + tools). Requires ollama signin; subject to ollama.com weekly limits.
@@ -356,6 +422,16 @@ models:
     when_thinking_disabled:
       reasoning_effort: none
     stream_chunk_timeout: 120
+
+  # RETIRED 2026-12-03: `deepseek-v4.1-flash:cloud` and `glm-5.3-flash:cloud`.
+  # Both tags still exist on ollama.com; they are simply no longer offered. Every
+  # entry above carries `when_thinking_disabled: reasoning_effort: none` for the
+  # reason measured on 2026-10-09/10: without it a thinking-capable cloud model
+  # spends the entire max_tokens budget on invisible reasoning and returns empty
+  # content with finish_reason=length. glm-5.3-flash additionally needed
+  # `when_thinking_enabled: reasoning_effort: none` - it never emitted content via
+  # Ollama /v1 at any other setting. Re-add an entry only with the same guard,
+  # verified by scripts/probe-thinking-suppression.ps1.
 
 # ── Automatic model routing: escalation stays LOCAL ─────────────────────────
 # When enabled and NO explicit model is requested, deer-flow auto-picks the
