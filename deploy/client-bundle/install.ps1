@@ -156,6 +156,16 @@ function Get-DiscreteVramGiB {
     return $vram
 }
 
+function Get-TotalPhysicalMemoryGiB {
+    try {
+        $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        if ($computer.TotalPhysicalMemory -gt 0) {
+            return [math]::Round([double]$computer.TotalPhysicalMemory / 1GB, 1)
+        }
+    } catch { }
+    return 0
+}
+
 # Resolve the residency tier for this machine from its OS-visible memory.
 #
 # WHY THIS EXISTS (measured 2026-10-20)
@@ -2032,8 +2042,17 @@ $missingModels = @($requiredModels | Where-Object { -not (Test-ModelInstalled $_
 # suite runs.
 # ---------------------------------------------------------------------------
 function Confirm-ModelCapacityGate {
-    $gate = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/test-aipc-capacity-fit.ps1'
-    if (-not (Test-Path $gate)) {
+    $isAipcProfile = $EffectiveModelProfile -eq 'Aipc32'
+    $gateCandidates = @(
+        (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/test-aipc-capacity-fit.ps1'),
+        (Join-Path $PSScriptRoot 'scripts/test-aipc-capacity-fit.ps1')
+    )
+    $gate = $gateCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $gate) {
+        if ($isAipcProfile) {
+            Write-Host '[FAIL] Aipc32 requires test-aipc-capacity-fit.ps1, but neither the repo nor bundle copy exists.' -ForegroundColor Red
+            exit 1
+        }
         Write-Host '[WARN] capacity gate not found - skipping the models[0] check' -ForegroundColor Yellow
         return
     }
@@ -2043,9 +2062,36 @@ function Confirm-ModelCapacityGate {
     # host value is passed explicitly.
     $vram = Get-DiscreteVramGiB
     if ($vram -le 0) {
+        if ($isAipcProfile) {
+            Write-Host '[FAIL] Aipc32 requires a readable discrete dGPU capacity, but no discrete VRAM was detected.' -ForegroundColor Red
+            exit 1
+        }
         Write-Host '[WARN] could not read discrete VRAM - skipping the models[0] check' -ForegroundColor Yellow
         Write-Host '       (if this host has no discrete card, a local default cannot be proven to fit)' -ForegroundColor DarkGray
         return
+    }
+
+    $configPath = if ($isAipcProfile) {
+        Join-Path $PSScriptRoot 'deer-flow-config.aipc-32g.yaml'
+    } else {
+        Join-Path $PSScriptRoot 'deer-flow-config.yaml'
+    }
+    $gateArgs = @(
+        '-VramGB', ([int][math]::Ceiling($vram)),
+        '-Config', $configPath
+    )
+
+    $systemRam = 0
+    if ($isAipcProfile) {
+        $systemRam = Get-TotalPhysicalMemoryGiB
+        if ($systemRam -le 0) {
+            Write-Host '[FAIL] Aipc32 requires OS-visible system RAM for the mixed-residency check, but it could not be read.' -ForegroundColor Red
+            exit 1
+        }
+        $gateArgs += @(
+            '-SystemRamGB', ([int][math]::Floor($systemRam)),
+            '-AllowMixedResidency'
+        )
     }
 
     # 2>$null, never 2>&1 - same convention as the ollama/API probes above, and
@@ -2054,7 +2100,7 @@ function Confirm-ModelCapacityGate {
     # $ErrorActionPreference='Stop', so an unguarded 2>&1 here could abort the
     # install on a successful run.
     $out = (Invoke-WithNativeStderr {
-        & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $gate -VramGB ([int][math]::Ceiling($vram)) 2>$null
+        & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $gate @gateArgs 2>$null
     } | Out-String)
     $gateExit = $LASTEXITCODE
 
@@ -2064,6 +2110,10 @@ function Confirm-ModelCapacityGate {
     # re-finding: a gate that goes green on absence of evidence. If the capacity
     # script cannot run at all, this check knows nothing and must say so.
     if ($gateExit -ne 0 -or [string]::IsNullOrWhiteSpace($out)) {
+        if ($isAipcProfile) {
+            Write-Host "[FAIL] Aipc32 capacity could not be verified (exit $gateExit)." -ForegroundColor Red
+            exit 1
+        }
         Write-Host "[WARN] the capacity gate did not answer (exit $gateExit) - models[0] fit is UNVERIFIED on this host" -ForegroundColor Yellow
         Write-Host '       Install is continuing; verify manually with:' -ForegroundColor DarkGray
         Write-Host "         pwsh -File scripts/test-aipc-capacity-fit.ps1 -VramGB $([int][math]::Ceiling($vram))" -ForegroundColor DarkGray
@@ -2072,11 +2122,24 @@ function Confirm-ModelCapacityGate {
 
     $b0 = @($out -split "`n" | Where-Object { $_ -match 'models\[0\].*OVER_CAP' })
     if ($b0.Count -eq 0) {
-        Write-Host "[OK] default model fits this $vram GB host" -ForegroundColor Green
+        if ($isAipcProfile) {
+            Write-Host "[OK] default model fits this $vram GB dGPU + $systemRam GB RAM host via the explicit mixed-residency budget" -ForegroundColor Green
+        } else {
+            Write-Host "[OK] default model fits this $vram GB host" -ForegroundColor Green
+        }
         return
     }
 
     $detail = ($b0 -join ' ').Trim()
+    if ($isAipcProfile) {
+        Write-Host ''
+        Write-Host '[FAIL] the Aipc32 local master cannot fit this machine with the selected mixed-residency budget.' -ForegroundColor Red
+        Write-Host "       $detail" -ForegroundColor Red
+        Write-Host '       Use -ModelProfile Compact on a machine that cannot offload Qwen4 safely; do not' -ForegroundColor Yellow
+        Write-Host '       promote a cloud model as an automatic fallback for a local-model decision.' -ForegroundColor Yellow
+        exit 1
+    }
+
     if (-not $AllowCloudDefault) {
         Write-Host ''
         Write-Host '[FAIL] the shipped default model cannot load on this host.' -ForegroundColor Red

@@ -116,6 +116,13 @@ $StagedDeployments = @(
     @{ Name = 'openviking-postgres'; Source = 'deploy/openviking-postgres' }
 )
 
+$RepoFileAssets = @(
+    @{
+        Source = 'scripts/test-aipc-capacity-fit.ps1'
+        Destination = 'scripts/test-aipc-capacity-fit.ps1'
+    }
+)
+
 $Forbidden = @(
     '.env'
     '.deer-flow-credentials'
@@ -145,6 +152,7 @@ $missing = @()
 foreach ($f in $IncludeFiles) { if (-not (Test-Path (Join-Path $SourceDir $f))) { $missing += $f } }
 foreach ($d in $IncludeDirs) { if (-not (Test-Path (Join-Path $SourceDir $d))) { $missing += "$d/" } }
 foreach ($dep in $StagedDeployments) { if (-not (Test-Path (Resolve-RepoPath $dep.Source))) { $missing += "$($dep.Source)/" } }
+foreach ($asset in $RepoFileAssets) { if (-not (Test-Path (Resolve-RepoPath $asset.Source))) { $missing += $asset.Source } }
 if ($missing.Count -gt 0) {
     Write-Host 'REFUSING: allowlist names paths that do not exist:' -ForegroundColor Red
     $missing | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
@@ -190,6 +198,13 @@ foreach ($dep in $StagedDeployments) {
     }
 }
 
+foreach ($asset in $RepoFileAssets) {
+    $src = Resolve-RepoPath $asset.Source
+    $dst = Join-Path $staging $asset.Destination
+    New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+}
+
 Set-Content -Path (Join-Path $staging 'VERSION') -Value $Version -Encoding ASCII
 
 # ── Assert nothing forbidden reached the staging copy ───────────────────────
@@ -225,7 +240,7 @@ Write-Host "  version      : $Version"
 Write-Host "  source       : $SourceDir"
 Write-Host "  files        : $fileCount"
 Write-Host ('  uncompressed : {0:N2} MB' -f ($bytes / 1MB))
-Write-Host "  ships        : $($IncludeFiles.Count) file(s) + $($IncludeDirs.Count) dir(s) + staged: $($StagedDeployments.Name -join ', ')"
+Write-Host "  ships        : $($IncludeFiles.Count) file(s) + $($IncludeDirs.Count) dir(s) + $($RepoFileAssets.Count) repo asset(s) + staged: $($StagedDeployments.Name -join ', ')"
 Write-Host "  excluded     : $($Forbidden -join ', ')" -ForegroundColor DarkGray
 
 if ($WhatIf) {

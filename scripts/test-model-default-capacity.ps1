@@ -44,12 +44,71 @@ function Check($n, $ok, $d) {
 Write-Host '=== models[0] capacity gate (install-time stop) ==='
 
 $src = Get-Content $installer -Raw
+$capacityGate = Join-Path (Resolve-Path 'scripts') 'test-aipc-capacity-fit.ps1'
+$profileRenderer = Join-Path (Resolve-Path 'deploy/client-bundle') 'render-model-profile.ps1'
+$profileConfig = Join-Path ([System.IO.Path]::GetTempPath()) ("capacity-aipc32-{0}.yaml" -f [guid]::NewGuid().ToString('N'))
+
+Check 'capacity script records Qwen4 36 GB' `
+    ((Get-Content $capacityGate -Raw) -match "'qwen4:35b-a3b'\s*=\s*36(\.0)?")
+Check 'capacity script records Inkling Mini 19 GB' `
+    ((Get-Content $capacityGate -Raw) -match "'inkling-2-mini:26b-a5b'\s*=\s*19(\.0)?")
+
+try {
+    & (Get-Command pwsh -ErrorAction SilentlyContinue).Source `
+        -NoProfile -File $profileRenderer `
+        -Profile Aipc32 `
+        -SourceConfig 'deploy/client-bundle/deer-flow-config.yaml' `
+        -OutputPath $profileConfig
+    if (-not (Test-Path $profileConfig)) {
+        throw 'Aipc32 profile was not rendered'
+    }
+
+    $mixedCases = @(
+        @{ Name = '32 GB RAM + 16 GB VRAM accepts Qwen4 with explicit offload';
+           Ram = 32; AllowMixed = $true; Verdict = 'FITS_WITH_OFFLOAD' },
+        @{ Name = '16 GB RAM + 16 GB VRAM rejects Qwen4 even with offload enabled';
+           Ram = 16; AllowMixed = $true; Verdict = 'OVER_CAP' },
+        @{ Name = '32 GB RAM + 16 GB VRAM rejects Qwen4 when offload is not enabled';
+           Ram = 32; AllowMixed = $false; Verdict = 'OVER_CAP' }
+    )
+    foreach ($case in $mixedCases) {
+        $capacityArgs = @(
+            '-NoProfile', '-File', $capacityGate,
+            '-Config', $profileConfig,
+            '-VramGB', '16',
+            '-SystemRamGB', "$($case.Ram)",
+            '-ReservedSystemRamGB', '8'
+        )
+        if ($case.AllowMixed) { $capacityArgs += '-AllowMixedResidency' }
+        $capacityOutput = & (Get-Command pwsh -ErrorAction SilentlyContinue).Source `
+            @capacityArgs 2>&1 | Out-String
+        Check $case.Name `
+            ($capacityOutput -match ("models\[0\].*" + [regex]::Escape($case.Verdict))) `
+            (($capacityOutput -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 4) -join ' | ')
+    }
+}
+catch {
+    Check 'mixed-residency capacity scenarios execute' $false $_.Exception.Message
+}
+finally {
+    if (Test-Path $profileConfig) { Remove-Item $profileConfig -Force }
+}
 
 # An extracted scriptblock does not inherit install.ps1's $PSScriptRoot (it is an
 # automatic variable, empty inside ::Create), so substitute the real path as a
 # literal. The shipped path arithmetic is therefore still what gets exercised.
 $bundleDir = (Resolve-Path 'deploy/client-bundle').Path.Replace("'", "''")
-foreach ($n in @('Get-DiscreteVramGiB', 'Invoke-WithNativeStderr', 'Confirm-ModelCapacityGate')) {
+$aipcProfilePath = Join-Path (Resolve-Path 'deploy/client-bundle') 'deer-flow-config.aipc-32g.yaml'
+$aipcProfileCreated = $false
+if (-not (Test-Path $aipcProfilePath)) {
+    & (Get-Command pwsh -ErrorAction SilentlyContinue).Source `
+        -NoProfile -File (Join-Path $bundleDir 'render-model-profile.ps1') `
+        -Profile Aipc32 `
+        -SourceConfig (Join-Path $bundleDir 'deer-flow-config.yaml') `
+        -OutputPath $aipcProfilePath
+    $aipcProfileCreated = $true
+}
+foreach ($n in @('Get-DiscreteVramGiB', 'Get-TotalPhysicalMemoryGiB', 'Invoke-WithNativeStderr', 'Confirm-ModelCapacityGate')) {
     $m = [regex]::Match($src, "(?ms)^function $n\b.*?^\}")
     if (-not $m.Success) { Check "function $n is present in install.ps1" $false 'cannot load the shipped function'; continue }
     . ([scriptblock]::Create($m.Value.Replace('$PSScriptRoot', "'$bundleDir'")))
@@ -61,30 +120,37 @@ $QmPowerShell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } e
 # child. That is deliberate: the shipped behaviour IS "stop the install", and
 # simulating it in-process would test a copy rather than the thing that ships.
 $scenarios = @(
-    @{ N = 'a host that fits proceeds';                         Vram = 16; Allow = $false; Expect = 0
+    @{ N = 'a host that fits proceeds';                         Profile='Compact'; Vram = 16; Ram = 32; Allow = $false; Expect = 0
        Want = 'default model fits' }
-    @{ N = 'a host that cannot fit the default model STOPS';    Vram = 4;  Allow = $false; Expect = 1
+    @{ N = 'a host that cannot fit the default model STOPS';    Profile='Compact'; Vram = 4;  Ram = 32; Allow = $false; Expect = 1
        Want = 'the shipped default model cannot load on this host' }
-    @{ N = '-AllowCloudDefault promotes an active :cloud entry'; Vram = 4; Allow = $true;  Expect = 0
+    @{ N = '-AllowCloudDefault promotes an active :cloud entry'; Profile='Compact'; Vram = 4; Ram = 32; Allow = $true;  Expect = 0
        Want = 'default promoted to' }
+    @{ N = 'Aipc32 on 32 GB RAM accepts Qwen4 offload';         Profile='Aipc32'; Vram = 16; Ram = 32; Allow = $false; Expect = 0
+       Want = 'explicit mixed-residency budget' }
+    @{ N = 'Aipc32 on 16 GB RAM refuses Qwen4';                 Profile='Aipc32'; Vram = 16; Ram = 16; Allow = $false; Expect = 1
+       Want = 'local master cannot fit' }
 )
 
 $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("capgate-{0}.ps1" -f [guid]::NewGuid().ToString('N'))
 try {
     foreach ($s in $scenarios) {
         $vram = $s.Vram
+        $ram = $s.Ram
         $allow = if ($s.Allow) { '$true' } else { '$false' }
         $body = @"
 `$ErrorActionPreference = 'Stop'
 Set-Location '$((Get-Location).Path.Replace("'", "''"))'
 `$src = Get-Content '$($installer.Replace("'", "''"))' -Raw
-foreach (`$n in @('Get-DiscreteVramGiB','Invoke-WithNativeStderr','Confirm-ModelCapacityGate')) {
+foreach (`$n in @('Get-DiscreteVramGiB','Get-TotalPhysicalMemoryGiB','Invoke-WithNativeStderr','Confirm-ModelCapacityGate')) {
     `$m = [regex]::Match(`$src, "(?ms)^function `$n\b.*?^\}")
     . ([scriptblock]::Create(`$m.Value.Replace('`$PSScriptRoot', "'$bundleDir'")))
 }
 `$QmPowerShell = '$QmPowerShell'
 `$AllowCloudDefault = $allow
+`$EffectiveModelProfile = '$($s.Profile)'
 function Get-DiscreteVramGiB { return $vram }
+function Get-TotalPhysicalMemoryGiB { return $ram }
 Confirm-ModelCapacityGate
 exit 0
 "@
@@ -97,6 +163,9 @@ exit 0
 }
 finally {
     if (Test-Path $scratch) { Remove-Item $scratch -Force }
+    if ($aipcProfileCreated -and (Test-Path $aipcProfilePath)) {
+        Remove-Item $aipcProfilePath -Force
+    }
 }
 
 # 4. The opt-in must not silently succeed when there is nothing to promote. A
@@ -111,6 +180,18 @@ Check '-AllowCloudDefault does not claim success without a promotable entry' `
 Check '-AllowCloudDefault is opt-in, not the default posture' `
     ($src -match '(?ms)param\(.*?\[switch\]\$AllowCloudDefault') `
     'the switch must be declared in param() and default to false'
+
+Check 'Aipc32 capacity check passes its generated config' `
+    ($src -match "deer-flow-config\.aipc-32g\.yaml" -and $src -match '-Config')
+Check 'Aipc32 capacity check passes total system RAM' `
+    ($src -match 'Get-TotalPhysicalMemoryGiB' -and $src -match '-SystemRamGB')
+Check 'Aipc32 capacity check explicitly enables mixed residency' `
+    ($src -match '-AllowMixedResidency')
+Check 'packaged installer has a bundle-local capacity gate fallback' `
+    ($src -match 'test-aipc-capacity-fit\.ps1' -and
+     $src -match '\$PSScriptRoot.*scripts.*test-aipc-capacity-fit\.ps1')
+Check 'client bundle packages the capacity gate' `
+    ((Get-Content 'scripts/package-bundle.ps1' -Raw) -match 'scripts[/\\]test-aipc-capacity-fit\.ps1')
 
 Write-Host ''
 Write-Host ("{0} passed, {1} failed" -f $script:passed, $script:failed)

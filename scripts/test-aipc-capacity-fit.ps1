@@ -1,5 +1,6 @@
-# Guard: every model the AIPC stack can be asked to RUN must FIT the smallest
-# supported client GPU.
+# Guard: every model the AIPC stack can be asked to run must fit the selected
+# capacity policy. Compact installs require full dGPU residency; Aipc32 may use
+# explicit system-RAM offload with a documented 8 GB host reserve.
 #
 # WHY THIS EXISTS (added 2026-10-17, v0.1.31).
 #
@@ -27,18 +28,16 @@
 #
 # WHAT IT CHECKS
 #   B1  pacgate-api tier targets (PACGATE_MODEL_MAIN/MID/LOW, in BOTH compose
-#       files) must FIT. This is the hard one: a tier default is unconditional,
-#       so an over-cap tier model is a capacity bug on every AIPC.
+#       files) must fit the selected dGPU-only or mixed budget.
 #   B2  every ACTIVE (uncommented) model in the shipped deer-flow `models:` list
 #       that is over-cap -> reported, so the exposure is visible.
 #   B3  every over-cap tag pre-pulled by ollama-models.txt that NO active config
 #       surface references -> reported as pure waste.
 #   B4  a tag with no recorded size -> reported as needing review, never guessed.
 #
-# B2/B3/B4 are WARNINGS by default. B1 is the only one that is clearly a defect
-# rather than a product decision, so it is the only one that fails - and only
-# under -Strict, so this script can be registered as a non-blocking measurement
-# while the roster question is still open. See the note at the bottom.
+# B2/B3/B4 are WARNINGS by default. B1 fails under -Strict when the selected
+# policy cannot hold a tier model. The installer treats B0 separately and stops
+# an Aipc32 install rather than silently falling back to cloud.
 #
 # Exit codes: 0 = fit (or warnings only);  1 = a -Strict assertion failed;
 #             2 = cannot check
@@ -46,6 +45,7 @@
 # Usage:  pwsh -File scripts/test-aipc-capacity-fit.ps1
 #         pwsh -File scripts/test-aipc-capacity-fit.ps1 -Strict
 #         pwsh -File scripts/test-aipc-capacity-fit.ps1 -Strict -Report
+#         pwsh -File scripts/test-aipc-capacity-fit.ps1 -Config <generated.yaml> -VramGB 16 -SystemRamGB 32 -AllowMixedResidency
 
 [CmdletBinding()]
 param(
@@ -61,7 +61,19 @@ param(
     # answer differs: measured 2026-10-05 on a 4 GB Radeon 8060S, every active entry
     # including the 6.6 GB ornith is OVER_CAP, while this gate reported FITS for all
     # of them because it was judging a 16 GB card that was not present.
-    [int]$VramGB = 16
+    [int]$VramGB = 16,
+    # Optional source config. The compact tracked config is the default; the
+    # installer passes its generated Aipc32 config for profile-specific B0/B2.
+    [string]$Config = 'deploy/client-bundle/deer-flow-config.yaml',
+    # OS-visible host RAM available to Ollama for mixed residency. Supplying VRAM
+    # alone deliberately cannot produce an offload-fit verdict.
+    [int]$SystemRamGB = 0,
+    # Keep enough host RAM for Windows, Docker, Postgres, and the UI.
+    [ValidateRange(0, 1024)]
+    [double]$ReservedSystemRamGB = 8,
+    # Permit a model whose weight size exceeds dGPU VRAM when the combined,
+    # reserved-system-RAM budget can hold it.
+    [switch]$AllowMixedResidency
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,8 +89,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # update away from spilling to CPU.
 # ---------------------------------------------------------------------------
 $AipcVramGB   = $VramGB
-$ComfortRatio = 0.75   # <= 12 GB: fits with headroom
-# > 0.75 and <= 1.0 is MARGINAL; above 1.0 is OVER_CAP.
+$OffloadBudgetGB = $AipcVramGB
+if ($AllowMixedResidency -and $SystemRamGB -gt 0) {
+    $OffloadBudgetGB += [math]::Max(0, $SystemRamGB - $ReservedSystemRamGB)
+}
 
 # ---------------------------------------------------------------------------
 # Measured on-disk sizes.
@@ -119,6 +133,7 @@ $KnownSizesGB = @{
     'deepseek-v4.1-flash:1017-cloud' = 0
     'inkling-2-small:cloud'           = 0
     'minimax-m3.1-flash:cloud'        = 0
+    'qwen4:35b-a3b'                   = 36.0
     'inkling-2-mini:26b-a5b'          = 19.0
     'deepseek-v4-pro:0813-cloud'      = 0
     'glm-5.3:cloud'                   = 0
@@ -132,8 +147,10 @@ function Write-Warn([string]$m) { Write-Host "  [warn] $m" -ForegroundColor Yell
 function Write-Fail([string]$m) { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:failures++ }
 
 function Get-FitVerdict([double]$sizeGB) {
-    if ($sizeGB -le ($AipcVramGB * $ComfortRatio)) { return 'FITS' }
-    if ($sizeGB -le $AipcVramGB) { return 'MARGINAL' }
+    if ($sizeGB -le $AipcVramGB) { return 'FITS_VRAM' }
+    if ($AllowMixedResidency -and $sizeGB -le $OffloadBudgetGB) {
+        return 'FITS_WITH_OFFLOAD'
+    }
     return 'OVER_CAP'
 }
 
@@ -150,12 +167,17 @@ function Get-ComposeDefault([string]$path, [string]$var) {
     return $null
 }
 
-Write-Host '=== every runnable model fits the smallest supported AIPC GPU ==='
-Write-Host "    budget: $AipcVramGB GB dGPU (RX 7600 XT, AIPC 1 & 2) - FITS <= $([int]($AipcVramGB*$ComfortRatio)) GB, MARGINAL <= $AipcVramGB GB, above that OVER_CAP" -ForegroundColor DarkGray
+Write-Host '=== every runnable model fits the selected AIPC capacity policy ==='
+if ($AllowMixedResidency) {
+    Write-Host ("    budget: {0} GB dGPU + {1} GB RAM - {2} GB reserve = {3} GB mixed budget; full dGPU fit <= {0} GB" -f `
+        $AipcVramGB, $SystemRamGB, $ReservedSystemRamGB, $OffloadBudgetGB) -ForegroundColor DarkGray
+} else {
+    Write-Host "    budget: $AipcVramGB GB dGPU only; mixed residency is disabled" -ForegroundColor DarkGray
+}
 
 if ($Report) {
     Write-Host ''
-    Write-Host '  size table in use (on-disk, `ollama list` 2026-10-17):' -ForegroundColor DarkGray
+    Write-Host '  size table in use (on-disk decimal GB):' -ForegroundColor DarkGray
     foreach ($kv in ($KnownSizesGB.GetEnumerator() | Sort-Object Value)) {
         $v = Get-FitVerdict $kv.Value
         Write-Host ("    {0,-34} {1,6:N2} GB  {2}" -f $kv.Key, $kv.Value, $v) -ForegroundColor DarkGray
@@ -196,9 +218,9 @@ foreach ($rel in $composeFiles) {
         $msg = "$label -> $tag ($('{0:N1}' -f $gb) GB) : $verdict"
         if ($verdict -eq 'OVER_CAP') {
             if ($Strict) { Write-Fail "$msg - this model cannot run on a $AipcVramGB GB card" }
-            else { Write-Warn "$msg - see B2 note; re-run with -Strict to make this blocking" }
-        } elseif ($verdict -eq 'MARGINAL') {
-            Write-Warn "$msg - tight; no headroom for KV cache or compositor"
+            else { Write-Warn "$msg - exceeds the selected dGPU + RAM budget" }
+        } elseif ($verdict -eq 'FITS_WITH_OFFLOAD') {
+            Write-Warn "$msg - requires partial system-RAM offload"
         } else {
             Write-Pass $msg
         }
@@ -218,7 +240,11 @@ if ($b1Checked -eq 0) { Write-Warn 'no tier defaults were read - cannot check B1
 Write-Host ''
 Write-Host 'B2  active deer-flow roster entries' -ForegroundColor Cyan
 
-$clientConfig = Join-Path $repoRoot 'deploy/client-bundle/deer-flow-config.yaml'
+$clientConfig = if ([System.IO.Path]::IsPathRooted($Config)) {
+    $Config
+} else {
+    Join-Path $repoRoot $Config
+}
 $activeModels = @()   # @{ name=..; tag=.. }
 $commentedModels = @()
 
@@ -280,11 +306,11 @@ if ($activeModels.Count -eq 0) {
         if ($verdict -eq 'OVER_CAP') {
             $overCapActive++
             $msg = "$($m.Name) -> $tag ($('{0:N1}' -f $gb) GB) : OVER_CAP"
-            if ($Strict) { Write-Fail $msg } else { Write-Warn "$msg - cannot fit a $AipcVramGB GB card" }
-        } elseif ($verdict -eq 'MARGINAL') {
-            Write-Warn "$($m.Name) -> $tag ($('{0:N1}' -f $gb) GB) : MARGINAL - tight on a $AipcVramGB GB card"
+            if ($Strict) { Write-Fail $msg } else { Write-Warn "$msg - cannot fit the selected capacity budget" }
+        } elseif ($verdict -eq 'FITS_WITH_OFFLOAD') {
+            Write-Warn "$($m.Name) -> $tag ($('{0:N1}' -f $gb) GB) : FITS_WITH_OFFLOAD - mixed RAM/dGPU residency required"
         } else {
-            Write-Pass "$($m.Name) -> $tag ($('{0:N1}' -f $gb) GB) : FITS"
+            Write-Pass "$($m.Name) -> $tag ($('{0:N1}' -f $gb) GB) : FITS_VRAM"
         }
     }
     if ($overCapActive -gt 0) {
@@ -342,15 +368,19 @@ else {
     $defaultGB = [double]$KnownSizesGB[$defaultTag]
     $defaultVerdict = Get-FitVerdict $defaultGB
     if ($defaultVerdict -ne 'OVER_CAP') {
-        Write-Pass "models[0] -> $defaultTag ($('{0:N1}' -f $defaultGB) GB) : $defaultVerdict on $AipcVramGB GB"
+        if ($defaultVerdict -eq 'FITS_WITH_OFFLOAD') {
+            Write-Pass "models[0] -> $defaultTag ($('{0:N1}' -f $defaultGB) GB) : FITS_WITH_OFFLOAD on $AipcVramGB GB dGPU + $SystemRamGB GB RAM"
+        } else {
+            Write-Pass "models[0] -> $defaultTag ($('{0:N1}' -f $defaultGB) GB) : FITS_VRAM on $AipcVramGB GB dGPU"
+        }
     }
     else {
         $defaultOverCap = $true
         $alt = @($KnownSizesGB.GetEnumerator() |
             Where-Object { $_.Key -ne $defaultTag -and $_.Value -gt 0 -and (Get-FitVerdict ([double]$_.Value)) -ne 'OVER_CAP' } |
             Sort-Object Value -Descending | Select-Object -First 3 | ForEach-Object { $_.Key })
-        Write-Warn ("models[0] -> {0} ({1:N1} GB) : OVER_CAP on this {2} GB host - the stack will install and then fail on its first agent run" -f `
-            $defaultTag, $defaultGB, $AipcVramGB)
+        Write-Warn ("models[0] -> {0} ({1:N1} GB) : OVER_CAP on the selected {2} GB dGPU / {3} GB RAM budget - the stack will install and then fail on its first agent run" -f `
+            $defaultTag, $defaultGB, $AipcVramGB, $SystemRamGB)
         Write-Host ("         a default that cannot load. Fitting alternatives: {0}" -f `
             $(if ($alt.Count) { $alt -join ', ' } else { 'none in this table - no local tag fits, so the client must choose a :cloud entry deliberately' })) -ForegroundColor Yellow
         Write-Host '         fix: scripts/regen-local-model-override.py --promote <entry>   (machine-local, tracked config untouched)' -ForegroundColor Gray
