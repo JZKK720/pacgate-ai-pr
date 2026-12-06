@@ -424,44 +424,17 @@ if ($ovUp) {
         'Bridge', 'Canyon', 'Harbor', 'Horizon', 'Meridian', 'Northgate',
         'Summit', 'Valley', 'Westhaven', 'Riverstone'
     )
+    $partnerNames = @(
+        'Mira Chen', 'Lena Wu', 'Amira Noor', 'Daniel Rao', 'Elena Park',
+        'Ilya Petrov', 'Nora Haddad', 'Priya Shah', 'Rafael Costa', 'Tao Lin'
+    )
     $matterName = '{0} {1} Matter' -f (
         $matterPrefixes[(Get-Random -Maximum $matterPrefixes.Count)],
         $matterPlaces[(Get-Random -Maximum $matterPlaces.Count)]
     )
-    $facts = @(
-        @{
-            Text = "The conflict screen for $matterName must be completed before the engagement letter is countersigned."
-            Query = "$matterName conflict screen engagement letter"
-            Pattern = 'engagement letter'
-        }
-        @{
-            Text = "The due-diligence checklist for $matterName requires a beneficial-ownership trace to the natural person."
-            Query = "$matterName beneficial ownership natural person"
-            Pattern = 'beneficial[- ]ownership.*natural person'
-        }
-        @{
-            Text = "The retention schedule for $matterName sets a seven-year hold on the executed share purchase agreement."
-            Query = "$matterName retention seven year share purchase agreement"
-            Pattern = 'seven[- ]year'
-        }
-        @{
-            Text = "The matter intake for $matterName flags a sanctions screening step before any disbursement."
-            Query = "$matterName sanctions screening disbursement"
-            Pattern = 'sanctions screening'
-        }
-        @{
-            Text = "The closing binder for $matterName indexes the disclosure schedule against the warranty schedule."
-            Query = "$matterName disclosure schedule warranty schedule"
-            Pattern = 'warranty schedule'
-        }
-        @{
-            Text = "The escrow instruction for $matterName releases funds only on the joint written direction of both parties."
-            Query = "$matterName escrow joint written direction"
-            Pattern = 'joint written direction'
-        }
-    )
-    $selectedFact = $facts[(Get-Random -Maximum $facts.Count)]
-    $probeText = "$matterName acceptance probe $probe. " + $selectedFact.Text
+    $partnerName = $partnerNames[(Get-Random -Maximum $partnerNames.Count)]
+    $recallQuery = "$matterName $partnerName sole authorized signatory escrow release"
+    $probeText = "$matterName acceptance probe $probe. Partner $partnerName is the sole authorized signatory for its engagement letter and escrow release."
     $recallOk = $false
     $recallWhy = ''
 
@@ -527,13 +500,14 @@ if ($ovUp) {
         $deadline = (Get-Date).AddSeconds(420)
         while ((Get-Date) -lt $deadline) {
             $f = Invoke-OvMcp @{ jsonrpc = '2.0'; id = 2; method = 'tools/call'; params = @{
-                name = 'find'; arguments = @{ query = $selectedFact.Query } } }
+                name = 'find'; arguments = @{ query = $recallQuery } } }
             $found = [string]$f.result.content[0].text
             # The unique matter name proves this run's write was indexed. The fact
             # pattern proves the semantic condition survived extraction. Neither
             # depends on the expendable "acceptance probe" label or opaque token.
             if (($found -match [regex]::Escape($matterName)) -and
-                ($found -match $selectedFact.Pattern)) {
+                ($found -match [regex]::Escape($partnerName)) -and
+                ($found -match 'signator|escrow release')) {
                 $recallOk = $true
                 break
             }
