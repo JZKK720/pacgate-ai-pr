@@ -193,6 +193,12 @@ Check 'packaged installer has a bundle-local capacity gate fallback' `
 Check 'client bundle packages the capacity gate' `
     ((Get-Content 'scripts/package-bundle.ps1' -Raw) -match 'scripts[/\\]test-aipc-capacity-fit\.ps1')
 
+$thinkingProbe = Get-Content 'scripts/probe-thinking-suppression.ps1' -Raw
+Check 'thinking probe supports explicit mixed residency' `
+    ($thinkingProbe -match '\[switch\]\$AllowMixedResidency')
+Check 'thinking probe does not refuse offload-fit models in mixed mode' `
+    ($thinkingProbe -match '\$AllowMixedResidency.*\$needGB\s*-gt\s*\$free|!\$AllowMixedResidency.*\$needGB\s*-gt\s*\$free')
+
 Write-Host ''
 Write-Host ("{0} passed, {1} failed" -f $script:passed, $script:failed)
 if ($script:failed -gt 0) { exit 1 }

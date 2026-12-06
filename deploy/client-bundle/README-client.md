@@ -111,6 +111,9 @@ Qwen4 (36 GB) and Inkling Mini (19 GB) use explicit mixed RAM/dGPU residency;
 neither is fully resident on the 16 GB card. Automatic DeerFlow utility lanes
 stay on Qwen4 so they do not add another hidden local model swap. Nemotron stays
 available as the compact fallback and pacgate workflow Mid/Low model.
+Inkling Mini's loop requires a larger visible-output budget than a tiny utility
+cap: a 300-token title probe returned empty, while the shipped 8192-token cap
+completed. Keep it as the explicit local sub, not a title/memory/summary model.
 
 OpenViking has two independent model roles:
 

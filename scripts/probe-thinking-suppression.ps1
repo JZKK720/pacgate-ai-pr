@@ -36,6 +36,7 @@
 # Usage:
 #   pwsh -File scripts/probe-thinking-suppression.ps1
 #   pwsh -File scripts/probe-thinking-suppression.ps1 -Models nemotron-3.5-bolt:e4b-q8_0 -Markdown
+#   pwsh -File scripts/probe-thinking-suppression.ps1 -Models qwen4:35b-a3b -AllowMixedResidency
 [CmdletBinding()]
 param(
     [string]$OllamaUrl = 'http://localhost:11434',
@@ -53,6 +54,10 @@ param(
     # Free host RAM floor; loading a 24 GB model on a 61 GB box with 24 GB
     # already committed to WSL will freeze the desktop (measured 2026-11-04).
     [double]$MinHeadroomGB = 4,
+
+    # AIPC 32/16 profile opt-in. The model may exceed free system RAM because
+    # Ollama can split layers between the 16 GB dGPU and host memory.
+    [switch]$AllowMixedResidency,
 
     [switch]$Markdown
 )
@@ -214,9 +219,12 @@ foreach ($m in $Models) {
     $needGB = [math]::Round($installed[$m] / 1e9, 1)
     $free = Get-FreeRAMGB
     Clear-Resident
-    if ($needGB -gt $free) {
+    if (-not $AllowMixedResidency -and $needGB -gt $free) {
         Write-Host ("  [REFUSED] {0} GB of weights vs {1} GiB free - would page and freeze the desktop" -f $needGB, $free) -ForegroundColor Red
         continue
+    }
+    if ($AllowMixedResidency) {
+        Write-Host ("  [MIXED] explicit offload probe: {0} GB weights, {1} GiB free RAM; actual split comes from ollama ps" -f $needGB, $free) -ForegroundColor DarkGray
     }
 
     # Native endpoint: default, then think:false.

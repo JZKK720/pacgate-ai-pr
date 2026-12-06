@@ -334,6 +334,11 @@ Qwen4（36 GB）与 Inkling Mini（19 GB）无法完全装入 16 GB 独显。Aip
 容量策略会显式计算 32 GB 系统内存、16 GB 独显，并保留 8 GB 系统预留，最终
 应报告 `FITS_WITH_OFFLOAD`；这不是"100% GPU 驻留"。
 
+开发机上的实时验证（不替代目标 AIPC 实测）显示：Qwen4 可在 300 token
+预算内完成关闭思考后的短输出并通过 JSON schema；Inkling Mini 在同一短提示下
+会耗尽 300 token 且无可见内容，但在随包 8192 token 预算下可正常完成。因此
+Inkling 只作为显式本地副模型，不用于标题、记忆或摘要车道。
+
 OpenViking 保持两个独立角色：`nomic-embed-text` 负责 768 维嵌入，
 Qwen4 负责 VLM/语义抽取或图像理解。分块与解析仍是确定性算法，不需要第三个
 生成模型。`temperature`/`top_p` 是生成参数，不可与检索 `top_k` 混淆；分块

@@ -360,6 +360,13 @@ capacity policy explicitly evaluates the 32 GB system-RAM pool, keeps an 8 GB
 host reserve, and reports `FITS_WITH_OFFLOAD`. It is an honest mixed-residency
 profile, not a claim of 100% GPU residency.
 
+Live verification on the development host (not a substitute for final AIPC
+measurement) showed Qwen4 completes reasoning-suppressed short output in a 300
+token budget and passes JSON schema. Inkling Mini used the full 300-token cap
+without visible content, then completed the same short prompt at the shipped
+8192-token budget. That is why Inkling remains an explicit local sub and not
+the title, memory, or summarization model.
+
 Verify the core stack:
 
 ```powershell
