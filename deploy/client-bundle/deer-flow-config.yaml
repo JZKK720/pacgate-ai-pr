@@ -265,10 +265,6 @@ models:
   #   max_tokens: 8192
   #   temperature: 0.1
   #   top_p: 0.9
-  # Inkling's loop can require several hundred tokens even when reasoning is
-  # suppressed: a 300-token title probe consumed 300/300 and returned no content,
-  # while the same prompt completed at 8192. Keep this as an explicit sub, not a
-  # capped title/memory/summary lane.
   #   stream_chunk_timeout: 600
   #   supports_thinking: true
   #   supports_vision: true
@@ -295,6 +291,10 @@ models:
   #   max_tokens: 8192
   #   temperature: 0.1
   #   top_p: 0.9
+  # Inkling's loop can require several hundred tokens even when reasoning is
+  # suppressed: a 300-token title probe consumed 300/300 and returned no content,
+  # while the same prompt completed at 8192. Keep this as an explicit sub, not a
+  # capped title/memory/summary lane.
   #   stream_chunk_timeout: 600
   #   supports_thinking: true
   #   supports_vision: true

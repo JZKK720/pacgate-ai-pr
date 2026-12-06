@@ -54,6 +54,67 @@ if ($resolver.Success) {
         ((Get-EffectiveModelProfile -Requested '' -PersistedConfig './deer-flow-config.yaml') -eq 'Compact')
 }
 
+$profileValuesFunction = [regex]::Match(
+    $install,
+    '(?ms)^function Get-ModelProfileEnvValues\b.*?^\}'
+)
+Check 'installer defines profile-owned env values' $profileValuesFunction.Success
+if ($profileValuesFunction.Success) {
+    . ([scriptblock]::Create($profileValuesFunction.Value))
+    $preserved = Get-ModelProfileEnvValues `
+        -Profile 'Aipc32' `
+        -Requested $false `
+        -ExistingVlmModel 'custom-vlm:latest'
+    Check 'ordinary Aipc32 update preserves a custom OpenViking VLM' `
+        (-not $preserved.Contains('OPENVIKING_VLM_MODEL'))
+    $explicit = Get-ModelProfileEnvValues `
+        -Profile 'Aipc32' `
+        -Requested $true `
+        -ExistingVlmModel 'custom-vlm:latest'
+    Check 'explicit Aipc32 selection adopts Qwen4 VLM' `
+        ($explicit['OPENVIKING_VLM_MODEL'] -eq 'qwen4:35b-a3b')
+    Check 'Aipc32 renders the generated DeerFlow config path' `
+        ($explicit['DEER_FLOW_CONFIG_FILE'] -eq './deer-flow-config.aipc-32g.yaml')
+}
+
+$preflightFunction = [regex]::Match(
+    $install,
+    '(?ms)^function Invoke-OllamaModelPreflight\b.*?^\}'
+)
+Check 'installer defines Ollama preflight transaction' $preflightFunction.Success
+if ($preflightFunction.Success) {
+    . ([scriptblock]::Create(
+        $preflightFunction.Value.Replace('$PSScriptRoot', "'$((Resolve-Path $bundle).Path.Replace("'", "''"))'")
+    ))
+    try {
+        Invoke-OllamaModelPreflight `
+            -Profile 'Aipc32' `
+            -ListModels { throw 'simulated tag enumeration failure' } `
+            -PullModel { param($Tag) 0 } `
+            -CapacityCheck {}
+        Check 'Aipc32 rejects unreadable model inventory' $false 'expected throw'
+    } catch {
+        Check 'Aipc32 rejects unreadable model inventory' `
+            ($_.Exception.Message -match 'model inventory')
+    }
+
+    try {
+        Invoke-OllamaModelPreflight `
+            -Profile 'Aipc32' `
+            -ListModels { @() } `
+            -PullModel { param($Tag) 1 } `
+            -CapacityCheck {}
+        Check 'Aipc32 rejects a failed required pull' $false 'expected throw'
+    } catch {
+        Check 'Aipc32 rejects a failed required pull' `
+            ($_.Exception.Message -match 'could not pull')
+    }
+}
+
+Check 'model preflight runs before profile env is persisted' `
+    ($install.IndexOf('Invoke-OllamaModelPreflight') -ge 0 -and
+     $install.IndexOf('Invoke-OllamaModelPreflight') -lt $install.IndexOf('foreach ($entry in $profileValues.GetEnumerator())'))
+
 $envSetter = [regex]::Match(
     $install,
     '(?ms)^function Set-ClientEnvValue\b.*?^\}'
@@ -113,8 +174,6 @@ if (Test-Path $extraModelsPath) {
 
 Check 'installer reads the AIPC pre-pull list for Aipc32' `
     ($install -match 'ollama-models\.aipc-32g\.txt')
-Check 'installer renders DEER_FLOW_CONFIG_FILE for Aipc32' `
-    ($install -match "DEER_FLOW_CONFIG_FILE\s*=\s*'\./deer-flow-config\.aipc-32g\.yaml'")
 Check 'installer pins AIPC OpenViking VLM to Qwen4' `
     ($install -match 'OPENVIKING_VLM_MODEL.*qwen4:35b-a3b' -and
      $install -match 'qwen4:35b-a3b')
@@ -141,6 +200,9 @@ Check 'package allowlist includes AIPC pre-pull list' `
     ($package -match "(?m)^\s*'ollama-models\.aipc-32g\.txt'\s*$")
 Check 'package output tells legacy AIPCs to select Aipc32 once' `
     ($package -match 'install\.ps1 -Update -ModelProfile Aipc32')
+Check 'package output uses a distinct unreleased artifact identity' `
+    ($package -match '\$ArtifactVersion' -and
+     $package -match 'git rev-parse --short')
 Check 'generated AIPC config remains ignored' `
     ((Get-Content (Join-Path $repo '.gitignore') -Raw) -match 'deer-flow-config\.aipc-32g\.yaml')
 

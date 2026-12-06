@@ -172,8 +172,9 @@ finally {
 #    generator that answers "not promotable" has to become a STOP, or the install
 #    continues with a default that still cannot load - the original defect.
 Check '-AllowCloudDefault does not claim success without a promotable entry' `
-    ($src -match '\$promoted' -and $src -match 'no active :cloud entry could be promoted') `
-    'without this the flag would print [OK] and continue on a host that still cannot load the default'
+    ($src -match 'no active :cloud entry could be promoted' -and
+     $src -match "throw '-AllowCloudDefault") `
+    'the no-promotable-entry branch must throw instead of printing success and continuing'
 
 # The flag must be OPT-IN. If it defaulted on, every small-GPU client would start
 # sending prompts to ollama.com without anyone deciding that.

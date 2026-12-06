@@ -35,7 +35,12 @@ function Get-EntryBounds(
 
     $end = $start
     if ($Commented) {
-        while ($end + 1 -lt $Lines.Count -and $Lines[$end + 1] -match '^\s*#\s{2,}\S') {
+        while ($end + 1 -lt $Lines.Count) {
+            $next = $Lines[$end + 1]
+            if ($next -match '^\s*#\s*-\s+name:|^\s*-\s+name:|^[A-Za-z_][A-Za-z0-9_-]*:\s*$') {
+                break
+            }
+            if ($next -notmatch '^\s*#|^\s*$') { break }
             $end++
         }
     } else {
@@ -51,10 +56,15 @@ function Get-EntryBounds(
 
 function Convert-CommentedEntry([string[]]$Lines) {
     $result = foreach ($line in $Lines) {
-        if ($line -notmatch '^(?<indent>\s*)#\s?(?<body>.*)$') {
-            throw "Cannot activate non-comment line '$line'."
+        if ($line -match '^(?<indent>\s*)#\s*(?<body>-\s+name:\s+.*)$') {
+            "$($Matches.indent)$($Matches.body)"
         }
-        "$($Matches.indent)$($Matches.body)"
+        elseif ($line -match '^(?<indent>\s*)#\s{2,}(?<body>\S.*)$') {
+            "$($Matches.indent)$($Matches.body)"
+        }
+        elseif ($line -match '^\s*$') {
+            ''
+        }
     }
     return @($result)
 }

@@ -68,7 +68,19 @@ if (-not $Version) {
     Write-Host 'CANNOT CHECK: no version in pacgate-ai/Cargo.toml; pass -Version' -ForegroundColor Yellow
     exit 2
 }
-if (-not $OutFile) { $OutFile = Join-Path $repoRoot "pacgate-client-bundle-v$Version.zip" }
+
+$ArtifactVersion = $Version
+if (-not $PSBoundParameters.ContainsKey('Version')) {
+    $expectedTag = "v$Version"
+    $head = (& git rev-parse --short=12 HEAD 2>$null | Out-String).Trim()
+    $tagAtHead = (& git tag --points-at HEAD 2>$null | Where-Object { $_ -eq $expectedTag })
+    if ($head -and -not $tagAtHead) {
+        $ArtifactVersion = "$Version-git-$head"
+    }
+}
+if (-not $OutFile) {
+    $OutFile = Join-Path $repoRoot "pacgate-client-bundle-v$ArtifactVersion.zip"
+}
 
 $IncludeFiles = @(
     'install.ps1'
@@ -237,6 +249,7 @@ if ($bytes -gt 500MB) {
 $fileCount = (Get-ChildItem $staging -Recurse -File -Force).Count
 Write-Host '=== client bundle ===' -ForegroundColor Cyan
 Write-Host "  version      : $Version"
+Write-Host "  artifact     : v$ArtifactVersion"
 Write-Host "  source       : $SourceDir"
 Write-Host "  files        : $fileCount"
 Write-Host ('  uncompressed : {0:N2} MB' -f ($bytes / 1MB))
@@ -270,7 +283,7 @@ Write-Host ('  wrote        : {0} ({1:N2} MB)' -f $OutFile, ((Get-Item $OutFile)
 Write-Host '  no .env, no .deer-flow-credentials, no qm secrets, no data/ (asserted)' -ForegroundColor Green
 Write-Host ''
 Write-Host 'Next, on the client machine:' -ForegroundColor Cyan
-Write-Host "  Expand-Archive pacgate-client-bundle-v$Version.zip -DestinationPath C:\pacgate -Force"
+Write-Host "  Expand-Archive pacgate-client-bundle-v$ArtifactVersion.zip -DestinationPath C:\pacgate -Force"
 Write-Host '  cd C:\pacgate'
 Write-Host '  copy .env.example .env     # first install only; fill in YOUR secrets'
 Write-Host '  .\install.ps1 -Update -ModelProfile Aipc32  # existing 32 GB/16 GB AIPC: one-time model migration'

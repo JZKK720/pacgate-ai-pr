@@ -72,6 +72,30 @@ try {
         (@($rows | Where-Object { $_.Name -eq 'qwen4-35b-a3b-local' }).Count -eq 1)
     Check 'Inkling Mini is active exactly once' `
         (@($rows | Where-Object { $_.Name -eq 'inkling-2-mini-local' }).Count -eq 1)
+    $qwenBlock = [regex]::Match(
+        $modelsBlock,
+        '(?ms)^\s{2}- name: qwen4-35b-a3b-local.*?(?=^\s{2}- name:|\z)'
+    ).Value
+    $inklingBlock = [regex]::Match(
+        $modelsBlock,
+        '(?ms)^\s{2}- name: inkling-2-mini-local.*?(?=^\s{2}- name:|\z)'
+    ).Value
+    foreach ($modelCase in @(
+        @{ Name = 'Qwen4'; Block = $qwenBlock },
+        @{ Name = 'Inkling Mini'; Block = $inklingBlock }
+    )) {
+        Check "$($modelCase.Name) keeps vision capability" `
+            ($modelCase.Block -match '(?m)^\s+supports_vision:\s*true\s*$')
+        Check "$($modelCase.Name) keeps tools/thinking capability" `
+            ($modelCase.Block -match '(?m)^\s+supports_thinking:\s*true\s*$')
+        Check "$($modelCase.Name) keeps reasoning suppression" `
+            ($modelCase.Block -match '(?m)^\s+supports_reasoning_effort:\s*true\s*$' -and
+             $modelCase.Block -match '(?m)^\s+reasoning_effort:\s*none\s*$')
+        Check "$($modelCase.Name) keeps stream timeout" `
+            ($modelCase.Block -match '(?m)^\s+stream_chunk_timeout:\s*600\s*$')
+        Check "$($modelCase.Name) keeps 8192-token chat budget" `
+            ($modelCase.Block -match '(?m)^\s+max_tokens:\s*8192\s*$')
+    }
 
     $cloud = @($rows | Where-Object { $_.Tag -match '(:|-)cloud$' } | ForEach-Object { $_.Tag })
     Check 'cloud roster retains Inkling, MiniMax, DeepSeek order' `
