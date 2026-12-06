@@ -19,8 +19,8 @@
 # custom/<providerId>/<bareId> (custom-providers.ts toRuntimeModel). Referencing the bare id,
 # or a path with a second `custom/` inside it, fails with "unknown model id" or "not approved".
 #
-#   register : models[].id           = minimax-m3.1-flash:cloud
-#   reference: scopes/.../base-model = custom/ollama/minimax-m3.1-flash:cloud
+#   register : models[].id           = inkling-2-small:cloud
+#   reference: scopes/.../base-model = custom/ollama/inkling-2-small:cloud
 #
 # TWO CONFIG PREREQUISITES, both easy to miss:
 #   1. PRIVATE_NETWORK_ALLOWED_ORIGINS must include http://host.docker.internal:11434.
@@ -30,7 +30,7 @@
 #   2. /var/run/docker.sock must be mounted with group_add ["0"], or sandbox turns fail.
 #
 # USAGE
-#   .\register-ollama-provider.ps1                        # registers all three cloud tags; base model = minimax-m3.1-flash:cloud
+#   .\register-ollama-provider.ps1                        # registers all three cloud tags; base model = inkling-2-small:cloud
 #   .\register-ollama-provider.ps1 -Model deepseek-v4.1-flash:1017-cloud
 #   .\register-ollama-provider.ps1 -Models inkling-2-small:cloud,minimax-m3.1-flash:cloud,deepseek-v4.1-flash:1017-cloud
 #   .\register-ollama-provider.ps1 -WhatIf
@@ -42,7 +42,7 @@
 param(
     # Bare Ollama model id (colons allowed, no `custom/` prefix). This is the model
     # the org base model is pointed at; it must be one of -Models.
-    [string]$Model = 'minimax-m3.1-flash:cloud',
+    [string]$Model = 'inkling-2-small:cloud',
     # Every model to register on the provider. Defaults to the three cloud tags.
     [string[]]$Models = @(),
     [string]$Provider = 'ollama',

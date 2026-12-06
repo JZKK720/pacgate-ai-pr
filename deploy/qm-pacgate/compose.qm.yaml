@@ -150,7 +150,7 @@ services:
       # (an SSRF control) and logs "resolves to a private network address" otherwise.
       # Without this every session turn fails with a bare "Connection error."
       PRIVATE_NETWORK_ALLOWED_ORIGINS: http://host.docker.internal:11434,http://pacgate-mcp:8000
-      PI_MODEL: ${PI_MODEL:-minimax-m3.1-flash:cloud}
+      PI_MODEL: ${PI_MODEL:-inkling-2-small:cloud}
       PI_DETECT_MODEL: ${PI_DETECT_MODEL:-minimax-m3.1-flash:cloud}
       PI_TITLE_MODEL: ${PI_TITLE_MODEL:-minimax-m3.1-flash:cloud}
       PI_JUDGE_MODEL: ${PI_JUDGE_MODEL:-minimax-m3.1-flash:cloud}
