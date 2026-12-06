@@ -163,6 +163,9 @@ pub trait DataSourceConnector: Send + Sync {
 // ─────────────────────────────────────────────────────────────────────────────
 
 use std::sync::Arc;
+use std::time::Duration;
+
+const CONNECTOR_SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Aggregates multiple data source connectors and routes searches to all of them.
 ///
@@ -196,11 +199,18 @@ impl SearchRouter {
 
     /// Search all available connectors and merge results.
     ///
-    /// Connectors are queried concurrently (bounded by each connector's own
-    /// timeout) so a slow external database does not serialize the whole
-    /// fan-out. Failed connectors are logged and skipped — partial results
-    /// are returned.
+    /// Connectors are queried concurrently under a router-level deadline so a
+    /// missing per-client timeout cannot hold the whole fan-out open. Failed
+    /// connectors are logged and skipped — partial results are returned.
     pub async fn search_all(&self, query: &SearchQuery) -> Vec<SearchResult> {
+        self.search_all_with_timeout(query, CONNECTOR_SEARCH_TIMEOUT).await
+    }
+
+    async fn search_all_with_timeout(
+        &self,
+        query: &SearchQuery,
+        timeout: Duration,
+    ) -> Vec<SearchResult> {
         let futures = self.connectors.iter().map(|connector| {
             let connector = Arc::clone(connector);
             async move {
@@ -209,13 +219,7 @@ impl SearchRouter {
                     return Vec::new();
                 }
 
-                let results = connector.search(query).await;
-                tracing::info!(
-                    connector = connector.name(),
-                    results = results.len(),
-                    "connector returned results"
-                );
-                results
+                Self::search_connector(connector, query, timeout).await
             }
         });
 
@@ -235,9 +239,42 @@ impl SearchRouter {
 
     /// Search a specific connector by name.
     pub async fn search_one(&self, connector_name: &str, query: &SearchQuery) -> Vec<SearchResult> {
-        match self.connectors.iter().find(|c| c.name() == connector_name) {
-            Some(c) => c.search(query).await,
+        match self.connectors.iter().find(|connector| connector.name() == connector_name) {
+            Some(connector) => {
+                Self::search_connector(
+                    Arc::clone(connector),
+                    query,
+                    CONNECTOR_SEARCH_TIMEOUT,
+                )
+                .await
+            }
             None => Vec::new(),
+        }
+    }
+
+    async fn search_connector(
+        connector: Arc<dyn DataSourceConnector>,
+        query: &SearchQuery,
+        timeout: Duration,
+    ) -> Vec<SearchResult> {
+        let connector_name = connector.name().to_string();
+        match tokio::time::timeout(timeout, connector.search(query)).await {
+            Ok(results) => {
+                tracing::info!(
+                    connector = %connector_name,
+                    results = results.len(),
+                    "connector returned results"
+                );
+                results
+            }
+            Err(_) => {
+                tracing::warn!(
+                    connector = %connector_name,
+                    timeout_seconds = timeout.as_secs_f64(),
+                    "connector search timed out"
+                );
+                Vec::new()
+            }
         }
     }
 }
@@ -2197,6 +2234,67 @@ impl DataSourceConnector for OpenCorporatesConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SlowConnector;
+
+    #[async_trait]
+    impl DataSourceConnector for SlowConnector {
+        fn name(&self) -> &str { "slow" }
+        fn display_name(&self) -> &str { "Slow connector" }
+        fn is_available(&self) -> bool { true }
+
+        async fn search(&self, _query: &SearchQuery) -> Vec<SearchResult> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Vec::new()
+        }
+
+        async fn health_check(&self) -> Result<(), SearchError> { Ok(()) }
+    }
+
+    struct FastConnector;
+
+    #[async_trait]
+    impl DataSourceConnector for FastConnector {
+        fn name(&self) -> &str { "fast" }
+        fn display_name(&self) -> &str { "Fast connector" }
+        fn is_available(&self) -> bool { true }
+
+        async fn search(&self, _query: &SearchQuery) -> Vec<SearchResult> {
+            vec![SearchResult {
+                title: "Fast result".into(),
+                citation: None,
+                summary: "Available before the slow connector finishes".into(),
+                url: None,
+                source_name: self.name().into(),
+                source_level: "auxiliary_db".into(),
+                jurisdiction: None,
+                date: None,
+                metadata: None,
+            }]
+        }
+
+        async fn health_check(&self) -> Result<(), SearchError> { Ok(()) }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_connector_does_not_block_partial_results() {
+        let router = SearchRouter::new()
+            .with_connector(Arc::new(SlowConnector))
+            .with_connector(Arc::new(FastConnector));
+
+        let results = tokio::time::timeout(
+            Duration::from_secs(1),
+            router.search_all_with_timeout(
+                &SearchQuery::new("contract"),
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("router must enforce its connector deadline");
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].source_name, "fast");
+    }
 
     /// THE property that makes a per-machine key safe: with no key the connector is
     /// inert. If this ever returns true, the connector will call the API on a machine

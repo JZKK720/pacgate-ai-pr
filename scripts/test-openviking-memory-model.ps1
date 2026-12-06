@@ -53,6 +53,10 @@ try {
     $compact = $compactRaw | ConvertFrom-Json
     Check 'compact profile keeps Nemotron VLM' `
         ($compact.vlm.model -eq 'nemotron-3.5-bolt:e4b-q8_0')
+    Check 'compact profile disables VLM reasoning for extraction' `
+        ($compact.vlm.reasoning_effort -eq 'none')
+    Check 'compact profile requests raw JSON through Ollama' `
+        ($compact.vlm.extra_request_body.format -eq 'json')
 
     $aipcRaw = Get-OpenVikingDesiredConfig `
         -TemplatePath $template `
@@ -62,6 +66,10 @@ try {
     $aipc = $aipcRaw | ConvertFrom-Json
     Check 'Aipc32 fresh render uses Qwen4 VLM' `
         ($aipc.vlm.model -eq 'qwen4:35b-a3b')
+    Check 'Aipc32 render disables Qwen4 thinking for extraction' `
+        ($aipc.vlm.reasoning_effort -eq 'none')
+    Check 'Aipc32 render requests raw JSON through Ollama' `
+        ($aipc.vlm.extra_request_body.format -eq 'json')
     Check 'fresh render keeps Nomic embedding model' `
         ($aipc.embedding.dense.model -eq 'nomic-embed-text')
     Check 'fresh render keeps 768-dimensional embeddings' `
