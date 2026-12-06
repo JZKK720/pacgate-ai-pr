@@ -54,6 +54,53 @@ if ($resolver.Success) {
         ((Get-EffectiveModelProfile -Requested '' -PersistedConfig './deer-flow-config.yaml') -eq 'Compact')
 }
 
+$envSetter = [regex]::Match(
+    $install,
+    '(?ms)^function Set-ClientEnvValue\b.*?^\}'
+)
+$legacyMigrator = [regex]::Match(
+    $install,
+    '(?ms)^function Update-KnownLegacyModelPin\b.*?^\}'
+)
+Check 'installer defines exact legacy-pin migration' $legacyMigrator.Success
+if ($legacyMigrator.Success -and $envSetter.Success) {
+    . ([scriptblock]::Create($envSetter.Value))
+    . ([scriptblock]::Create($legacyMigrator.Value))
+    $legacyEnv = Join-Path ([IO.Path]::GetTempPath()) ("legacy-model-pins-{0}.env" -f [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText(
+            $legacyEnv,
+            "PACGATE_MODEL_MAIN=deepseek-v4.1-flash:1017-cloud`nPI_MODEL=minimax-m3.1-flash:cloud`nPI_TITLE_MODEL=glm-5.3-flash:cloud`nCUSTOM_MODEL=custom:tag`n",
+            [Text.UTF8Encoding]::new($false)
+        )
+        Check 'known legacy Main pin migrates to Inkling' `
+            (Update-KnownLegacyModelPin -Path $legacyEnv -Name 'PACGATE_MODEL_MAIN' `
+                -LegacyValues @('deepseek-v4.1-flash:cloud', 'deepseek-v4.1-flash:1017-cloud') `
+                -TargetValue 'inkling-2-small:cloud')
+        Check 'known legacy QM primary pin migrates to Inkling' `
+            (Update-KnownLegacyModelPin -Path $legacyEnv -Name 'PI_MODEL' `
+                -LegacyValues @('minimax-m3.1-flash:cloud', 'glm-5.3-flash:cloud') `
+                -TargetValue 'inkling-2-small:cloud')
+        Check 'known legacy QM utility pin migrates to MiniMax' `
+            (Update-KnownLegacyModelPin -Path $legacyEnv -Name 'PI_TITLE_MODEL' `
+                -LegacyValues @('glm-5.3-flash:cloud') `
+                -TargetValue 'minimax-m3.1-flash:cloud')
+        Check 'custom model pins are preserved' `
+            (-not (Update-KnownLegacyModelPin -Path $legacyEnv -Name 'CUSTOM_MODEL' `
+                -LegacyValues @('glm-5.3-flash:cloud') `
+                -TargetValue 'minimax-m3.1-flash:cloud'))
+        $migrated = @(Get-Content $legacyEnv)
+        Check 'migration writes only known legacy values' `
+            ($migrated -contains 'PACGATE_MODEL_MAIN=inkling-2-small:cloud' -and
+             $migrated -contains 'PI_MODEL=inkling-2-small:cloud' -and
+             $migrated -contains 'PI_TITLE_MODEL=minimax-m3.1-flash:cloud' -and
+             $migrated -contains 'CUSTOM_MODEL=custom:tag')
+    }
+    finally {
+        Remove-Item $legacyEnv -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Check 'AIPC pre-pull list exists' (Test-Path $extraModelsPath) $extraModelsPath
 if (Test-Path $extraModelsPath) {
     $extra = @(Get-Content $extraModelsPath |

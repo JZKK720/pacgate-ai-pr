@@ -122,6 +122,33 @@ function Set-ClientEnvValue {
     )
 }
 
+function Update-KnownLegacyModelPin {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [Parameter(Mandatory = $true)]
+        [string[]]$LegacyValues,
+        [Parameter(Mandatory = $true)]
+        [string]$TargetValue
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $text = [System.IO.File]::ReadAllText((Resolve-Path $Path))
+    $match = [regex]::Match(
+        $text,
+        "(?m)^\s*$([regex]::Escape($Name))\s*=\s*(.*?)\s*$"
+    )
+    if (-not $match.Success) { return $false }
+
+    $current = $match.Groups[1].Value.Trim().Trim('"').Trim("'")
+    if ($LegacyValues -notcontains $current) { return $false }
+
+    Set-ClientEnvValue -Path $Path -Name $Name -Value $TargetValue
+    return $true
+}
+
 function Get-OpenVikingDesiredConfig {
     param(
         [Parameter(Mandatory = $true)]
@@ -1278,6 +1305,16 @@ if (Test-Path $envPath) {
     }
     if ($profileValues.Count -gt 0) {
         Write-Host "     Persisted $($profileValues.Keys -join ', ') for $EffectiveModelProfile" -ForegroundColor DarkGray
+    }
+
+    if ($Update -and (Update-KnownLegacyModelPin `
+        -Path $envPath `
+        -Name 'PACGATE_MODEL_MAIN' `
+        -LegacyValues @('deepseek-v4.1-flash:cloud', 'deepseek-v4.1-flash:1017-cloud') `
+        -TargetValue 'inkling-2-small:cloud')) {
+        $envVars['PACGATE_MODEL_MAIN'] = 'inkling-2-small:cloud'
+        $env:PACGATE_MODEL_MAIN = 'inkling-2-small:cloud'
+        Write-Host '[OK] Migrated legacy PACGATE_MODEL_MAIN to inkling-2-small:cloud' -ForegroundColor Green
     }
 }
 
@@ -3241,6 +3278,34 @@ if ($Update) {
         # otherwise read as "rese t".
         if (Test-Path (Join-Path $qmRuntime '.env')) {
             $qmEnvPath = Join-Path $qmRuntime '.env'
+            $qmModelPinsChanged = @()
+            if (Update-KnownLegacyModelPin `
+                -Path $qmEnvPath `
+                -Name 'PI_MODEL' `
+                -LegacyValues @(
+                    'deepseek-v4.1-flash:cloud',
+                    'deepseek-v4.1-flash:1017-cloud',
+                    'glm-5.3-flash:cloud',
+                    'minimax-m3.1-flash:cloud'
+                ) `
+                -TargetValue 'inkling-2-small:cloud') {
+                $qmModelPinsChanged += 'PI_MODEL -> inkling-2-small:cloud'
+            }
+            foreach ($utilityPin in @('PI_DETECT_MODEL', 'PI_TITLE_MODEL', 'PI_JUDGE_MODEL')) {
+                if (Update-KnownLegacyModelPin `
+                    -Path $qmEnvPath `
+                    -Name $utilityPin `
+                    -LegacyValues @('glm-5.3-flash:cloud') `
+                    -TargetValue 'minimax-m3.1-flash:cloud') {
+                    $qmModelPinsChanged += "$utilityPin -> minimax-m3.1-flash:cloud"
+                }
+            }
+            if ($qmModelPinsChanged.Count -gt 0) {
+                Write-Host '  [OK] Migrated known legacy qm model pins:' -ForegroundColor Green
+                $qmModelPinsChanged | ForEach-Object { Write-Host "       $_" -ForegroundColor DarkGray }
+                Write-Host '       Restart qm core to apply the migrated role split:' -ForegroundColor Yellow
+                Write-Host '         cd qm-pacgate; docker compose -f compose.qm.yaml restart core' -ForegroundColor Gray
+            }
 
             # OpenViking service key propagation. qm's sandbox authenticates to
             # OpenViking with the SAME account-scoped key the deer-flow lane uses,
