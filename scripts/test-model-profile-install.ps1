@@ -137,6 +137,8 @@ Check 'package allowlist includes profile renderer' `
     ($package -match "(?m)^\s*'render-model-profile\.ps1'\s*$")
 Check 'package allowlist includes AIPC pre-pull list' `
     ($package -match "(?m)^\s*'ollama-models\.aipc-32g\.txt'\s*$")
+Check 'package output tells legacy AIPCs to select Aipc32 once' `
+    ($package -match 'install\.ps1 -Update -ModelProfile Aipc32')
 Check 'generated AIPC config remains ignored' `
     ((Get-Content (Join-Path $repo '.gitignore') -Raw) -match 'deer-flow-config\.aipc-32g\.yaml')
 

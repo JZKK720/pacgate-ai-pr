@@ -273,5 +273,6 @@ Write-Host 'Next, on the client machine:' -ForegroundColor Cyan
 Write-Host "  Expand-Archive pacgate-client-bundle-v$Version.zip -DestinationPath C:\pacgate -Force"
 Write-Host '  cd C:\pacgate'
 Write-Host '  copy .env.example .env     # first install only; fill in YOUR secrets'
-Write-Host '  .\install.ps1 -Update      # existing install: applies the new pins'
+Write-Host '  .\install.ps1 -Update -ModelProfile Aipc32  # existing 32 GB/16 GB AIPC: one-time model migration'
+Write-Host '  .\install.ps1 -Update                       # later updates preserve the recorded profile'
 exit 0
