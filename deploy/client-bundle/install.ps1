@@ -459,13 +459,14 @@ function Invoke-OllamaModelPreflight {
 
     foreach ($model in $missingModels) {
         Write-Host "  Pulling $model..." -ForegroundColor Yellow
-        $pullExit = if ($PullModel) {
-            & $PullModel $model
+        if ($PullModel) {
+            $pullOutput = @(& $PullModel $model)
+            $pullExit = [int]($pullOutput | Select-Object -Last 1)
         } else {
             & ollama pull $model
-            $LASTEXITCODE
+            $pullExit = $LASTEXITCODE
         }
-        if ([int]$pullExit -ne 0) {
+        if ($pullExit -ne 0) {
             throw "could not pull required model '$model' (exit $pullExit)"
         }
     }

@@ -200,6 +200,36 @@ Check 'thinking probe supports explicit mixed residency' `
 Check 'thinking probe does not refuse offload-fit models in mixed mode' `
     ($thinkingProbe -match '\$AllowMixedResidency.*\$needGB\s*-gt\s*\$free|!\$AllowMixedResidency.*\$needGB\s*-gt\s*\$free')
 
+$bundleRoot = Join-Path ([IO.Path]::GetTempPath()) ("capacity-bundle-layout-{0}" -f [guid]::NewGuid().ToString('N'))
+try {
+    $bundleScripts = Join-Path $bundleRoot 'scripts'
+    New-Item -ItemType Directory -Path $bundleScripts -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $bundleRoot 'openviking') -Force | Out-Null
+    Copy-Item $capacityGate (Join-Path $bundleScripts 'test-aipc-capacity-fit.ps1') -Force
+    foreach ($file in @(
+        'deer-flow-config.yaml',
+        'compose.prod.yaml',
+        'compose.bundle.yaml',
+        'ollama-models.txt'
+    )) {
+        Copy-Item (Join-Path 'deploy/client-bundle' $file) (Join-Path $bundleRoot $file) -Force
+    }
+    Copy-Item 'deploy/client-bundle/openviking/ov.conf.template' `
+        (Join-Path $bundleRoot 'openviking/ov.conf.template') -Force
+    $bundleCapacity = & pwsh -NoProfile -File `
+        (Join-Path $bundleScripts 'test-aipc-capacity-fit.ps1') `
+        -VramGB 16 -Strict -Report 2>&1 | Out-String
+    Check 'packaged capacity gate parses models[0] from extracted bundle layout' `
+        ($bundleCapacity -match 'models\[0\].*FITS_VRAM' -and
+         $bundleCapacity -notmatch 'no active models\[0\] parsed')
+    Check 'packaged capacity gate reads compose/prepull/OpenViking from bundle root' `
+        ($bundleCapacity -notmatch 'not found - cannot check B3' -and
+         $bundleCapacity -notmatch 'ov\.conf\.template not found')
+}
+finally {
+    Remove-Item $bundleRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host ''
 Write-Host ("{0} passed, {1} failed" -f $script:passed, $script:failed)
 if ($script:failed -gt 0) { exit 1 }

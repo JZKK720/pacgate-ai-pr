@@ -109,6 +109,25 @@ if ($preflightFunction.Success) {
         Check 'Aipc32 rejects a failed required pull' `
             ($_.Exception.Message -match 'could not pull')
     }
+
+    $pulled = 0
+    try {
+        Invoke-OllamaModelPreflight `
+            -Profile 'Aipc32' `
+            -ListModels { @() } `
+            -PullModel {
+                param($Tag)
+                $script:pulled++
+                "progress: $Tag"
+                0
+            } `
+            -CapacityCheck {}
+        Check 'Aipc32 accepts pull progress plus exit code zero' `
+            ($pulled -eq 7)
+    } catch {
+        Check 'Aipc32 accepts pull progress plus exit code zero' $false `
+            $_.Exception.Message
+    }
 }
 
 Check 'model preflight runs before profile env is persisted' `

@@ -78,6 +78,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$bundleRoot = Join-Path $repoRoot 'deploy/client-bundle'
+if (-not (Test-Path (Join-Path $bundleRoot 'deer-flow-config.yaml'))) {
+    # Extracted client bundle layout: install.ps1, compose files, and model
+    # lists live at $repoRoot; the script is under $repoRoot\scripts.
+    $bundleRoot = $repoRoot
+}
+
+function Resolve-CapacityPath([string]$Path) {
+    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
+    $repoCandidate = Join-Path $repoRoot $Path
+    if (Test-Path $repoCandidate) { return $repoCandidate }
+    $bundleCandidate = Join-Path $bundleRoot $Path
+    if (Test-Path $bundleCandidate) { return $bundleCandidate }
+    return (Join-Path $bundleRoot (Split-Path -Leaf $Path))
+}
 
 # ---------------------------------------------------------------------------
 # The budget.
@@ -192,14 +207,14 @@ Write-Host ''
 Write-Host 'B1  pacgate-api tier targets (compose defaults)' -ForegroundColor Cyan
 
 $composeFiles = @(
-    'deploy/client-bundle/compose.bundle.yaml',
-    'deploy/client-bundle/compose.prod.yaml'
+    'compose.bundle.yaml',
+    'compose.prod.yaml'
 )
 $tierVars = @('PACGATE_MODEL_MAIN', 'PACGATE_MODEL_MID', 'PACGATE_MODEL_LOW')
 $b1Checked = 0
 
 foreach ($rel in $composeFiles) {
-    $path = Join-Path $repoRoot $rel
+    $path = Join-Path $bundleRoot $rel
     if (-not (Test-Path $path)) {
         Write-Warn "$rel not found - skipped"
         continue
@@ -240,11 +255,7 @@ if ($b1Checked -eq 0) { Write-Warn 'no tier defaults were read - cannot check B1
 Write-Host ''
 Write-Host 'B2  active deer-flow roster entries' -ForegroundColor Cyan
 
-$clientConfig = if ([System.IO.Path]::IsPathRooted($Config)) {
-    $Config
-} else {
-    Join-Path $repoRoot $Config
-}
+$clientConfig = Resolve-CapacityPath $Config
 $activeModels = @()   # @{ name=..; tag=.. }
 $commentedModels = @()
 
@@ -285,7 +296,7 @@ $referenced = @{}
 foreach ($m in $activeModels) { $referenced[$m.Tag] = $true }
 foreach ($rel in $composeFiles) {
     foreach ($var in $tierVars) {
-        $t = Get-ComposeDefault (Join-Path $repoRoot $rel) $var
+        $t = Get-ComposeDefault (Join-Path $bundleRoot $rel) $var
         if ($t) { $referenced[$t] = $true }
     }
 }
@@ -395,7 +406,7 @@ else {
 Write-Host ''
 Write-Host 'B3  pre-pull list: over-cap tags nothing references' -ForegroundColor Cyan
 
-$prePull = Join-Path $repoRoot 'deploy/client-bundle/ollama-models.txt'
+$prePull = Join-Path $bundleRoot 'ollama-models.txt'
 if (-not (Test-Path $prePull)) {
     Write-Warn 'ollama-models.txt not found - cannot check B3'
 } else {
@@ -482,7 +493,7 @@ Write-Host ''
 # which install.ps1 applies at render time and which this check intentionally
 # ignores: the question here is "what does the bundle ship", not "what is this dev
 # box running".
-$ovTplPath = Join-Path $repoRoot 'deploy/client-bundle/openviking/ov.conf.template'
+$ovTplPath = Join-Path $bundleRoot 'openviking/ov.conf.template'
 if ($AipcVramGB -lt 16) {
     Write-Host "  [ .. ] shipping Ov extractor checked against the 16 GB reference card, not this $AipcVramGB GB probe" -ForegroundColor DarkGray
 } elseif (-not (Test-Path $ovTplPath)) {
