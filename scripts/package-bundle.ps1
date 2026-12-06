@@ -83,6 +83,12 @@ if (-not $tagAtHead) {
 if (-not $OutFile) {
     $OutFile = Join-Path $repoRoot "pacgate-client-bundle-v$ArtifactVersion.zip"
 }
+elseif ([IO.Path]::GetFileName($OutFile) -notmatch [regex]::Escape($ArtifactVersion)) {
+    Write-Host "REFUSING: explicit output filename must include the full artifact version '$ArtifactVersion'." -ForegroundColor Red
+    Write-Host "  Output: $OutFile" -ForegroundColor Red
+    Write-Host "  Use:   pacgate-client-bundle-v$ArtifactVersion.zip" -ForegroundColor Yellow
+    exit 1
+}
 
 $IncludeFiles = @(
     'install.ps1'
@@ -138,6 +144,28 @@ $RepoFileAssets = @(
         Destination = 'scripts/test-aipc-capacity-fit.ps1'
     }
 )
+
+# A commit SHA (or release tag) only identifies the package when every copied
+# input is exactly at HEAD. Runtime secrets and generated AIPC state are ignored
+# by Git; tracked or untracked package inputs are not.
+$provenanceInputs = @(
+    $SourceDir
+    @($StagedDeployments | ForEach-Object { $_.Source })
+    @($RepoFileAssets | ForEach-Object { $_.Source })
+) | Where-Object { $_ } | Sort-Object -Unique
+$statusArgs = @('status', '--porcelain=v1', '--untracked-files=all', '--') + $provenanceInputs
+$packageInputStatus = @(& git @statusArgs 2>$null)
+$statusExit = $LASTEXITCODE
+if ($statusExit -ne 0) {
+    Write-Host 'CANNOT CHECK: Git could not verify the packaged input state.' -ForegroundColor Yellow
+    exit 2
+}
+if ($packageInputStatus.Count -gt 0) {
+    Write-Host 'REFUSING TO PACKAGE: package inputs differ from HEAD.' -ForegroundColor Red
+    $packageInputStatus | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    Write-Host "  Commit, stash, or revert these paths before creating v$ArtifactVersion." -ForegroundColor Yellow
+    exit 1
+}
 
 $Forbidden = @(
     '.env'

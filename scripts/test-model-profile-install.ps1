@@ -312,26 +312,63 @@ Check 'package output uses a distinct unreleased artifact identity' `
 $packageProbe = Join-Path ([IO.Path]::GetTempPath()) ("package-version-{0}" -f [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Path $packageProbe | Out-Null
-    $packageZip = Join-Path $packageProbe 'bundle.zip'
-    $packageLog = Join-Path $packageProbe 'package.log'
     $cargo = Get-Content (Join-Path $repo 'pacgate-ai\Cargo.toml') -Raw
     $version = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-    & pwsh -NoProfile -File $packagePath -Version $version -OutFile $packageZip *> $packageLog
+    $packageFixture = Join-Path $packageProbe 'fixture'
+    & git clone --quiet --no-local $repo $packageFixture
+    if ($LASTEXITCODE -ne 0) {
+        throw 'could not clone package fixture'
+    }
+    Copy-Item -LiteralPath $packagePath `
+        -Destination (Join-Path $packageFixture 'scripts\package-bundle.ps1') -Force
+    & git -C $packageFixture add scripts/package-bundle.ps1
+    & git -C $packageFixture `
+        -c user.name=Pacgate-Test `
+        -c user.email=pacgate-test@invalid `
+        commit --quiet --allow-empty -m 'test package provenance'
+    if ($LASTEXITCODE -ne 0) {
+        throw 'could not commit current package script in fixture'
+    }
+
+    $fixtureHead = (& git -C $packageFixture rev-parse --short=12 HEAD).Trim()
+    $expectedArtifact = "$version-git-$fixtureHead"
+    $releaseLookingZip = Join-Path $packageProbe "pacgate-client-bundle-v$version.zip"
+    $releaseLookingLog = Join-Path $packageProbe 'release-looking.log'
+    & pwsh -NoProfile -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
+        -Version $version -OutFile $releaseLookingZip *> $releaseLookingLog
+    $releaseLookingExit = $LASTEXITCODE
+    Check 'unreleased package refuses a release-looking output filename' `
+        ($releaseLookingExit -ne 0 -and -not (Test-Path $releaseLookingZip)) `
+        (Get-Content -LiteralPath $releaseLookingLog -Raw)
+
+    $packageZip = Join-Path $packageProbe "pacgate-client-bundle-v$expectedArtifact.zip"
+    $packageLog = Join-Path $packageProbe 'qualified-package.log'
+    & pwsh -NoProfile -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
+        -Version $version -OutFile $packageZip *> $packageLog
     $packageExit = $LASTEXITCODE
     if ($packageExit -eq 0) {
         $packageExtract = Join-Path $packageProbe 'bundle'
         Expand-Archive -LiteralPath $packageZip -DestinationPath $packageExtract -Force
         $embeddedVersion = (Get-Content -LiteralPath (Join-Path $packageExtract 'VERSION') -Raw).Trim()
-        $head = (& git -C $repo rev-parse --short=12 HEAD).Trim()
-        $tag = (& git -C $repo tag --points-at HEAD 2>$null | Where-Object { $_ -eq "v$version" })
-        $expectedVersion = if ($tag) { $version } else { "$version-git-$head" }
         Check 'explicit package version preserves unreleased HEAD provenance' `
-            ($embeddedVersion -eq $expectedVersion) `
-            "embedded '$embeddedVersion', expected '$expectedVersion'"
+            ($embeddedVersion -eq $expectedArtifact) `
+            "embedded '$embeddedVersion', expected '$expectedArtifact'"
     } else {
         Check 'explicit package version preserves unreleased HEAD provenance' $false `
             (Get-Content -LiteralPath $packageLog -Raw)
     }
+
+    & git -C $packageFixture tag -f "v$version" HEAD
+    Add-Content -LiteralPath (Join-Path $packageFixture 'deploy\client-bundle\.env.example') `
+        '# tagged-dirty package regression probe'
+    $taggedZip = Join-Path $packageProbe "pacgate-client-bundle-v$version.zip"
+    $dirtyLog = Join-Path $packageProbe 'tagged-dirty.log'
+    & pwsh -NoProfile -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
+        -Version $version -OutFile $taggedZip *> $dirtyLog
+    $dirtyExit = $LASTEXITCODE
+    Check 'tagged package refuses dirty packaged inputs' `
+        ($dirtyExit -ne 0 -and -not (Test-Path $taggedZip)) `
+        (Get-Content -LiteralPath $dirtyLog -Raw)
 } catch {
     Check 'explicit package version preserves unreleased HEAD provenance' $false $_.Exception.Message
 } finally {
