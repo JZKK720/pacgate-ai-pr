@@ -281,13 +281,31 @@ function Get-TotalPhysicalMemoryGiB {
     return 0
 }
 
+function Get-ClientBundleRepoRoot {
+    param([string]$BundleRoot = $PSScriptRoot)
+
+    if ([string]::IsNullOrWhiteSpace($BundleRoot)) { return $null }
+    $deployRoot = Split-Path -Parent $BundleRoot
+    if ([string]::IsNullOrWhiteSpace($deployRoot) -or
+        (Split-Path -Leaf $deployRoot) -ine 'deploy') {
+        return $null
+    }
+    return (Split-Path -Parent $deployRoot)
+}
+
 # Resolve the selected model's hardware fit before any profile value is persisted.
 function Confirm-ModelCapacityGate {
-    $isAipcProfile = $EffectiveModelProfile -eq 'Aipc32'
-    $gateCandidates = @(
-        (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/test-aipc-capacity-fit.ps1'),
-        (Join-Path $PSScriptRoot 'scripts/test-aipc-capacity-fit.ps1')
+    param(
+        [string]$BundleRoot = $PSScriptRoot,
+        [string]$ConfigPath
     )
+
+    $isAipcProfile = $EffectiveModelProfile -eq 'Aipc32'
+    $gateCandidates = @((Join-Path $BundleRoot 'scripts/test-aipc-capacity-fit.ps1'))
+    $repoRoot = Get-ClientBundleRepoRoot -BundleRoot $BundleRoot
+    if ($repoRoot) {
+        $gateCandidates += (Join-Path $repoRoot 'scripts/test-aipc-capacity-fit.ps1')
+    }
     $gate = $gateCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $gate) {
         if ($isAipcProfile) {
@@ -306,12 +324,14 @@ function Confirm-ModelCapacityGate {
         return
     }
 
-    $configPath = if ($isAipcProfile) {
-        Join-Path $PSScriptRoot 'deer-flow-config.aipc-32g.yaml'
-    } else {
-        Join-Path $PSScriptRoot 'deer-flow-config.yaml'
+    if (-not $ConfigPath) {
+        $ConfigPath = if ($isAipcProfile) {
+            Join-Path $BundleRoot 'deer-flow-config.aipc-32g.yaml'
+        } else {
+            Join-Path $BundleRoot 'deer-flow-config.yaml'
+        }
     }
-    $gateArgs = @('-VramGB', ([int][math]::Ceiling($vram)), '-Config', $configPath)
+    $gateArgs = @('-VramGB', ([int][math]::Ceiling($vram)), '-Config', $ConfigPath)
     $systemRam = 0
     if ($isAipcProfile) {
         $systemRam = Get-TotalPhysicalMemoryGiB
@@ -354,12 +374,16 @@ function Confirm-ModelCapacityGate {
         throw "the shipped default model cannot load on this host: $detail"
     }
 
-    $override = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/regen-local-model-override.py'
-    if (-not (Test-Path $override)) {
+    $override = if ($repoRoot) {
+        Join-Path $repoRoot 'scripts/regen-local-model-override.py'
+    } else {
+        $null
+    }
+    if (-not $override -or -not (Test-Path $override)) {
         throw '-AllowCloudDefault was passed but scripts/regen-local-model-override.py is missing'
     }
 
-    $cfgPath = Join-Path $PSScriptRoot 'deer-flow-config.yaml'
+    $cfgPath = Join-Path $BundleRoot 'deer-flow-config.yaml'
     $cloudEntries = @()
     $inModels = $false
     $name = $null
@@ -401,7 +425,8 @@ function Invoke-OllamaModelPreflight {
         [string]$Profile,
         [scriptblock]$ListModels,
         [scriptblock]$PullModel,
-        [scriptblock]$CapacityCheck
+        [scriptblock]$CapacityCheck,
+        [string]$CapacityConfigPath
     )
 
     $modelLists = @('ollama-models.txt')
@@ -449,7 +474,7 @@ function Invoke-OllamaModelPreflight {
     }
 
     if ($CapacityCheck) { & $CapacityCheck }
-    else { Confirm-ModelCapacityGate }
+    else { Confirm-ModelCapacityGate -ConfigPath $CapacityConfigPath }
 
     $missingModels = @($requiredModels | Where-Object { -not (Test-SelectedModelInstalled $_) })
     if ($missingModels.Count -eq 0) {
@@ -471,6 +496,58 @@ function Invoke-OllamaModelPreflight {
         }
     }
     Write-Host "[OK] model reconciliation complete" -ForegroundColor Green
+}
+
+function Install-Aipc32ModelProfile {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BundleRoot,
+        [Parameter(Mandatory = $true)]
+        [string]$SourceConfig,
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationConfig,
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Preflight
+    )
+
+    $renderer = Join-Path $BundleRoot 'render-model-profile.ps1'
+    if (-not (Test-Path $renderer)) {
+        throw 'Aipc32 model profile requested but render-model-profile.ps1 is missing.'
+    }
+
+    $destinationDir = Split-Path -Parent $DestinationConfig
+    $baseName = [IO.Path]::GetFileNameWithoutExtension($DestinationConfig)
+    $extension = [IO.Path]::GetExtension($DestinationConfig)
+    $activationId = [guid]::NewGuid().ToString('N')
+    $candidate = Join-Path $destinationDir `
+        ("{0}.pending-{1}{2}" -f $baseName, $activationId, $extension)
+    $backup = "$DestinationConfig.backup-$activationId"
+
+    try {
+        & $renderer `
+            -Profile Aipc32 `
+            -SourceConfig $SourceConfig `
+            -OutputPath $candidate | Out-Null
+        if (-not $?) {
+            throw 'Could not render the Aipc32 DeerFlow model profile candidate.'
+        }
+        & $Preflight $candidate | Out-Null
+
+        if (Test-Path $DestinationConfig) {
+            [IO.File]::Replace($candidate, $DestinationConfig, $backup)
+        } else {
+            [IO.File]::Move($candidate, $DestinationConfig)
+        }
+    } finally {
+        if (Test-Path $candidate) {
+            Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $backup) {
+            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    return $DestinationConfig
 }
 
 # Resolve the residency tier for this machine from its OS-visible memory.
@@ -1168,15 +1245,16 @@ if ($weakKeys.Count -gt 0) {
 if ($Update -and -not $SkipRepoPull) {
     Write-Host "`nRefreshing repo working tree..." -ForegroundColor Cyan
 
-    # $PSScriptRoot = <repo>\deploy\client-bundle  ->  repo root is two levels up
-    $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    # Repository clones live at <repo>\deploy\client-bundle. Extracted client
+    # bundles intentionally have no repository root.
+    $repoRoot = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
 
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Host "[WARN] git not found - cannot refresh the repo." -ForegroundColor Yellow
         Write-Host "  Only Docker images will be updated. If this machine needs config," -ForegroundColor Yellow
         Write-Host "  workflow, or patch changes, install Git and re-run." -ForegroundColor Yellow
     }
-    elseif (-not (Test-Path (Join-Path $repoRoot '.git'))) {
+    elseif (-not $repoRoot -or -not (Test-Path (Join-Path $repoRoot '.git'))) {
         Write-Host "[WARN] $repoRoot is not a git checkout - cannot refresh." -ForegroundColor Yellow
         Write-Host "  Only Docker images will be updated." -ForegroundColor Yellow
     }
@@ -1484,21 +1562,22 @@ if (Test-Path $envPath) {
 
     $profileGenerated = $false
     if ($EffectiveModelProfile -eq 'Aipc32') {
-        $renderer = Join-Path $PSScriptRoot 'render-model-profile.ps1'
-        if (-not (Test-Path $renderer)) {
-            Write-Host "[FAIL] Aipc32 model profile requested but render-model-profile.ps1 is missing." -ForegroundColor Red
-            exit 1
-        }
         $profileConfig = Join-Path $PSScriptRoot 'deer-flow-config.aipc-32g.yaml'
-        & $renderer `
-            -Profile Aipc32 `
+        Install-Aipc32ModelProfile `
+            -BundleRoot $PSScriptRoot `
             -SourceConfig (Join-Path $PSScriptRoot 'deer-flow-config.yaml') `
-            -OutputPath $profileConfig
-        if (-not $?) {
-            Write-Host '[FAIL] Could not render the Aipc32 DeerFlow model profile.' -ForegroundColor Red
-            exit 1
-        }
+            -DestinationConfig $profileConfig `
+            -Preflight {
+                param($CandidateConfig)
+                Invoke-OllamaModelPreflight `
+                    -Profile 'Aipc32' `
+                    -CapacityConfigPath $CandidateConfig
+            } | Out-Null
         $profileGenerated = $true
+    } else {
+        Invoke-OllamaModelPreflight `
+            -Profile 'Compact' `
+            -CapacityConfigPath (Join-Path $PSScriptRoot 'deer-flow-config.yaml')
     }
 
     $existingVlmModel = if ($envVars.ContainsKey('OPENVIKING_VLM_MODEL')) {
@@ -1510,8 +1589,6 @@ if (Test-Path $envPath) {
         -Profile $EffectiveModelProfile `
         -Requested $ModelProfileWasRequested `
         -ExistingVlmModel $existingVlmModel
-
-    Invoke-OllamaModelPreflight -Profile $EffectiveModelProfile
 
     foreach ($entry in $profileValues.GetEnumerator()) {
         Set-ClientEnvValue -Path $envPath -Name $entry.Key -Value $entry.Value
@@ -2916,9 +2993,14 @@ print("LOOPGUARD=WINDOWED" if "_tool_name_counter" in src else "LOOPGUARD=MONOTO
 # A wrong automatic rebuild would be a worse failure than a visible warning, so
 # this makes the drift loud and leaves the decision to the operator.
 if ($Update) {
-    $qmScript = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/qm-sandbox-fingerprint.ps1'
+    $repoRoot = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
+    $qmScript = if ($repoRoot) {
+        Join-Path $repoRoot 'scripts/qm-sandbox-fingerprint.ps1'
+    } else {
+        $null
+    }
     # Only meaningful if this machine actually runs qm.
-    if ((Test-Path $qmScript) -and (Invoke-WithNativeStderr { docker ps --format '{{.Names}}' 2>$null | Select-String -SimpleMatch 'qm-' })) {
+    if ($qmScript -and (Test-Path $qmScript) -and (Invoke-WithNativeStderr { docker ps --format '{{.Names}}' 2>$null | Select-String -SimpleMatch 'qm-' })) {
         Write-Host "`nChecking qm sandbox provenance..." -ForegroundColor Cyan
         $fpOut = Invoke-WithNativeStderr { & $QmPowerShell -NoProfile -File $qmScript -Json 2>$null }
         $fp = $null
@@ -3140,9 +3222,14 @@ if ($Update) {
 # is a worse failure than a precise instruction.
 if ($Update) {
     $qmRuntime = Join-Path $PSScriptRoot 'qm-pacgate'
-    $qmSource = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'deploy/qm-pacgate'
+    $repoRoot = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
+    $qmSource = if ($repoRoot) {
+        Join-Path $repoRoot 'deploy/qm-pacgate'
+    } else {
+        $null
+    }
 
-    if ((Test-Path $qmRuntime) -and (Test-Path $qmSource)) {
+    if ((Test-Path $qmRuntime) -and $qmSource -and (Test-Path $qmSource)) {
         Write-Host "`nRe-staging the qm runtime config from the tracked source..." -ForegroundColor Cyan
 
         $qmExclude = @('.env', 'node_modules', '.generated')

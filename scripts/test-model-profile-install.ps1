@@ -77,6 +77,77 @@ if ($profileValuesFunction.Success) {
         ($explicit['DEER_FLOW_CONFIG_FILE'] -eq './deer-flow-config.aipc-32g.yaml')
 }
 
+$repoRootFunction = [regex]::Match(
+    $install,
+    '(?ms)^function Get-ClientBundleRepoRoot\b.*?^\}'
+)
+Check 'installer safely resolves repository versus bundle layouts' $repoRootFunction.Success
+if ($repoRootFunction.Success) {
+    . ([scriptblock]::Create($repoRootFunction.Value))
+    $rootError = $null
+    try {
+        $extractedRoot = Get-ClientBundleRepoRoot -BundleRoot 'C:\pacgate'
+        $repoRoot = Get-ClientBundleRepoRoot -BundleRoot 'C:\src\pacgate\deploy\client-bundle'
+    } catch {
+        $rootError = $_.Exception.Message
+    }
+    Check 'extracted bundle at drive root resolves without throwing' `
+        (-not $rootError -and -not $extractedRoot)
+    Check 'repository bundle resolves the repository root' `
+        ($repoRoot -eq 'C:\src\pacgate')
+}
+Check 'installer has no unsafe two-level root walks' `
+    ($install -notmatch 'Split-Path -Parent \(Split-Path -Parent \$PSScriptRoot\)')
+
+$activationFunction = [regex]::Match(
+    $install,
+    '(?ms)^function Install-Aipc32ModelProfile\b.*?^\}'
+)
+Check 'installer defines staged Aipc32 profile activation' $activationFunction.Success
+if ($activationFunction.Success) {
+    . ([scriptblock]::Create($activationFunction.Value))
+    $activationRoot = Join-Path ([IO.Path]::GetTempPath()) ("profile-activation-{0}" -f [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $activationRoot | Out-Null
+        $source = Join-Path $activationRoot 'source.yaml'
+        $destination = Join-Path $activationRoot 'active.yaml'
+        Set-Content -LiteralPath $source -Value 'models: new' -Encoding ASCII
+        Set-Content -LiteralPath $destination -Value 'models: old' -Encoding ASCII
+        @'
+param(
+    [string]$SourceConfig,
+    [string]$OutputPath,
+    [string]$Profile
+)
+Copy-Item -LiteralPath $SourceConfig -Destination $OutputPath -Force
+'@ | Set-Content -LiteralPath (Join-Path $activationRoot 'render-model-profile.ps1') -Encoding UTF8
+        try {
+            $null = Install-Aipc32ModelProfile `
+                -BundleRoot $activationRoot `
+                -SourceConfig $source `
+                -DestinationConfig $destination `
+                -Preflight { throw 'simulated preflight failure' }
+            Check 'failed Aipc32 preflight preserves the active profile' $false 'expected throw'
+        } catch {
+            Check 'failed Aipc32 preflight preserves the active profile' `
+                ((Get-Content -LiteralPath $destination -Raw).Trim() -eq 'models: old')
+        }
+        $null = Install-Aipc32ModelProfile `
+            -BundleRoot $activationRoot `
+            -SourceConfig $source `
+            -DestinationConfig $destination `
+            -Preflight { }
+        Check 'successful Aipc32 preflight atomically activates the profile' `
+            ((Get-Content -LiteralPath $destination -Raw).Trim() -eq 'models: new')
+        Check 'Aipc32 staging leaves no pending profile files' `
+            ((@(Get-ChildItem -LiteralPath $activationRoot -Filter '*.pending-*.yaml')).Count -eq 0)
+    } catch {
+        Check 'successful Aipc32 preflight atomically activates the profile' $false $_.Exception.Message
+    } finally {
+        Remove-Item -LiteralPath $activationRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $preflightFunction = [regex]::Match(
     $install,
     '(?ms)^function Invoke-OllamaModelPreflight\b.*?^\}'
@@ -130,9 +201,23 @@ if ($preflightFunction.Success) {
     }
 }
 
+$activationCall = [regex]::Match(
+    $install,
+    '(?m)^\s+Install-Aipc32ModelProfile\b'
+)
+$profilePersistence = [regex]::Match(
+    $install,
+    '(?m)^\s+foreach \(\$entry in \$profileValues\.GetEnumerator\(\)\)'
+)
+$activationBlock = if ($activationCall.Success -and $profilePersistence.Success -and
+    $activationCall.Index -lt $profilePersistence.Index) {
+    $install.Substring($activationCall.Index, $profilePersistence.Index - $activationCall.Index)
+} else {
+    ''
+}
 Check 'model preflight runs before profile env is persisted' `
-    ($install.IndexOf('Invoke-OllamaModelPreflight') -ge 0 -and
-     $install.IndexOf('Invoke-OllamaModelPreflight') -lt $install.IndexOf('foreach ($entry in $profileValues.GetEnumerator())'))
+    ($activationBlock -match '-Preflight\s*\{' -and
+     $activationBlock -notmatch 'Set-ClientEnvValue')
 
 $envSetter = [regex]::Match(
     $install,
@@ -224,6 +309,34 @@ Check 'package output tells legacy AIPCs to select Aipc32 once' `
 Check 'package output uses a distinct unreleased artifact identity' `
     ($package -match '\$ArtifactVersion' -and
      $package -match 'git rev-parse --short')
+$packageProbe = Join-Path ([IO.Path]::GetTempPath()) ("package-version-{0}" -f [guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $packageProbe | Out-Null
+    $packageZip = Join-Path $packageProbe 'bundle.zip'
+    $packageLog = Join-Path $packageProbe 'package.log'
+    $cargo = Get-Content (Join-Path $repo 'pacgate-ai\Cargo.toml') -Raw
+    $version = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    & pwsh -NoProfile -File $packagePath -Version $version -OutFile $packageZip *> $packageLog
+    $packageExit = $LASTEXITCODE
+    if ($packageExit -eq 0) {
+        $packageExtract = Join-Path $packageProbe 'bundle'
+        Expand-Archive -LiteralPath $packageZip -DestinationPath $packageExtract -Force
+        $embeddedVersion = (Get-Content -LiteralPath (Join-Path $packageExtract 'VERSION') -Raw).Trim()
+        $head = (& git -C $repo rev-parse --short=12 HEAD).Trim()
+        $tag = (& git -C $repo tag --points-at HEAD 2>$null | Where-Object { $_ -eq "v$version" })
+        $expectedVersion = if ($tag) { $version } else { "$version-git-$head" }
+        Check 'explicit package version preserves unreleased HEAD provenance' `
+            ($embeddedVersion -eq $expectedVersion) `
+            "embedded '$embeddedVersion', expected '$expectedVersion'"
+    } else {
+        Check 'explicit package version preserves unreleased HEAD provenance' $false `
+            (Get-Content -LiteralPath $packageLog -Raw)
+    }
+} catch {
+    Check 'explicit package version preserves unreleased HEAD provenance' $false $_.Exception.Message
+} finally {
+    Remove-Item -LiteralPath $packageProbe -Recurse -Force -ErrorAction SilentlyContinue
+}
 Check 'generated AIPC config remains ignored' `
     ((Get-Content (Join-Path $repo '.gitignore') -Raw) -match 'deer-flow-config\.aipc-32g\.yaml')
 

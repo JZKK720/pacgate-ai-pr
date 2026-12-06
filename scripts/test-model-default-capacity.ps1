@@ -108,13 +108,39 @@ if (-not (Test-Path $aipcProfilePath)) {
         -OutputPath $aipcProfilePath
     $aipcProfileCreated = $true
 }
-foreach ($n in @('Get-DiscreteVramGiB', 'Get-TotalPhysicalMemoryGiB', 'Invoke-WithNativeStderr', 'Confirm-ModelCapacityGate')) {
+foreach ($n in @('Get-ClientBundleRepoRoot', 'Get-DiscreteVramGiB', 'Get-TotalPhysicalMemoryGiB', 'Invoke-WithNativeStderr', 'Confirm-ModelCapacityGate')) {
     $m = [regex]::Match($src, "(?ms)^function $n\b.*?^\}")
     if (-not $m.Success) { Check "function $n is present in install.ps1" $false 'cannot load the shipped function'; continue }
     . ([scriptblock]::Create($m.Value.Replace('$PSScriptRoot', "'$bundleDir'")))
 }
 
 $QmPowerShell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
+
+$driveRootBundle = Join-Path 'C:\' ("pacgate-capacity-{0}" -f [guid]::NewGuid().ToString('N'))
+try {
+    $driveRootScripts = Join-Path $driveRootBundle 'scripts'
+    New-Item -ItemType Directory -Path $driveRootScripts -Force | Out-Null
+    @'
+param([int]$VramGB, [string]$Config)
+"  [PASS] models[0] -> nemotron-3.5-bolt:e4b-q8_0 (9.8 GB) : FITS_VRAM"
+Set-Content -LiteralPath (Join-Path (Split-Path -Parent $Config) 'gate-ran.txt') -Value 'yes'
+'@ | Set-Content -LiteralPath (Join-Path $driveRootScripts 'test-aipc-capacity-fit.ps1') -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $driveRootBundle 'deer-flow-config.yaml') `
+        -Value 'models: []' -Encoding UTF8
+    $EffectiveModelProfile = 'Compact'
+    $AllowCloudDefault = $false
+    function Get-DiscreteVramGiB { return 16 }
+    Confirm-ModelCapacityGate `
+        -BundleRoot $driveRootBundle `
+        -ConfigPath (Join-Path $driveRootBundle 'deer-flow-config.yaml')
+    Check 'installer capacity gate runs from a bundle directly below a drive root' `
+        (Test-Path (Join-Path $driveRootBundle 'gate-ran.txt'))
+} catch {
+    Check 'installer capacity gate runs from a bundle directly below a drive root' $false `
+        $_.Exception.Message
+} finally {
+    Remove-Item -LiteralPath $driveRootBundle -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # The functions exit the process on failure, so each scenario runs in its own
 # child. That is deliberate: the shipped behaviour IS "stop the install", and
@@ -142,7 +168,7 @@ try {
 `$ErrorActionPreference = 'Stop'
 Set-Location '$((Get-Location).Path.Replace("'", "''"))'
 `$src = Get-Content '$($installer.Replace("'", "''"))' -Raw
-foreach (`$n in @('Get-DiscreteVramGiB','Get-TotalPhysicalMemoryGiB','Invoke-WithNativeStderr','Confirm-ModelCapacityGate')) {
+foreach (`$n in @('Get-ClientBundleRepoRoot','Get-DiscreteVramGiB','Get-TotalPhysicalMemoryGiB','Invoke-WithNativeStderr','Confirm-ModelCapacityGate')) {
     `$m = [regex]::Match(`$src, "(?ms)^function `$n\b.*?^\}")
     . ([scriptblock]::Create(`$m.Value.Replace('`$PSScriptRoot', "'$bundleDir'")))
 }
@@ -190,7 +216,7 @@ Check 'Aipc32 capacity check explicitly enables mixed residency' `
     ($src -match '-AllowMixedResidency')
 Check 'packaged installer has a bundle-local capacity gate fallback' `
     ($src -match 'test-aipc-capacity-fit\.ps1' -and
-     $src -match '\$PSScriptRoot.*scripts.*test-aipc-capacity-fit\.ps1')
+     $src -match '\$BundleRoot.*scripts.*test-aipc-capacity-fit\.ps1')
 Check 'client bundle packages the capacity gate' `
     ((Get-Content 'scripts/package-bundle.ps1' -Raw) -match 'scripts[/\\]test-aipc-capacity-fit\.ps1')
 

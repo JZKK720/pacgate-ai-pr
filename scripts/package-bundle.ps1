@@ -70,13 +70,15 @@ if (-not $Version) {
 }
 
 $ArtifactVersion = $Version
-if (-not $PSBoundParameters.ContainsKey('Version')) {
-    $expectedTag = "v$Version"
-    $head = (& git rev-parse --short=12 HEAD 2>$null | Out-String).Trim()
-    $tagAtHead = (& git tag --points-at HEAD 2>$null | Where-Object { $_ -eq $expectedTag })
-    if ($head -and -not $tagAtHead) {
-        $ArtifactVersion = "$Version-git-$head"
-    }
+$expectedTag = "v$Version"
+$head = (& git rev-parse --short=12 HEAD 2>$null | Out-String).Trim()
+if (-not $head) {
+    Write-Host 'CANNOT CHECK: no Git HEAD is available to establish bundle release provenance; pass neither a copied script nor an incomplete checkout as a release.' -ForegroundColor Yellow
+    exit 2
+}
+$tagAtHead = (& git tag --points-at HEAD 2>$null | Where-Object { $_ -eq $expectedTag })
+if (-not $tagAtHead) {
+    $ArtifactVersion = "$Version-git-$head"
 }
 if (-not $OutFile) {
     $OutFile = Join-Path $repoRoot "pacgate-client-bundle-v$ArtifactVersion.zip"
@@ -221,7 +223,7 @@ foreach ($asset in $RepoFileAssets) {
     Copy-Item -LiteralPath $src -Destination $dst -Force
 }
 
-Set-Content -Path (Join-Path $staging 'VERSION') -Value $Version -Encoding ASCII
+Set-Content -Path (Join-Path $staging 'VERSION') -Value $ArtifactVersion -Encoding ASCII
 
 # ── Assert nothing forbidden reached the staging copy ───────────────────────
 #
@@ -252,7 +254,7 @@ if ($bytes -gt 500MB) {
 
 $fileCount = (Get-ChildItem $staging -Recurse -File -Force).Count
 Write-Host '=== client bundle ===' -ForegroundColor Cyan
-Write-Host "  version      : $Version"
+Write-Host "  version      : $ArtifactVersion"
 Write-Host "  artifact     : v$ArtifactVersion"
 Write-Host "  source       : $SourceDir"
 Write-Host "  files        : $fileCount"
