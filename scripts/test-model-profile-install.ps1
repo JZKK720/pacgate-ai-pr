@@ -321,7 +321,10 @@ try {
     }
     Copy-Item -LiteralPath $packagePath `
         -Destination (Join-Path $packageFixture 'scripts\package-bundle.ps1') -Force
-    & git -C $packageFixture add scripts/package-bundle.ps1
+    $unicodeWorkflow = Join-Path $packageFixture 'deploy\client-bundle\workflows\合同审查.yaml'
+    Set-Content -LiteralPath $unicodeWorkflow -Value 'name: Contract review' -Encoding UTF8
+    & git -C $packageFixture add scripts/package-bundle.ps1 `
+        deploy/client-bundle/workflows/合同审查.yaml
     & git -C $packageFixture `
         -c user.name=Pacgate-Test `
         -c user.email=pacgate-test@invalid `
@@ -343,7 +346,8 @@ try {
 
     $packageZip = Join-Path $packageProbe "pacgate-client-bundle-v$expectedArtifact.zip"
     $packageLog = Join-Path $packageProbe 'qualified-package.log'
-    & pwsh -NoProfile -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass `
+        -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
         -Version $version -OutFile $packageZip *> $packageLog
     $packageExit = $LASTEXITCODE
     if ($packageExit -eq 0) {
@@ -355,7 +359,8 @@ try {
             "embedded '$embeddedVersion', expected '$expectedArtifact'"
         Check 'package preserves tracked directory layout at the bundle root' `
             ((Test-Path (Join-Path $packageExtract 'nginx\default.conf')) -and
-             (Test-Path (Join-Path $packageExtract 'workflows\archive_collection.yaml')))
+             (Test-Path (Join-Path $packageExtract 'workflows\archive_collection.yaml')) -and
+             (Test-Path (Join-Path $packageExtract 'workflows\合同审查.yaml')))
     } else {
         Check 'explicit package version preserves unreleased HEAD provenance' $false `
             (Get-Content -LiteralPath $packageLog -Raw)

@@ -187,11 +187,41 @@ if ($packageInputStatus.Count -gt 0) {
     exit 1
 }
 
-$trackedArgs = @('ls-files', '--') + $provenanceInputs
-$trackedPackageFiles = @(& git @trackedArgs 2>$null)
-$trackedExit = $LASTEXITCODE
-if ($trackedExit -ne 0) {
+function Get-GitTrackedFiles {
+    $gitPath = (Get-Command git -ErrorAction Stop).Source
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $gitPath
+    $startInfo.Arguments = '-c core.quotepath=false ls-files -z'
+    $startInfo.WorkingDirectory = $repoRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        throw 'could not start git ls-files'
+    }
+    $stdout = $process.StandardOutput.ReadToEnd()
+    $stderr = $process.StandardError.ReadToEnd()
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        throw "git ls-files exited $($process.ExitCode): $stderr"
+    }
+    return @($stdout.Split(
+        [char[]]@([char]0),
+        [StringSplitOptions]::RemoveEmptyEntries
+    ))
+}
+
+try {
+    $trackedPackageFiles = @(Get-GitTrackedFiles)
+} catch {
     Write-Host 'CANNOT CHECK: Git could not enumerate tracked package inputs.' -ForegroundColor Yellow
+    Write-Host "  $($_.Exception.Message)" -ForegroundColor DarkGray
     exit 2
 }
 $trackedFileSet = @{}
@@ -216,6 +246,17 @@ $staging = Join-Path ([System.IO.Path]::GetTempPath()) ('pacgate-bundle-' + [gui
 
 function Cleanup {
     if (Test-Path $staging) { Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue }
+}
+
+function Copy-PackageFile([string]$Source, [string]$Destination) {
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+    } catch {
+        Write-Host "REFUSING TO PACKAGE: could not copy package input '$Source'." -ForegroundColor Red
+        Write-Host "  $($_.Exception.Message)" -ForegroundColor Red
+        Cleanup
+        exit 1
+    }
 }
 
 # Resolve a repo-relative source path (e.g. 'deploy/qm-pacgate').
@@ -293,7 +334,7 @@ foreach ($f in $IncludeFiles) {
     $repoFile = Join-PackagePath $SourceDir $f
     $dest = Join-Path $staging $f
     New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
-    Copy-Item (Resolve-RepoPath $repoFile) $dest -Force
+    Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
 }
 
 foreach ($d in $IncludeDirs) {
@@ -309,7 +350,7 @@ foreach ($d in $IncludeDirs) {
         if ($skip) { continue }
         $dest = Join-Path $staging $relWithDir
         New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
-        Copy-Item -LiteralPath (Resolve-RepoPath $repoFile) -Destination $dest -Force
+        Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
     }
 }
 
@@ -323,7 +364,7 @@ foreach ($dep in $StagedDeployments) {
         if ($depExclude -contains (($rel -split '/')[0])) { continue }
         $dest = Join-Path $dstRoot ($rel.Replace('/', '\'))
         New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
-        Copy-Item -LiteralPath (Resolve-RepoPath $repoFile) -Destination $dest -Force
+        Copy-PackageFile -Source (Resolve-RepoPath $repoFile) -Destination $dest
     }
 }
 
@@ -331,7 +372,7 @@ foreach ($asset in $RepoFileAssets) {
     $src = Resolve-RepoPath $asset.Source
     $dst = Join-Path $staging $asset.Destination
     New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
-    Copy-Item -LiteralPath $src -Destination $dst -Force
+    Copy-PackageFile -Source $src -Destination $dst
 }
 
 Set-Content -Path (Join-Path $staging 'VERSION') -Value $ArtifactVersion -Encoding ASCII
