@@ -52,8 +52,28 @@ $ErrorActionPreference = 'Continue'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $repoRoot = (Get-Location).Path
 
+function Get-RepoRelativePath([string]$Path) {
+    $fullPath = if ([IO.Path]::IsPathRooted($Path)) {
+        [IO.Path]::GetFullPath($Path)
+    } else {
+        [IO.Path]::GetFullPath((Join-Path $repoRoot $Path))
+    }
+    $rootPath = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
+    $rootPrefix = "$rootPath\"
+    if (-not $fullPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "package source is outside the repository: $Path"
+    }
+    return $fullPath.Substring($rootPrefix.Length).Replace('\', '/')
+}
+
 if (-not (Test-Path $SourceDir)) {
     Write-Host "CANNOT CHECK: source dir not found: $SourceDir" -ForegroundColor Yellow
+    exit 2
+}
+try {
+    $SourceDir = Get-RepoRelativePath $SourceDir
+} catch {
+    Write-Host "CANNOT CHECK: $($_.Exception.Message)" -ForegroundColor Yellow
     exit 2
 }
 
@@ -167,6 +187,18 @@ if ($packageInputStatus.Count -gt 0) {
     exit 1
 }
 
+$trackedArgs = @('ls-files', '--') + $provenanceInputs
+$trackedPackageFiles = @(& git @trackedArgs 2>$null)
+$trackedExit = $LASTEXITCODE
+if ($trackedExit -ne 0) {
+    Write-Host 'CANNOT CHECK: Git could not enumerate tracked package inputs.' -ForegroundColor Yellow
+    exit 2
+}
+$trackedFileSet = @{}
+foreach ($trackedFile in $trackedPackageFiles) {
+    $trackedFileSet[$trackedFile.Replace('\', '/')] = $true
+}
+
 $Forbidden = @(
     '.env'
     '.deer-flow-credentials'
@@ -191,16 +223,66 @@ function Resolve-RepoPath($rel) {
     return (Join-Path $repoRoot ($rel -replace '/', '\'))
 }
 
+function Join-PackagePath([string]$Root, [string]$Relative) {
+    return "$($Root.TrimEnd('/'))/$($Relative.TrimStart('/'))"
+}
+
+function Test-PackageFileTracked([string]$RepoRelativePath) {
+    return $trackedFileSet.ContainsKey($RepoRelativePath.Replace('\', '/'))
+}
+
+function Get-TrackedPackageFilesBelow([string]$Root) {
+    $prefix = "$($Root.TrimEnd('/'))/"
+    return @(
+        $trackedFileSet.Keys |
+            Where-Object { $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } |
+            Sort-Object
+    )
+}
+
 # ── Preflight: every allowlisted path must exist ────────────────────────────
 $missing = @()
-foreach ($f in $IncludeFiles) { if (-not (Test-Path (Join-Path $SourceDir $f))) { $missing += $f } }
-foreach ($d in $IncludeDirs) { if (-not (Test-Path (Join-Path $SourceDir $d))) { $missing += "$d/" } }
-foreach ($dep in $StagedDeployments) { if (-not (Test-Path (Resolve-RepoPath $dep.Source))) { $missing += "$($dep.Source)/" } }
-foreach ($asset in $RepoFileAssets) { if (-not (Test-Path (Resolve-RepoPath $asset.Source))) { $missing += $asset.Source } }
+$untrackedAllowlist = @()
+foreach ($f in $IncludeFiles) {
+    $repoFile = Join-PackagePath $SourceDir $f
+    if (-not (Test-Path (Resolve-RepoPath $repoFile))) {
+        $missing += $f
+    } elseif (-not (Test-PackageFileTracked $repoFile)) {
+        $untrackedAllowlist += $repoFile
+    }
+}
+foreach ($d in $IncludeDirs) {
+    $repoDir = Join-PackagePath $SourceDir $d
+    if (-not (Test-Path (Resolve-RepoPath $repoDir))) {
+        $missing += "$d/"
+    } elseif ((Get-TrackedPackageFilesBelow $repoDir).Count -eq 0) {
+        $untrackedAllowlist += "$repoDir/"
+    }
+}
+foreach ($dep in $StagedDeployments) {
+    if (-not (Test-Path (Resolve-RepoPath $dep.Source))) {
+        $missing += "$($dep.Source)/"
+    } elseif ((Get-TrackedPackageFilesBelow $dep.Source).Count -eq 0) {
+        $untrackedAllowlist += "$($dep.Source)/"
+    }
+}
+foreach ($asset in $RepoFileAssets) {
+    if (-not (Test-Path (Resolve-RepoPath $asset.Source))) {
+        $missing += $asset.Source
+    } elseif (-not (Test-PackageFileTracked $asset.Source)) {
+        $untrackedAllowlist += $asset.Source
+    }
+}
 if ($missing.Count -gt 0) {
     Write-Host 'REFUSING: allowlist names paths that do not exist:' -ForegroundColor Red
     $missing | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
     Write-Host '  A silently missing file produces a bundle that fails on the client.' -ForegroundColor Yellow
+    exit 1
+}
+if ($untrackedAllowlist.Count -gt 0) {
+    Write-Host 'REFUSING: allowlisted package source is not tracked by Git:' -ForegroundColor Red
+    $untrackedAllowlist | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    Write-Host '  Add the file to the release commit, or remove it from the package allowlist.' -ForegroundColor Yellow
     exit 1
 }
 
@@ -208,39 +290,40 @@ if ($missing.Count -gt 0) {
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 
 foreach ($f in $IncludeFiles) {
+    $repoFile = Join-PackagePath $SourceDir $f
     $dest = Join-Path $staging $f
     New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
-    Copy-Item (Join-Path $SourceDir $f) $dest -Force
+    Copy-Item (Resolve-RepoPath $repoFile) $dest -Force
 }
 
 foreach ($d in $IncludeDirs) {
-    $src = Join-Path $SourceDir $d
-    foreach ($item in (Get-ChildItem -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue)) {
-        $rel = $item.FullName.Substring($src.Length).TrimStart('\', '/')
-        $relWithDir = "$d\$rel"
+    $repoDir = Join-PackagePath $SourceDir $d
+    $prefix = "$repoDir/"
+    foreach ($repoFile in Get-TrackedPackageFilesBelow $repoDir) {
+        $rel = $repoFile.Substring($prefix.Length)
+        $relWithDir = "$d/$rel".Replace('/', '\')
         $skip = $false
         foreach ($ex in $IncludeDirExcludes) {
             if ($relWithDir -eq $ex -or $relWithDir.StartsWith("$ex\")) { $skip = $true; break }
         }
         if ($skip) { continue }
         $dest = Join-Path $staging $relWithDir
-        if ($item.PSIsContainer) {
-            New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        } else {
-            New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
-            Copy-Item -LiteralPath $item.FullName -Destination $dest -Force
-        }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-Item -LiteralPath (Resolve-RepoPath $repoFile) -Destination $dest -Force
     }
 }
 
 foreach ($dep in $StagedDeployments) {
-    $depSrc = Resolve-RepoPath $dep.Source
     $dstRoot = Join-Path $staging $dep.Name
     New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null
     $depExclude = @('.env', 'node_modules', '.generated', '.codex')
-    foreach ($item in (Get-ChildItem -LiteralPath $depSrc -Force)) {
-        if ($depExclude -contains $item.Name) { continue }
-        Copy-Item -LiteralPath $item.FullName -Destination $dstRoot -Recurse -Force
+    $prefix = "$($dep.Source.TrimEnd('/'))/"
+    foreach ($repoFile in Get-TrackedPackageFilesBelow $dep.Source) {
+        $rel = $repoFile.Substring($prefix.Length)
+        if ($depExclude -contains (($rel -split '/')[0])) { continue }
+        $dest = Join-Path $dstRoot ($rel.Replace('/', '\'))
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-Item -LiteralPath (Resolve-RepoPath $repoFile) -Destination $dest -Force
     }
 }
 
@@ -269,6 +352,17 @@ if ($leaks.Count -gt 0) {
     Write-Host 'REFUSING TO PACKAGE: forbidden path(s) reached the staging copy:' -ForegroundColor Red
     $leaks | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
     Write-Host '  These carry live credentials or client data. Do not ship this zip.' -ForegroundColor Yellow
+    Cleanup
+    exit 1
+}
+
+$forbiddenLeafFiles = @(Get-ChildItem $staging -Recurse -File -Force |
+    Where-Object { $_.Name -in @('.env', '.deer-flow-credentials', 'ov.conf', 'ovcli.settings.conf') })
+if ($forbiddenLeafFiles.Count -gt 0) {
+    Write-Host 'REFUSING TO PACKAGE: secret-bearing leaf file reached the staging copy:' -ForegroundColor Red
+    $forbiddenLeafFiles | ForEach-Object {
+        Write-Host "  $($_.FullName.Substring($staging.Length).TrimStart('\', '/'))" -ForegroundColor Red
+    }
     Cleanup
     exit 1
 }

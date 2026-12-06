@@ -353,6 +353,9 @@ try {
         Check 'explicit package version preserves unreleased HEAD provenance' `
             ($embeddedVersion -eq $expectedArtifact) `
             "embedded '$embeddedVersion', expected '$expectedArtifact'"
+        Check 'package preserves tracked directory layout at the bundle root' `
+            ((Test-Path (Join-Path $packageExtract 'nginx\default.conf')) -and
+             (Test-Path (Join-Path $packageExtract 'workflows\archive_collection.yaml')))
     } else {
         Check 'explicit package version preserves unreleased HEAD provenance' $false `
             (Get-Content -LiteralPath $packageLog -Raw)
@@ -369,6 +372,27 @@ try {
     Check 'tagged package refuses dirty packaged inputs' `
         ($dirtyExit -ne 0 -and -not (Test-Path $taggedZip)) `
         (Get-Content -LiteralPath $dirtyLog -Raw)
+
+    & git -C $packageFixture checkout -- deploy/client-bundle/.env.example
+    $ignoredSecret = Join-Path $packageFixture 'deploy\client-bundle\workflows\.env'
+    Set-Content -LiteralPath $ignoredSecret -Value 'PAG_GATE_SHOULD_NOT_SHIP=secret' -Encoding ASCII
+    $ignoredLog = Join-Path $packageProbe 'ignored-nested.log'
+    & pwsh -NoProfile -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
+        -Version $version -OutFile $taggedZip *> $ignoredLog
+    $ignoredExit = $LASTEXITCODE
+    $ignoredExtract = Join-Path $packageProbe 'ignored-bundle'
+    if ($ignoredExit -eq 0 -and (Test-Path $taggedZip)) {
+        Expand-Archive -LiteralPath $taggedZip -DestinationPath $ignoredExtract -Force
+    }
+    $shippedIgnoredEnv = if (Test-Path $ignoredExtract) {
+        @(Get-ChildItem -LiteralPath $ignoredExtract -Recurse -Force -File |
+            Where-Object { $_.Name -eq '.env' })
+    } else {
+        @()
+    }
+    Check 'tagged package excludes ignored nested secrets' `
+        ($ignoredExit -eq 0 -and $shippedIgnoredEnv.Count -eq 0) `
+        (Get-Content -LiteralPath $ignoredLog -Raw)
 } catch {
     Check 'explicit package version preserves unreleased HEAD provenance' $false $_.Exception.Message
 } finally {
