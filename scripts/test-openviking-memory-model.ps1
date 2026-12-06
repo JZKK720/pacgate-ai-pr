@@ -27,15 +27,23 @@ try {
         $src,
         '(?ms)^function Merge-OpenVikingConfig\b.*?^\}'
     )
+    $profileFunction = [regex]::Match(
+        $src,
+        '(?ms)^function Get-ModelProfileEnvValues\b.*?^\}'
+    )
 
     Check 'installer exposes shared OpenViking render helper' $renderFunction.Success
     Check 'installer exposes shared OpenViking merge helper' $mergeFunction.Success
-    if (-not $renderFunction.Success -or -not $mergeFunction.Success) {
-        throw 'OpenViking helper functions are missing'
+    Check 'installer exposes shared model-profile value helper' $profileFunction.Success
+    if (-not $renderFunction.Success -or
+        -not $mergeFunction.Success -or
+        -not $profileFunction.Success) {
+        throw 'OpenViking or model-profile helper functions are missing'
     }
 
     . ([scriptblock]::Create($renderFunction.Value))
     . ([scriptblock]::Create($mergeFunction.Value))
+    . ([scriptblock]::Create($profileFunction.Value))
 
     $compactRaw = Get-OpenVikingDesiredConfig `
         -TemplatePath $template `
@@ -71,8 +79,12 @@ try {
     Check 'merge preserves runtime-owned root API key' `
         ($merged.server.root_api_key -eq 'runtime-owned-root')
 
+    $profileValues = Get-ModelProfileEnvValues `
+        -Profile 'Aipc32' `
+        -Requested $true `
+        -ExistingVlmModel 'custom-vlm:latest'
     Check 'Aipc32 installer profile persists the Qwen4 VLM override' `
-        ($src -match "OPENVIKING_VLM_MODEL\s*=\s*'qwen4:35b-a3b'")
+        ($profileValues['OPENVIKING_VLM_MODEL'] -eq 'qwen4:35b-a3b')
 }
 catch {
     $script:failures++
