@@ -56,11 +56,13 @@ function Get-EntryBounds(
 
 function Convert-CommentedEntry([string[]]$Lines) {
     $result = foreach ($line in $Lines) {
-        if ($line -match '^(?<indent>\s*)#\s*(?<body>-\s+name:\s+.*)$') {
-            "$($Matches.indent)$($Matches.body)"
-        }
-        elseif ($line -match '^(?<indent>\s*)#\s{2,}(?<body>\S.*)$') {
-            "$($Matches.indent)$($Matches.body)"
+        if ($line -match '^(?<indent>\s*)# (?<body>.*)$') {
+            $indent = [string]$Matches.indent
+            $body = [string]$Matches.body
+            if ($body -match '^-\s+name:' -or
+                $body -match '^\s{2,}[A-Za-z_][A-Za-z0-9_-]*:') {
+                "$indent$body"
+            }
         }
         elseif ($line -match '^\s*$') {
             ''

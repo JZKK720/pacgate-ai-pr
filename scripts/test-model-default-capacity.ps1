@@ -34,6 +34,13 @@ if (-not (Test-Path $installer)) {
     exit 2
 }
 
+$PowerShellLauncher = if (Get-Command pwsh -ErrorAction SilentlyContinue) {
+    (Get-Command pwsh -ErrorAction Stop).Source
+} else {
+    (Get-Command powershell.exe -ErrorAction Stop).Source
+}
+$QmPowerShell = $PowerShellLauncher
+
 $script:passed = 0
 $script:failed = 0
 function Check($n, $ok, $d) {
@@ -54,7 +61,7 @@ Check 'capacity script records Inkling Mini 19 GB' `
     ((Get-Content $capacityGate -Raw) -match "'inkling-2-mini:26b-a5b'\s*=\s*19(\.0)?")
 
 try {
-    & (Get-Command pwsh -ErrorAction SilentlyContinue).Source `
+    & $PowerShellLauncher `
         -NoProfile -File $profileRenderer `
         -Profile Aipc32 `
         -SourceConfig 'deploy/client-bundle/deer-flow-config.yaml' `
@@ -80,7 +87,7 @@ try {
             '-ReservedSystemRamGB', '8'
         )
         if ($case.AllowMixed) { $capacityArgs += '-AllowMixedResidency' }
-        $capacityOutput = & (Get-Command pwsh -ErrorAction SilentlyContinue).Source `
+        $capacityOutput = & $PowerShellLauncher `
             @capacityArgs 2>&1 | Out-String
         Check $case.Name `
             ($capacityOutput -match ("models\[0\].*" + [regex]::Escape($case.Verdict))) `
@@ -101,7 +108,7 @@ $bundleDir = (Resolve-Path 'deploy/client-bundle').Path.Replace("'", "''")
 $aipcProfilePath = Join-Path (Resolve-Path 'deploy/client-bundle') 'deer-flow-config.aipc-32g.yaml'
 $aipcProfileCreated = $false
 if (-not (Test-Path $aipcProfilePath)) {
-    & (Get-Command pwsh -ErrorAction SilentlyContinue).Source `
+    & $PowerShellLauncher `
         -NoProfile -File (Join-Path $bundleDir 'render-model-profile.ps1') `
         -Profile Aipc32 `
         -SourceConfig (Join-Path $bundleDir 'deer-flow-config.yaml') `
@@ -113,8 +120,6 @@ foreach ($n in @('Get-ClientBundleRepoRoot', 'Get-DiscreteVramGiB', 'Get-TotalPh
     if (-not $m.Success) { Check "function $n is present in install.ps1" $false 'cannot load the shipped function'; continue }
     . ([scriptblock]::Create($m.Value.Replace('$PSScriptRoot', "'$bundleDir'")))
 }
-
-$QmPowerShell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
 
 $driveRootBundle = Join-Path 'C:\' ("pacgate-capacity-{0}" -f [guid]::NewGuid().ToString('N'))
 try {
@@ -181,8 +186,14 @@ Confirm-ModelCapacityGate
 exit 0
 "@
         Set-Content -LiteralPath $scratch -Value $body -Encoding UTF8
-        $out = & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $scratch 2>&1 | Out-String
-        $exit = $LASTEXITCODE
+        $previousErrorActionPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $scratch 2>&1 | Out-String
+            $exit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
         Check $s.N ($exit -eq $s.Expect -and $out -match [regex]::Escape($s.Want)) `
             "expected exit $($s.Expect) and '$($s.Want)'; got exit $exit. output: $(($out -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' | ')"
     }
@@ -242,7 +253,7 @@ try {
     }
     Copy-Item 'deploy/client-bundle/openviking/ov.conf.template' `
         (Join-Path $bundleRoot 'openviking/ov.conf.template') -Force
-    $bundleCapacity = & pwsh -NoProfile -File `
+    $bundleCapacity = & $PowerShellLauncher -NoProfile -File `
         (Join-Path $bundleScripts 'test-aipc-capacity-fit.ps1') `
         -VramGB 16 -Strict -Report 2>&1 | Out-String
     Check 'packaged capacity gate parses models[0] from extracted bundle layout' `

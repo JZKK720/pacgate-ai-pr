@@ -95,7 +95,15 @@ try {
             ($modelCase.Block -match '(?m)^\s+stream_chunk_timeout:\s*600\s*$')
         Check "$($modelCase.Name) keeps 8192-token chat budget" `
             ($modelCase.Block -match '(?m)^\s+max_tokens:\s*8192\s*$')
+        Check "$($modelCase.Name) preserves YAML child indentation" `
+            ($modelCase.Block -match '(?m)^ {4}display_name:' -and
+             $modelCase.Block -match '(?m)^ {4}model:' -and
+             $modelCase.Block -match '(?m)^ {4}when_thinking_disabled:' -and
+             $modelCase.Block -match '(?m)^ {6}reasoning_effort:\s*none\s*$' -and
+             $modelCase.Block -notmatch '(?m)^(display_name|model|when_thinking_disabled|reasoning_effort):')
     }
+    Check 'rendered profile keeps commented prose as comments' `
+        ($modelsBlock -notmatch '(?m)^\s+ollama pull ')
 
     $cloud = @($rows | Where-Object { $_.Tag -match '(:|-)cloud$' } | ForEach-Object { $_.Tag })
     Check 'cloud roster retains Inkling, MiniMax, DeepSeek order' `
