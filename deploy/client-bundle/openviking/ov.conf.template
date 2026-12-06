@@ -32,7 +32,11 @@
     "api_base": "http://host.docker.internal:11434",
     "api_key": "ollama",
     "max_tokens": 8192,
-    "temperature": 0.1
+    "temperature": 0.1,
+    "reasoning_effort": "none",
+    "extra_request_body": {
+      "format": "json"
+    }
   },
   "memory": {
     "extraction_output_format": "json"
