@@ -337,7 +337,8 @@ try {
     $expectedArtifact = "$version-git-$fixtureHead"
     $releaseLookingZip = Join-Path $packageProbe "pacgate-client-bundle-v$version.zip"
     $releaseLookingLog = Join-Path $packageProbe 'release-looking.log'
-    & pwsh -NoProfile -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass `
+        -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
         -Version $version -OutFile $releaseLookingZip *> $releaseLookingLog
     $releaseLookingExit = $LASTEXITCODE
     Check 'unreleased package refuses a release-looking output filename' `
@@ -371,7 +372,8 @@ try {
         '# tagged-dirty package regression probe'
     $taggedZip = Join-Path $packageProbe "pacgate-client-bundle-v$version.zip"
     $dirtyLog = Join-Path $packageProbe 'tagged-dirty.log'
-    & pwsh -NoProfile -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass `
+        -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
         -Version $version -OutFile $taggedZip *> $dirtyLog
     $dirtyExit = $LASTEXITCODE
     Check 'tagged package refuses dirty packaged inputs' `
@@ -382,7 +384,8 @@ try {
     $ignoredSecret = Join-Path $packageFixture 'deploy\client-bundle\workflows\.env'
     Set-Content -LiteralPath $ignoredSecret -Value 'PAG_GATE_SHOULD_NOT_SHIP=secret' -Encoding ASCII
     $ignoredLog = Join-Path $packageProbe 'ignored-nested.log'
-    & pwsh -NoProfile -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass `
+        -File (Join-Path $packageFixture 'scripts\package-bundle.ps1') `
         -Version $version -OutFile $taggedZip *> $ignoredLog
     $ignoredExit = $LASTEXITCODE
     $ignoredExtract = Join-Path $packageProbe 'ignored-bundle'
