@@ -888,13 +888,11 @@ async fn transition_status_in_transaction(
     raw_error_message: Option<&str>,
 ) -> Result<(), RunStoreError> {
     transition_run_status(current.status, to)?;
-    if let Some(code) = error_code {
-        validate_error_code(code)?;
-    }
+    let safe_error_code = normalize_public_error_code(error_code, to);
     // Raw provider/stack/request/prompt text is intentionally never inspected
     // or persisted. The public record is selected from an allowlist only.
     let _ = raw_error_message;
-    let safe_error_message = public_error_message(error_code, to);
+    let safe_error_message = public_error_message(safe_error_code, to);
 
     let updated = sqlx::query(
         "UPDATE agent_runs
@@ -921,7 +919,7 @@ async fn transition_status_in_transaction(
     )
     .bind(current.run_id)
     .bind(to.as_str())
-    .bind(error_code)
+    .bind(safe_error_code)
     .bind(safe_error_message)
     .bind(current.status.as_str())
     .bind(current.tenant_id.0)
@@ -1136,9 +1134,11 @@ fn row_to_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, RunStoreError> {
         .try_get("status")
         .map_err(|e| RunStoreError::InvalidData(e.to_string()))?;
     let status = RunStatus::parse(&status)?;
-    let error_code: Option<String> = row
+    let stored_error_code: Option<String> = row
         .try_get("error_code")
         .map_err(|e| RunStoreError::InvalidData(e.to_string()))?;
+    let error_code =
+        normalize_public_error_code(stored_error_code.as_deref(), status).map(str::to_string);
     let public_error_message =
         public_error_message(error_code.as_deref(), status).map(str::to_string);
     Ok(RunRecord {
@@ -1377,17 +1377,24 @@ fn validate_safe_text(label: &str, value: &str, max_bytes: usize) -> Result<(), 
     Ok(())
 }
 
-fn validate_error_code(code: &str) -> Result<(), RunStoreError> {
-    validate_safe_text("error_code", code, 128)?;
-    if !code
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || "_-.:".contains(character))
-    {
-        return Err(RunStoreError::InvalidInput(
-            "error_code must be a machine-readable identifier".into(),
-        ));
+fn normalize_public_error_code(
+    error_code: Option<&str>,
+    status: RunStatus,
+) -> Option<&'static str> {
+    match status {
+        RunStatus::Cancelled => Some("cancelled"),
+        RunStatus::InterruptedUnknown => Some("interrupted_unknown"),
+        RunStatus::Failed => Some(match error_code {
+            Some("model_error") => "model_error",
+            Some("tool_error") => "tool_error",
+            Some("journal_unavailable") => "journal_unavailable",
+            Some("lease_lost") => "lease_lost",
+            Some("run_timeout") => "run_timeout",
+            Some("internal_error") => "internal_error",
+            _ => "internal_error",
+        }),
+        _ => None,
     }
-    Ok(())
 }
 
 fn public_error_message(error_code: Option<&str>, status: RunStatus) -> Option<&'static str> {
@@ -1397,15 +1404,11 @@ fn public_error_message(error_code: Option<&str>, status: RunStatus) -> Option<&
             Some("The run was interrupted; the outcome of in-flight work could not be determined.")
         }
         RunStatus::Failed => Some(match error_code {
-            Some("provider_error" | "provider_request_failed") => {
-                "The model provider could not complete the run."
-            }
-            Some("tool_error" | "tool_dispatch_failed") => "A tool could not complete the run.",
-            Some("journal_error" | "event_persistence_failed") => {
-                "The run could not persist required execution state."
-            }
+            Some("model_error") => "The model provider could not complete the run.",
+            Some("tool_error") => "A tool could not complete the run.",
+            Some("journal_unavailable") => "The run could not persist required execution state.",
             Some("lease_lost") => "The run worker no longer owns the execution lease.",
-            Some("validation_error") => "The run input could not be processed.",
+            Some("run_timeout") => "The run exceeded its allowed execution time.",
             _ => "The run failed.",
         }),
         _ => None,

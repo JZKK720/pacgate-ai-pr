@@ -187,23 +187,39 @@ CREATE INDEX IF NOT EXISTS idx_agent_run_artifacts_run
 -- Public run errors are categorical. This also upgrades any row created by the
 -- first Task 3 implementation, which accepted arbitrary provider/operator text.
 UPDATE agent_runs
-   SET error_message = CASE
+   SET error_code = CASE
+       WHEN status = 'cancelled' THEN 'cancelled'
+       WHEN status = 'interrupted_unknown' THEN 'interrupted_unknown'
+       WHEN status = 'failed' AND error_code IN (
+           'model_error',
+           'tool_error',
+           'journal_unavailable',
+           'lease_lost',
+           'run_timeout',
+           'internal_error'
+       ) THEN error_code
+       WHEN status = 'failed' THEN 'internal_error'
+       ELSE NULL
+   END,
+   error_message = CASE
        WHEN status = 'cancelled'
            THEN 'The run was cancelled.'
        WHEN status = 'interrupted_unknown'
            THEN 'The run was interrupted; the outcome of in-flight work could not be determined.'
-       WHEN status = 'failed' AND error_code IN ('provider_error', 'provider_request_failed')
+       WHEN status = 'failed' AND error_code = 'model_error'
            THEN 'The model provider could not complete the run.'
-       WHEN status = 'failed' AND error_code IN ('tool_error', 'tool_dispatch_failed')
+       WHEN status = 'failed' AND error_code = 'tool_error'
            THEN 'A tool could not complete the run.'
-       WHEN status = 'failed' AND error_code IN ('journal_error', 'event_persistence_failed')
+       WHEN status = 'failed' AND error_code = 'journal_unavailable'
            THEN 'The run could not persist required execution state.'
        WHEN status = 'failed' AND error_code = 'lease_lost'
            THEN 'The run worker no longer owns the execution lease.'
-       WHEN status = 'failed' AND error_code = 'validation_error'
-           THEN 'The run input could not be processed.'
+       WHEN status = 'failed' AND error_code = 'run_timeout'
+           THEN 'The run exceeded its allowed execution time.'
        WHEN status = 'failed'
            THEN 'The run failed.'
        ELSE NULL
    END
- WHERE error_message IS NOT NULL;
+ WHERE error_code IS NOT NULL
+    OR error_message IS NOT NULL
+    OR status IN ('cancelled', 'interrupted_unknown', 'failed');

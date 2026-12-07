@@ -1548,7 +1548,7 @@ async fn run_error_messages_are_fail_closed_in_storage_and_serialization() {
             run_id,
             &scope,
             pacgate_api::RunStatus::Failed,
-            Some("provider_error"),
+            Some("model_error"),
             Some(
                 "Bearer top-secret-token\n\
                  stack trace: at provider::request\n\
@@ -1560,7 +1560,7 @@ async fn run_error_messages_are_fail_closed_in_storage_and_serialization() {
         .expect("record public failure");
 
     assert_eq!(failed.status, pacgate_api::RunStatus::Failed);
-    assert_eq!(failed.error_code.as_deref(), Some("provider_error"));
+    assert_eq!(failed.error_code.as_deref(), Some("model_error"));
     assert!(failed.error_message.as_deref().is_some());
     let serialized = serde_json::to_string(&failed).expect("serialize public run");
     for forbidden in [
@@ -1596,6 +1596,105 @@ async fn run_error_messages_are_fail_closed_in_storage_and_serialization() {
             "database persisted raw error text: {forbidden}"
         );
     }
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_unknown_error_code_is_normalized_before_storage_and_serialization() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-error-code",
+            "error-code-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    fixture
+        .store
+        .transition_status(run_id, &scope, pacgate_api::RunStatus::Running, None, None)
+        .await
+        .expect("queue to running");
+    let failed = fixture
+        .store
+        .transition_status(
+            run_id,
+            &scope,
+            pacgate_api::RunStatus::Failed,
+            Some("sk-live-secret"),
+            Some("must not survive either"),
+        )
+        .await
+        .expect("unknown code must collapse, not reject the transition");
+
+    assert_eq!(failed.error_code.as_deref(), Some("internal_error"));
+    assert_eq!(failed.error_message.as_deref(), Some("The run failed."));
+    let serialized = serde_json::to_string(&failed).expect("serialize normalized run");
+    assert!(!serialized.contains("sk-live-secret"));
+    let persisted: Option<String> =
+        sqlx::query_scalar("SELECT error_code FROM agent_runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("load normalized error code");
+    assert_eq!(persisted.as_deref(), Some("internal_error"));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_direct_legacy_secret_error_code_is_normalized_on_read() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-legacy-error-code",
+            "legacy-error-code-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET status = 'failed',
+             error_code = 'sk-direct-database-secret',
+             error_message = 'legacy unsafe message',
+             finished_at = NOW()
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert legacy direct DB value");
+
+    let record = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("read legacy direct DB row");
+    assert_eq!(record.error_code.as_deref(), Some("internal_error"));
+    assert_eq!(record.error_message.as_deref(), Some("The run failed."));
+    let serialized = serde_json::to_string(&record).expect("serialize legacy direct DB row");
+    assert!(!serialized.contains("sk-direct-database-secret"));
+    assert!(!serialized.contains("legacy unsafe message"));
 
     cleanup_fixture(&fixture).await;
 }
