@@ -293,6 +293,9 @@ fn map_store_error(error: RunStoreError) -> ApiError {
             ApiError::conflict("the run cannot make the requested state transition")
         }
         RunStoreError::LeaseLost => ApiError::conflict("the run worker lease is no longer current"),
+        RunStoreError::CancellationRequested | RunStoreError::Inactive(_) => {
+            ApiError::conflict("the run is no longer active")
+        }
         RunStoreError::InvalidData(_) => ApiError::internal("run store data is inconsistent"),
         RunStoreError::Database(error) => {
             tracing::error!(%error, "run store database operation failed");

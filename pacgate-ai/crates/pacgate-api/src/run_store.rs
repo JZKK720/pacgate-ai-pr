@@ -1,3 +1,4 @@
+use chrono::Utc;
 use std::time::Duration;
 
 use pacgate_core::{MatterId, TenantId, UserId};
@@ -37,6 +38,10 @@ pub enum RunStoreError {
     Transition(#[from] RunTransitionError),
     #[error("run lease is no longer owned by this worker")]
     LeaseLost,
+    #[error("run cancellation was requested before durable event append")]
+    CancellationRequested,
+    #[error("run is not active for durable event append: {0}")]
+    Inactive(String),
     #[error("invalid stored run data: {0}")]
     InvalidData(String),
     #[error("run store database error: {0}")]
@@ -427,9 +432,37 @@ impl RunStore {
             .ok_or_else(|| RunStoreError::InvalidData("single event batch returned no row".into()))
     }
 
+    pub async fn append_owned(
+        &self,
+        event: RunEventDraft,
+        worker_id: &str,
+    ) -> Result<StoredRunEvent, RunStoreError> {
+        let mut stored = self.append_batch_owned(vec![event], worker_id).await?;
+        stored
+            .pop()
+            .ok_or_else(|| RunStoreError::InvalidData("single event batch returned no row".into()))
+    }
+
     pub async fn append_batch(
         &self,
         events: Vec<RunEventDraft>,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        self.append_batch_inner(events, None).await
+    }
+
+    pub async fn append_batch_owned(
+        &self,
+        events: Vec<RunEventDraft>,
+        worker_id: &str,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        validate_safe_text("worker_id", worker_id, 256)?;
+        self.append_batch_inner(events, Some(worker_id)).await
+    }
+
+    async fn append_batch_inner(
+        &self,
+        events: Vec<RunEventDraft>,
+        worker_id: Option<&str>,
     ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
         if events.is_empty() {
             return Ok(Vec::new());
@@ -447,6 +480,11 @@ impl RunStore {
         }
 
         let mut transaction = self.pool.begin().await?;
+        if let Some(worker_id) = worker_id {
+            let current =
+                fetch_scoped_run_for_update(&mut transaction, first.run_id, &first.scope).await?;
+            ensure_owned_event_append(&current, worker_id)?;
+        }
         let mut stored = Vec::with_capacity(events.len());
         for event in events {
             match append_in_transaction(&mut transaction, event).await {
@@ -467,6 +505,7 @@ impl RunStore {
         let current =
             fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
 
+        let queued_cancelled = current.status == RunStatus::Queued;
         if !current.status.is_terminal() && current.status != RunStatus::Cancelling {
             let target = if current.status == RunStatus::Running {
                 RunStatus::Cancelling
@@ -492,6 +531,9 @@ impl RunStore {
         .await?;
 
         let record = fetch_scoped_run(&mut transaction, input.run_id, &input.scope).await?;
+        if queued_cancelled && record.status == RunStatus::Cancelled {
+            append_in_transaction(&mut transaction, terminal_event(&record)).await?;
+        }
         transaction.commit().await?;
         Ok(record)
     }
@@ -577,9 +619,7 @@ impl RunStore {
 
         let mut transaction = self.pool.begin().await?;
         let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
-        if current.lease_owner.as_deref() != Some(lease_owner) {
-            return Err(RunStoreError::LeaseLost);
-        }
+        ensure_owned_lease(&current, lease_owner)?;
 
         // A cancellation arriving after the worker's last poll but before the
         // terminal row lock is still a safe-boundary cancellation. Do not let
@@ -625,34 +665,7 @@ impl RunStore {
         )
         .await?;
         let terminal = fetch_scoped_run(&mut transaction, run_id, scope).await?;
-        let payload = serde_json::json!({
-            "runId": terminal.run_id,
-            "threadId": terminal.thread_id,
-            "status": terminal.status.as_str(),
-            "code": terminal.error_code,
-            "message": terminal.error_message,
-        });
-        append_in_transaction(
-            &mut transaction,
-            RunEventDraft {
-                run_id,
-                scope: scope.clone(),
-                kind: if terminal_status == RunStatus::Completed {
-                    "RUN_FINISHED".to_string()
-                } else {
-                    "RUN_ERROR".to_string()
-                },
-                payload,
-                engine_event_id: Some(format!(
-                    "run:{run_id}:terminal:{}",
-                    terminal.status.as_str()
-                )),
-                operation_id: None,
-                event_source: RunEventSource::RunPlane,
-                redaction_class: RunEventRedaction::Safe,
-            },
-        )
-        .await?;
+        append_in_transaction(&mut transaction, terminal_event(&terminal)).await?;
 
         let released = sqlx::query(
             "UPDATE agent_runs
@@ -1285,6 +1298,54 @@ async fn append_in_transaction(
     row_to_event(inserted)
 }
 
+fn ensure_owned_lease(current: &RunRecord, worker_id: &str) -> Result<(), RunStoreError> {
+    if current.lease_owner.as_deref() != Some(worker_id)
+        || current
+            .lease_expires_at
+            .map(|expires_at| expires_at <= Utc::now())
+            .unwrap_or(true)
+    {
+        return Err(RunStoreError::LeaseLost);
+    }
+    Ok(())
+}
+
+fn ensure_owned_event_append(current: &RunRecord, worker_id: &str) -> Result<(), RunStoreError> {
+    ensure_owned_lease(current, worker_id)?;
+    match current.status {
+        RunStatus::Running => Ok(()),
+        RunStatus::Cancelling | RunStatus::Cancelled => Err(RunStoreError::CancellationRequested),
+        status => Err(RunStoreError::Inactive(status.as_str().to_string())),
+    }
+}
+
+fn terminal_event(run: &RunRecord) -> RunEventDraft {
+    RunEventDraft {
+        run_id: run.run_id,
+        scope: run.scope(),
+        kind: if run.status == RunStatus::Completed {
+            "RUN_FINISHED".to_string()
+        } else {
+            "RUN_ERROR".to_string()
+        },
+        payload: serde_json::json!({
+            "runId": run.run_id,
+            "threadId": run.thread_id,
+            "status": run.status.as_str(),
+            "code": run.error_code,
+            "message": run.error_message,
+        }),
+        engine_event_id: Some(format!(
+            "run:{}:terminal:{}",
+            run.run_id,
+            run.status.as_str()
+        )),
+        operation_id: None,
+        event_source: RunEventSource::RunPlane,
+        redaction_class: RunEventRedaction::Safe,
+    }
+}
+
 fn audit_event(
     run_id: Uuid,
     scope: &RunScope,
@@ -1592,7 +1653,7 @@ fn normalize_public_error_code(
 
 fn public_error_message(error_code: Option<&str>, status: RunStatus) -> Option<&'static str> {
     match status {
-        RunStatus::Cancelled => Some("The run was cancelled."),
+        RunStatus::Cancelled => Some("Run cancelled."),
         RunStatus::InterruptedUnknown => {
             Some("The run was interrupted; the outcome of in-flight work could not be determined.")
         }

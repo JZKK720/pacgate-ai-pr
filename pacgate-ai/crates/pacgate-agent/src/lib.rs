@@ -1423,6 +1423,12 @@ impl AgentLoop {
             for tc in &tool_calls {
                 Self::ensure_run_active(control).await?;
                 Self::append_tool_dispatch_events(control, &round_id, tc).await?;
+                // The owned durable sink can reject cancellation or a lease
+                // takeover that arrives after the first check but before the
+                // atomic START+ARGS batch. Re-read the boundary immediately
+                // before side-effect dispatch so a rejected/stale run never
+                // proceeds merely because the pre-append check was current.
+                Self::ensure_run_active(control).await?;
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolStart {
                         name: tc.tool_name.clone(),

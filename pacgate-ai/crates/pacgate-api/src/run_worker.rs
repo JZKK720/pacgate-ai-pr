@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use pacgate_agent::{
@@ -8,6 +14,10 @@ use pacgate_core::{AgentMessage, MessageId, PacgateError};
 use pacgate_llm::LlmRouter;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::{
+    sync::watch,
+    task::{JoinError, JoinHandle},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -19,6 +29,48 @@ use crate::{
 
 pub const DEFAULT_RUN_WORKER_POLL_MS: u64 = 250;
 pub const DEFAULT_RUN_WORKER_LEASE_TTL: Duration = Duration::from_secs(30);
+
+struct AbortOnDrop<T> {
+    handle: JoinHandle<T>,
+}
+
+impl<T: Send + 'static> AbortOnDrop<T> {
+    fn spawn(future: impl Future<Output = T> + Send + 'static) -> Self {
+        Self {
+            handle: tokio::spawn(future),
+        }
+    }
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.handle).poll(context)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+enum WorkerStepOutcome {
+    Execution(anyhow::Result<()>),
+    Shutdown,
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PacgateRunInput {
@@ -167,11 +219,11 @@ pub enum RunExecutionOutcome {
 pub trait RunWorkerExecutor: Send + Sync {
     async fn execute(
         &self,
-        router: &Arc<LlmRouter>,
-        input: &PacgateRunInput,
-        context: &AgentRunContext,
-        sink: &dyn AgentEventSink,
-        cancellation: &dyn RunCancellation,
+        router: Arc<LlmRouter>,
+        input: PacgateRunInput,
+        context: AgentRunContext,
+        sink: Arc<dyn AgentEventSink>,
+        cancellation: Arc<dyn RunCancellation>,
     ) -> RunExecutionOutcome;
 }
 
@@ -183,22 +235,22 @@ struct AgentLoopRunWorkerExecutor {
 impl RunWorkerExecutor for AgentLoopRunWorkerExecutor {
     async fn execute(
         &self,
-        router: &Arc<LlmRouter>,
-        input: &PacgateRunInput,
-        context: &AgentRunContext,
-        sink: &dyn AgentEventSink,
-        cancellation: &dyn RunCancellation,
+        router: Arc<LlmRouter>,
+        input: PacgateRunInput,
+        context: AgentRunContext,
+        sink: Arc<dyn AgentEventSink>,
+        cancellation: Arc<dyn RunCancellation>,
     ) -> RunExecutionOutcome {
         match self
             .agent_loop
             .run_with_router_and_control(
-                router,
+                &router,
                 input.history.clone(),
                 &input.user_message,
                 input.persona_prompt.as_deref(),
-                context,
-                sink,
-                cancellation,
+                &context,
+                sink.as_ref(),
+                cancellation.as_ref(),
             )
             .await
         {
@@ -314,20 +366,95 @@ impl RunWorker {
     }
 
     pub async fn run(&self) {
+        let (_keepalive, shutdown) = watch::channel(false);
+        if let Err(error) = self.run_until_shutdown(shutdown).await {
+            tracing::error!(
+                worker_id = %self.worker_id,
+                %error,
+                "Pacgate durable run worker stopped with a fatal error"
+            );
+        }
+    }
+
+    pub async fn run_until_shutdown(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
         loop {
-            match self.run_once().await {
-                Ok(true) => continue,
-                Ok(false) => {}
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+
+            let claim = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+                result = self.claim_next() => result,
+            };
+            let run = match claim {
+                Ok(Some(run)) => run,
+                Ok(None) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+                        _ = tokio::time::sleep(self.poll_interval) => {}
+                    }
+                    continue;
+                }
                 Err(error) => {
                     tracing::error!(
                         worker_id = %self.worker_id,
                         %error,
-                        "Pacgate durable run worker step failed"
+                        "Pacgate durable run worker claim failed"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+                        _ = tokio::time::sleep(self.poll_interval) => {}
+                    }
+                    continue;
+                }
+            };
+
+            let outcome = {
+                let execution = self.execute_claimed(run.clone());
+                tokio::pin!(execution);
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown) => WorkerStepOutcome::Shutdown,
+                    result = &mut execution => WorkerStepOutcome::Execution(result),
+                }
+            };
+            match outcome {
+                WorkerStepOutcome::Shutdown => {
+                    return self.release_on_shutdown(&run).await;
+                }
+                WorkerStepOutcome::Execution(Ok(())) => {}
+                WorkerStepOutcome::Execution(Err(error)) => {
+                    tracing::error!(
+                        worker_id = %self.worker_id,
+                        run_id = %run.run_id,
+                        %error,
+                        "Pacgate durable run execution failed"
                     );
                 }
             }
-            tokio::time::sleep(self.poll_interval).await;
         }
+    }
+
+    async fn release_on_shutdown(&self, run: &RunRecord) -> anyhow::Result<()> {
+        let released = self
+            .state
+            .run_store
+            .release_lease(run.run_id, &run.scope(), &self.worker_id)
+            .await?;
+        if released {
+            tracing::info!(
+                worker_id = %self.worker_id,
+                run_id = %run.run_id,
+                "released Pacgate durable run lease during controlled shutdown"
+            );
+        }
+        Ok(())
     }
 
     async fn execute_claimed(&self, run: RunRecord) -> anyhow::Result<()> {
@@ -342,7 +469,26 @@ impl RunWorker {
             ));
         }
 
-        self.state.run_store.append(run_started_event(&run)).await?;
+        if run.status.is_cancellation_requested() {
+            self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
+                .await?;
+            return Ok(());
+        }
+
+        match self
+            .state
+            .run_store
+            .append_owned(run_started_event(&run), &self.worker_id)
+            .await
+        {
+            Ok(_) => {}
+            Err(crate::RunStoreError::CancellationRequested) => {
+                self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
+                    .await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
 
         let prior_events = self
             .state
@@ -357,12 +503,6 @@ impl RunWorker {
                 None,
             )
             .await?;
-            return Ok(());
-        }
-
-        if run.status.is_cancellation_requested() {
-            self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
-                .await?;
             return Ok(());
         }
 
@@ -386,15 +526,19 @@ impl RunWorker {
             run_id: run.run_id,
             matter_id: run.matter_id.clone(),
         };
-        let sink = RunEventSink {
-            run_id: run.run_id,
-            store: self.state.run_store.clone(),
-        };
-        let cancellation =
-            RunStoreCancellation::new(self.state.run_store.clone(), &run, self.worker_id.clone());
+        let sink: Arc<dyn AgentEventSink> = Arc::new(RunEventSink::owned(
+            run.run_id,
+            self.state.run_store.clone(),
+            self.worker_id.clone(),
+        ));
+        let cancellation: Arc<dyn RunCancellation> = Arc::new(RunStoreCancellation::new(
+            self.state.run_store.clone(),
+            &run,
+            self.worker_id.clone(),
+        ));
 
         let outcome = self
-            .execute_with_heartbeat(&run, &router, &input, &context, &sink, &cancellation)
+            .execute_with_heartbeat(&run, router, input, context, sink, cancellation)
             .await?;
 
         match outcome {
@@ -423,8 +567,7 @@ impl RunWorker {
                     ));
                 }
                 if current.status.is_cancellation_requested() {
-                    self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
-                        .await?;
+                    self.finalize_cancellation(&run).await?;
                     return Ok(());
                 }
 
@@ -458,8 +601,7 @@ impl RunWorker {
                     ));
                 }
                 if current.status.is_cancellation_requested() {
-                    self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
-                        .await?;
+                    self.finalize_cancellation(&run).await?;
                 } else {
                     self.fail_with(&run, error_code(&error), &error.to_string())
                         .await?;
@@ -472,43 +614,95 @@ impl RunWorker {
     async fn execute_with_heartbeat(
         &self,
         run: &RunRecord,
-        router: &Arc<LlmRouter>,
-        input: &PacgateRunInput,
-        context: &AgentRunContext,
-        sink: &dyn AgentEventSink,
-        cancellation: &dyn RunCancellation,
+        router: Arc<LlmRouter>,
+        input: PacgateRunInput,
+        context: AgentRunContext,
+        sink: Arc<dyn AgentEventSink>,
+        cancellation: Arc<dyn RunCancellation>,
     ) -> anyhow::Result<RunExecutionOutcome> {
         let interval = (self.lease_ttl / 3).max(Duration::from_millis(100));
-        let (lease_tx, mut lease_rx) = tokio::sync::oneshot::channel::<()>();
-        let heartbeat = {
+        let mut heartbeat = {
             let store = self.state.run_store.clone();
             let run_id = run.run_id;
             let scope = run.scope();
             let worker_id = self.worker_id.clone();
             let lease_ttl = self.lease_ttl;
-            tokio::spawn(async move {
+            AbortOnDrop::spawn(async move {
                 loop {
                     tokio::time::sleep(interval).await;
-                    match store.heartbeat(run_id, &scope, &worker_id, lease_ttl).await {
-                        Ok(true) => {}
-                        Ok(false) | Err(_) => {
-                            let _ = lease_tx.send(());
-                            return;
-                        }
+                    if !store
+                        .heartbeat(run_id, &scope, &worker_id, lease_ttl)
+                        .await?
+                    {
+                        return Err(anyhow::anyhow!("run lease is no longer current"));
                     }
                 }
             })
         };
+        let executor = self.executor.clone();
+        let mut execution = AbortOnDrop::spawn(async move {
+            executor
+                .execute(router, input, context, sink, cancellation)
+                .await
+        });
 
-        let execution = tokio::select! {
-            outcome = self.executor.execute(router, input, context, sink, cancellation) => Some(outcome),
-            _ = &mut lease_rx => None,
+        tokio::select! {
+            result = &mut execution => result.map_err(|error| {
+                anyhow::anyhow!("Pacgate run executor task failed: {error}")
+            }),
+            result = &mut heartbeat => match result {
+                Ok(Ok(())) => Err(anyhow::anyhow!(
+                    "Pacgate run heartbeat stopped unexpectedly"
+                )),
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(anyhow::anyhow!(
+                    "Pacgate run heartbeat task failed: {error}"
+                )),
+            }
+        }
+    }
+
+    async fn finalize_cancellation(&self, run: &RunRecord) -> anyhow::Result<()> {
+        let terminal_status = if self.has_unresolved_mutating_start(run).await? {
+            RunStatus::InterruptedUnknown
+        } else {
+            RunStatus::Cancelled
         };
-        heartbeat.abort();
+        self.finalize(run, terminal_status, Some(terminal_status.as_str()), None)
+            .await?;
+        Ok(())
+    }
 
-        execution.ok_or_else(|| {
-            anyhow::anyhow!("run lease was lost while the Pacgate executor was active")
-        })
+    async fn has_unresolved_mutating_start(&self, run: &RunRecord) -> anyhow::Result<bool> {
+        let starts = self
+            .state
+            .run_store
+            .list_recovery_tool_starts(run.run_id, &run.scope())
+            .await?;
+        for start in starts {
+            let mutating = start
+                .payload
+                .get("toolCallName")
+                .and_then(Value::as_str)
+                .map(is_mutating_tool)
+                .unwrap_or(true);
+            if !mutating {
+                continue;
+            }
+            let Some(operation_id) = start.operation_id.as_deref() else {
+                return Ok(true);
+            };
+            if self
+                .state
+                .run_store
+                .committed_operation_result(run.run_id, &run.scope(), operation_id)
+                .await?
+                .is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn fail_with(

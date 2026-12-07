@@ -165,6 +165,25 @@ impl RunEventDraft {
 pub struct RunEventSink {
     pub run_id: Uuid,
     pub store: Arc<RunStore>,
+    lease_owner: Option<String>,
+}
+
+impl RunEventSink {
+    pub fn new(run_id: Uuid, store: Arc<RunStore>) -> Self {
+        Self {
+            run_id,
+            store,
+            lease_owner: None,
+        }
+    }
+
+    pub fn owned(run_id: Uuid, store: Arc<RunStore>, lease_owner: impl Into<String>) -> Self {
+        Self {
+            run_id,
+            store,
+            lease_owner: Some(lease_owner.into()),
+        }
+    }
 }
 
 #[async_trait]
@@ -207,10 +226,12 @@ impl AgentEventSink for RunEventSink {
             );
         }
 
-        self.store
-            .append_batch(drafts)
-            .await
-            .map_err(|_| durable_sink_error())?;
+        let append = if let Some(lease_owner) = self.lease_owner.as_deref() {
+            self.store.append_batch_owned(drafts, lease_owner).await
+        } else {
+            self.store.append_batch(drafts).await
+        };
+        append.map_err(durable_sink_store_error)?;
 
         Ok(())
     }
@@ -246,6 +267,21 @@ fn required_field<'a>(value: Option<&'a str>, label: &str) -> Result<&'a str> {
 
 fn durable_sink_error() -> PacgateError {
     PacgateError::StorageError("failed to persist required durable run event".to_string())
+}
+
+fn durable_sink_store_error(error: crate::RunStoreError) -> PacgateError {
+    match error {
+        crate::RunStoreError::LeaseLost => PacgateError::StorageError(
+            "durable event append rejected because the run lease was lost".to_string(),
+        ),
+        crate::RunStoreError::CancellationRequested => PacgateError::StorageError(
+            "durable event append rejected because cancellation was requested".to_string(),
+        ),
+        crate::RunStoreError::Inactive(status) => PacgateError::StorageError(format!(
+            "durable event append rejected because run status is {status}"
+        )),
+        _ => durable_sink_error(),
+    }
 }
 
 #[cfg(test)]
