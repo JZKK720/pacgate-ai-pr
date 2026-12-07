@@ -44,6 +44,8 @@ pub enum RunStoreError {
     NotFound,
     #[error("client run key conflicts with an existing run")]
     ClientRunKeyConflict,
+    #[error("client action id conflicts with an existing action")]
+    ClientActionIdConflict,
     #[error("invalid run input: {0}")]
     InvalidInput(String),
     #[error("run state transition failed: {0}")]
@@ -66,8 +68,17 @@ impl RunStoreError {
     }
 
     pub const fn is_conflict(&self) -> bool {
-        matches!(self, Self::ClientRunKeyConflict)
+        matches!(
+            self,
+            Self::ClientRunKeyConflict | Self::ClientActionIdConflict
+        )
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RunClientActionReceipt {
+    pub(crate) audit_ref: Uuid,
+    pub(crate) created: bool,
 }
 
 #[derive(Clone)]
@@ -738,6 +749,87 @@ impl RunStore {
         stored
             .pop()
             .ok_or_else(|| RunStoreError::InvalidData("single event batch returned no row".into()))
+    }
+
+    pub(crate) async fn append_client_action_idempotent(
+        &self,
+        draft: RunEventDraft,
+    ) -> Result<RunClientActionReceipt, RunStoreError> {
+        validate_client_action_draft_base(&draft)?;
+        let action_id = draft
+            .engine_event_id
+            .as_deref()
+            .expect("client action draft was validated");
+        let mut transaction = self.pool.begin().await?;
+        fetch_scoped_run_for_update(&mut transaction, draft.run_id, &draft.scope).await?;
+
+        let existing = sqlx::query(
+            "SELECT e.run_id, e.tenant_id, e.matter_id, e.sequence, e.type, e.payload,
+                    e.created_at, e.engine_event_id, e.operation_id, e.event_source,
+                    e.redaction_class
+             FROM agent_run_events e
+             JOIN agent_runs r
+               ON r.id = e.run_id
+              AND r.tenant_id = e.tenant_id
+              AND r.matter_id = e.matter_id
+             WHERE e.run_id = $1
+               AND r.tenant_id = $2
+               AND r.matter_id = $3
+               AND r.principal_kind = $4
+               AND r.principal_id = $5
+               AND r.actor_user_id IS NOT DISTINCT FROM $6
+               AND e.engine_event_id = $7",
+        )
+        .bind(draft.run_id)
+        .bind(draft.scope.tenant_id.0)
+        .bind(draft.scope.matter_id.0)
+        .bind(&draft.scope.principal_kind)
+        .bind(&draft.scope.principal_id)
+        .bind(draft.scope.actor_user_id.as_ref().map(|id| id.0))
+        .bind(action_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .map(row_to_event)
+        .transpose()?;
+
+        if let Some(existing) = existing {
+            if !client_action_events_match(&existing, &draft) {
+                return Err(RunStoreError::ClientActionIdConflict);
+            }
+            let audit_ref = existing
+                .operation_id
+                .as_deref()
+                .ok_or_else(|| {
+                    RunStoreError::InvalidData(
+                        "stored client action is missing its audit reference".into(),
+                    )
+                })
+                .and_then(|value| {
+                    Uuid::parse_str(value).map_err(|error| {
+                        RunStoreError::InvalidData(format!(
+                            "stored client action audit reference is invalid: {error}"
+                        ))
+                    })
+                })?;
+            transaction.commit().await?;
+            return Ok(RunClientActionReceipt {
+                audit_ref,
+                created: false,
+            });
+        }
+
+        validate_open_url_action_draft(&draft)?;
+        let audit_ref = Uuid::new_v4();
+        let mut insert = draft;
+        insert.operation_id = Some(audit_ref.to_string());
+        let run_id = insert.run_id;
+        append_in_transaction(&mut transaction, insert).await?;
+        transaction.commit().await?;
+        self.notify_run_events(run_id);
+        Ok(RunClientActionReceipt {
+            audit_ref,
+            created: true,
+        })
     }
 
     pub async fn append_owned(
@@ -1781,6 +1873,107 @@ fn validate_event_batch(events: &[RunEventDraft]) -> Result<(), RunStoreError> {
     Ok(())
 }
 
+fn validate_client_action_draft_base(event: &RunEventDraft) -> Result<(), RunStoreError> {
+    validate_scope(&event.scope)?;
+    validate_safe_text("event kind", &event.kind, 128)?;
+    let action_id = event
+        .engine_event_id
+        .as_deref()
+        .ok_or_else(|| RunStoreError::InvalidInput("actionId is required".into()))?;
+    validate_safe_text("actionId", action_id, 512)?;
+    if event.operation_id.is_some() {
+        return Err(RunStoreError::InvalidInput(
+            "client actions cannot provide an audit reference".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_open_url_action_draft(event: &RunEventDraft) -> Result<(), RunStoreError> {
+    if event.kind != "CUSTOM"
+        || event.event_source != RunEventSource::Client
+        || event.redaction_class != RunEventRedaction::Safe
+    {
+        return Err(RunStoreError::InvalidInput(
+            "client action metadata is invalid".into(),
+        ));
+    }
+    let payload = event.payload.as_object().ok_or_else(|| {
+        RunStoreError::InvalidInput("client action payload must be an object".into())
+    })?;
+    let expected_keys = [
+        "name",
+        "actionId",
+        "actor",
+        "actionType",
+        "origin",
+        "path",
+        "urlDigest",
+    ];
+    if payload.len() != expected_keys.len()
+        || expected_keys.iter().any(|key| !payload.contains_key(*key))
+    {
+        return Err(RunStoreError::InvalidInput(
+            "client action payload contains unsupported fields".into(),
+        ));
+    }
+    let required_string = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| RunStoreError::InvalidInput(format!("{key} must be a string")))
+    };
+    if required_string("name")? != "openui_action" || required_string("actionType")? != "open_url" {
+        return Err(RunStoreError::InvalidInput(
+            "only open_url actions are supported".into(),
+        ));
+    }
+    let action_id = required_string("actionId")?;
+    if Some(action_id) != event.engine_event_id.as_deref() {
+        return Err(RunStoreError::InvalidInput(
+            "actionId must match the client event identity".into(),
+        ));
+    }
+    let actor = required_string("actor")?;
+    let origin = required_string("origin")?;
+    let path = required_string("path")?;
+    let url_digest = required_string("urlDigest")?;
+    validate_safe_text("actor", actor, 512)?;
+    validate_safe_text("origin", origin, 2048)?;
+    validate_safe_text("path", path, 8192)?;
+    if !(origin.starts_with("http://") || origin.starts_with("https://"))
+        || origin.contains(['?', '#'])
+        || !path.starts_with('/')
+        || path.contains(['?', '#'])
+    {
+        return Err(RunStoreError::InvalidInput(
+            "client action origin or path is unsafe".into(),
+        ));
+    }
+    let Some(digest_hex) = url_digest.strip_prefix("sha256:") else {
+        return Err(RunStoreError::InvalidInput(
+            "client action URL digest is invalid".into(),
+        ));
+    };
+    if digest_hex.len() != 64
+        || !digest_hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(RunStoreError::InvalidInput(
+            "client action URL digest is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn client_action_events_match(existing: &StoredRunEvent, draft: &RunEventDraft) -> bool {
+    existing.kind == draft.kind
+        && existing.payload == draft.payload
+        && existing.event_source == draft.event_source
+        && existing.redaction_class == draft.redaction_class
+}
+
 async fn try_lock_dispatch_fence(
     transaction: &mut Transaction<'_, Postgres>,
     run_id: Uuid,
@@ -2209,5 +2402,54 @@ mod tests {
             transition_run_status(RunStatus::Queued, RunStatus::Cancelled).expect("cancel queued"),
             RunStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn client_action_type_changes_do_not_reuse_an_audit_reference() {
+        let run_id = Uuid::new_v4();
+        let scope = RunScope {
+            tenant_id: TenantId(Uuid::new_v4()),
+            matter_id: MatterId(Uuid::new_v4()),
+            principal_kind: "user".to_string(),
+            principal_id: Uuid::new_v4().to_string(),
+            actor_user_id: Some(UserId(Uuid::new_v4())),
+        };
+        let payload = serde_json::json!({
+            "name": "openui_action",
+            "actionId": "stable-action",
+            "actor": scope.principal_id.clone(),
+            "actionType": "open_url",
+            "origin": "https://example.test",
+            "path": "/matter/123",
+            "urlDigest": format!("sha256:{}", "a".repeat(64)),
+        });
+        let draft = RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "CUSTOM".to_string(),
+            payload: payload.clone(),
+            engine_event_id: Some("stable-action".to_string()),
+            operation_id: None,
+            event_source: RunEventSource::Client,
+            redaction_class: RunEventRedaction::Safe,
+        };
+        let existing = StoredRunEvent {
+            run_id,
+            tenant_id: scope.tenant_id,
+            matter_id: scope.matter_id,
+            sequence: 2,
+            kind: draft.kind.clone(),
+            payload,
+            created_at: Utc::now(),
+            engine_event_id: draft.engine_event_id.clone(),
+            operation_id: Some(Uuid::new_v4().to_string()),
+            event_source: draft.event_source,
+            redaction_class: draft.redaction_class,
+        };
+        let mut different_type = draft.clone();
+        different_type.payload["actionType"] = serde_json::json!("open_panel");
+
+        assert!(client_action_events_match(&existing, &draft));
+        assert!(!client_action_events_match(&existing, &different_type));
     }
 }

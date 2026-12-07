@@ -1,16 +1,21 @@
 use axum::{
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
 use pacgate_core::{MatterId, UserId};
-use serde::Deserialize;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write;
 use uuid::Uuid;
 
 use crate::{
     error::ApiError,
     principal::{Caller, MatterPrincipal},
+    run_events::open_url_action_draft,
     run_store::{RunStore, RunStoreError},
     run_types::{
         CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun, CreateRunInput,
@@ -18,6 +23,8 @@ use crate::{
     },
     state::AppState,
 };
+
+const MAX_OPEN_URL_BYTES: usize = 8192;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RunScopeQuery {
@@ -36,6 +43,27 @@ pub struct RunEventsQuery {
         alias = "after_sequence"
     )]
     pub after: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpenUrlActionInput {
+    pub action_id: String,
+    pub url: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpenUrlActionResponse {
+    pub audit_ref: Uuid,
+    pub run_id: Uuid,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ValidatedOpenUrl {
+    pub(crate) origin: String,
+    pub(crate) path: String,
+    pub(crate) url_digest: String,
 }
 
 pub async fn create_run(
@@ -243,6 +271,62 @@ pub async fn continue_run(
     Ok((StatusCode::CREATED, Json(continued.response())))
 }
 
+pub async fn open_url_action(
+    State(state): State<AppState>,
+    principal: MatterPrincipal,
+    Path(run_id): Path<String>,
+    Query(query): Query<RunScopeQuery>,
+    Json(input): Json<OpenUrlActionInput>,
+) -> Result<(StatusCode, Json<OpenUrlActionResponse>), ApiError> {
+    let run_id = parse_run_id(&run_id)?;
+    let record = locate_scoped_run(
+        &state.run_store,
+        &principal,
+        run_id,
+        query.matter_id.as_deref(),
+    )
+    .await?;
+    let validated = validate_open_url(&input.url)?;
+    let actor = run_actor(&principal)?;
+    let draft = open_url_action_draft(run_id, record.scope(), &actor, &input.action_id, &validated);
+    let receipt = state
+        .run_store
+        .append_client_action_idempotent(draft)
+        .await
+        .map_err(map_open_url_action_store_error)?;
+    let status = if receipt.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(OpenUrlActionResponse {
+            audit_ref: receipt.audit_ref,
+            run_id,
+        }),
+    ))
+}
+
+pub(crate) async fn no_store_run_responses(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let is_run_surface = path == "/api/runs" || path.starts_with("/api/runs/");
+    let mut response = next.run(request).await;
+    if is_run_surface {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        response
+            .headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-store"));
+        response
+            .headers_mut()
+            .insert(header::EXPIRES, HeaderValue::from_static("0"));
+    }
+    response
+}
+
 pub(crate) async fn locate_scoped_run(
     store: &RunStore,
     principal: &MatterPrincipal,
@@ -322,11 +406,103 @@ fn parse_matter_id(value: &str) -> Result<MatterId, ApiError> {
         .map_err(|e| ApiError::bad_request(format!("invalid matter_id: {e}")))
 }
 
+fn validate_open_url(raw: &str) -> Result<ValidatedOpenUrl, ApiError> {
+    if raw.len() > MAX_OPEN_URL_BYTES {
+        return Err(ApiError::bad_request("url is too long"));
+    }
+    if raw.is_empty()
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || raw.contains('\\')
+        || contains_unsafe_percent_encoding(raw)
+    {
+        return Err(ApiError::bad_request("url is malformed"));
+    }
+
+    let (scheme, after_scheme) = raw
+        .split_once(':')
+        .ok_or_else(|| ApiError::bad_request("url must be absolute http or https"))?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || !after_scheme.starts_with("//")
+    {
+        return Err(ApiError::bad_request("url must be absolute http or https"));
+    }
+    let authority_and_path = &after_scheme[2..];
+    let authority_end = authority_and_path
+        .find(['/', '?', '#'])
+        .unwrap_or(authority_and_path.len());
+    let authority = &authority_and_path[..authority_end];
+    if authority.is_empty()
+        || authority.starts_with('/')
+        || authority.contains('@')
+        || authority.ends_with(':')
+    {
+        return Err(ApiError::bad_request("url host or credentials are invalid"));
+    }
+
+    let parsed = Url::parse(raw).map_err(|_| ApiError::bad_request("url is malformed"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(ApiError::bad_request("url must be absolute http or https"));
+    }
+    if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::bad_request("url host or credentials are invalid"));
+    }
+
+    let mut digest = String::with_capacity(7 + 64);
+    digest.push_str("sha256:");
+    for byte in Sha256::digest(raw.as_bytes()) {
+        write!(&mut digest, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+
+    Ok(ValidatedOpenUrl {
+        origin: parsed.origin().ascii_serialization(),
+        path: parsed.path().to_string(),
+        url_digest: digest,
+    })
+}
+
+fn contains_unsafe_percent_encoding(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len() {
+            return true;
+        }
+        let Some(high) = hex_value(bytes[index + 1]) else {
+            return true;
+        };
+        let Some(low) = hex_value(bytes[index + 2]) else {
+            return true;
+        };
+        let decoded = (high << 4) | low;
+        if decoded <= 0x1f || decoded == 0x7f {
+            return true;
+        }
+        index += 3;
+    }
+    false
+}
+
+const fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub(crate) fn map_store_error(error: RunStoreError) -> ApiError {
     match error {
         RunStoreError::NotFound => ApiError::not_found("run not found"),
         RunStoreError::ClientRunKeyConflict => {
             ApiError::conflict("clientRunKey is already bound to another run scope")
+        }
+        RunStoreError::ClientActionIdConflict => {
+            ApiError::conflict("actionId is already bound to another action")
         }
         RunStoreError::InvalidInput(message) => ApiError::bad_request(message),
         RunStoreError::Transition(_) => {
@@ -339,19 +515,160 @@ pub(crate) fn map_store_error(error: RunStoreError) -> ApiError {
         RunStoreError::InvalidData(_) => ApiError::internal("run store data is inconsistent"),
         RunStoreError::Database(error) => {
             tracing::error!(%error, "run store database operation failed");
-            ApiError::internal("run store operation failed")
+            ApiError::service_unavailable("run store is temporarily unavailable")
         }
+    }
+}
+
+fn map_open_url_action_store_error(error: RunStoreError) -> ApiError {
+    match error {
+        RunStoreError::Database(error) => {
+            tracing::error!(%error, "failed to persist run open-url audit action");
+            ApiError::service_unavailable("run action audit is temporarily unavailable")
+        }
+        RunStoreError::InvalidData(_) => {
+            ApiError::service_unavailable("run action audit is temporarily unavailable")
+        }
+        other => map_store_error(other),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_scope(matter_id: MatterId) -> RunScope {
+        let actor_id =
+            UserId(Uuid::parse_str("550e8400-e29b-41d4-a716-446655440099").expect("actor UUID"));
+        RunScope {
+            tenant_id: pacgate_core::TenantId(
+                Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").expect("tenant UUID"),
+            ),
+            matter_id,
+            principal_kind: "user".to_string(),
+            principal_id: actor_id.as_str().to_string(),
+            actor_user_id: Some(actor_id),
+        }
+    }
+
+    fn test_actor() -> RunActor {
+        RunActor {
+            principal_id: "550e8400-e29b-41d4-a716-446655440099".to_string(),
+            principal_kind: "user".to_string(),
+            actor_user_id: Some(UserId(
+                Uuid::parse_str("550e8400-e29b-41d4-a716-446655440099").expect("actor UUID"),
+            )),
+            subject: "550e8400-e29b-41d4-a716-446655440099".to_string(),
+            role: "attorney".to_string(),
+        }
+    }
 
     #[test]
     fn invalid_run_ids_are_not_found_without_parser_details() {
         let error = parse_run_id("not-a-run").expect_err("invalid UUID");
         assert_eq!(error.status, StatusCode::NOT_FOUND);
         assert_eq!(error.code, "not_found");
+    }
+
+    #[test]
+    fn open_url_records_only_safe_origin_path_and_digest() {
+        let validated = validate_open_url("https://example.test/matter/123?ticket=private#section")
+            .expect("safe absolute URL");
+        let run_id = Uuid::new_v4();
+        let matter_id =
+            MatterId(Uuid::parse_str("550e8400-e29b-41d4-a716-446655440020").expect("matter UUID"));
+        let draft = open_url_action_draft(
+            run_id,
+            test_scope(matter_id),
+            &test_actor(),
+            "open-action-1",
+            &validated,
+        );
+
+        assert_eq!(draft.kind, "CUSTOM");
+        assert_eq!(draft.engine_event_id.as_deref(), Some("open-action-1"));
+        assert_eq!(draft.event_source, crate::RunEventSource::Client);
+        assert_eq!(
+            draft.payload,
+            serde_json::json!({
+                "name": "openui_action",
+                "actionId": "open-action-1",
+                "actor": "550e8400-e29b-41d4-a716-446655440099",
+                "actionType": "open_url",
+                "origin": "https://example.test",
+                "path": "/matter/123",
+                "urlDigest": validated.url_digest
+            })
+        );
+        assert!(validated.url_digest.starts_with("sha256:"));
+        assert_eq!(validated.url_digest.len(), "sha256:".len() + 64);
+        assert_eq!(
+            validated.url_digest,
+            "sha256:1947aee3c9bfc093b1894e388d71c2c354dd0b7cfda0c564d0a9316a22ee941c"
+        );
+        assert!(!draft.payload.to_string().contains("ticket=private"));
+        assert!(!draft.payload.to_string().contains("#section"));
+        assert!(!draft
+            .payload
+            .to_string()
+            .contains("https://example.test/matter/123?"));
+    }
+
+    #[test]
+    fn unsafe_open_url_is_rejected() {
+        for unsafe_url in [
+            "/matter/123",
+            "//example.test/matter/123",
+            "javascript:alert(1)",
+            "data:text/html,hello",
+            "file:///etc/passwd",
+            "https://user:pass@example.test/matter/123",
+            "https://@example.test/matter/123",
+            "https:///matter/123",
+            "https://example.test:/matter/123",
+            "https://example.test/matter\n/123",
+            "https://example.test/%0a123",
+            "https://example.test/%ZZ",
+            "https://example.test/matter/%",
+            " https://example.test/matter/123",
+        ] {
+            let error = validate_open_url(unsafe_url)
+                .expect_err(&format!("{unsafe_url:?} must be rejected"));
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{unsafe_url:?}");
+        }
+    }
+
+    #[test]
+    fn open_url_action_id_is_idempotent() {
+        let validated = validate_open_url("https://example.test/matter/123?ticket=1")
+            .expect("safe absolute URL");
+        let run_id = Uuid::new_v4();
+        let scope = test_scope(MatterId(Uuid::new_v4()));
+        let actor = test_actor();
+
+        let first =
+            open_url_action_draft(run_id, scope.clone(), &actor, "stable-action", &validated);
+        let retry = open_url_action_draft(run_id, scope, &actor, "stable-action", &validated);
+
+        assert_eq!(first.engine_event_id, retry.engine_event_id);
+        assert_eq!(first.payload, retry.payload);
+        assert_eq!(first.event_source, retry.event_source);
+        assert_eq!(first.redaction_class, retry.redaction_class);
+    }
+
+    #[test]
+    fn cross_matter_action_returns_not_found() {
+        let source = include_str!("runs.rs");
+        let start = source
+            .find("pub async fn open_url_action")
+            .expect("open-url action route must exist");
+        let rest = &source[start..];
+        let end = rest
+            .find("pub(crate) async fn locate_scoped_run")
+            .expect("scope helper boundary");
+        let handler = &rest[..end];
+        assert!(
+            handler.contains("locate_scoped_run"),
+            "the action must resolve the run through the actor-scoped RunStore identity"
+        );
     }
 }

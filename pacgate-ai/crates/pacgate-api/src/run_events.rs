@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 use crate::{
     run_store::RunStore,
-    run_types::{RunEventDraft as StoreRunEventDraft, RunEventRedaction, RunEventSource},
+    run_types::{
+        RunActor, RunEventDraft as StoreRunEventDraft, RunEventRedaction, RunEventSource, RunScope,
+    },
+    runs::ValidatedOpenUrl,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +164,33 @@ impl RunEventDraft {
             event_source: RunEventSource::Engine,
             redaction_class: RunEventRedaction::Safe,
         }
+    }
+}
+
+pub(crate) fn open_url_action_draft(
+    run_id: Uuid,
+    scope: RunScope,
+    actor: &RunActor,
+    action_id: &str,
+    validated: &ValidatedOpenUrl,
+) -> StoreRunEventDraft {
+    StoreRunEventDraft {
+        run_id,
+        scope,
+        kind: "CUSTOM".to_string(),
+        payload: json!({
+            "name": "openui_action",
+            "actionId": action_id,
+            "actor": actor.subject,
+            "actionType": "open_url",
+            "origin": validated.origin,
+            "path": validated.path,
+            "urlDigest": validated.url_digest,
+        }),
+        engine_event_id: Some(action_id.to_string()),
+        operation_id: None,
+        event_source: RunEventSource::Client,
+        redaction_class: RunEventRedaction::Safe,
     }
 }
 

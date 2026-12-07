@@ -76,6 +76,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs/:id/events", get(runs::list_run_events))
         .route("/api/runs/:id/cancel", post(runs::cancel_run))
         .route("/api/runs/:id/continue", post(runs::continue_run))
+        .route(
+            "/api/runs/:id/actions/open-url",
+            post(runs::open_url_action),
+        )
         // Documents
         .route("/api/documents", post(documents::upload_document))
         .route("/api/documents/:id", get(documents::get_document))
@@ -284,6 +288,7 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(cors),
         )
         .with_state(state)
+        .layer(middleware::from_fn(runs::no_store_run_responses))
 }
 
 #[cfg(test)]

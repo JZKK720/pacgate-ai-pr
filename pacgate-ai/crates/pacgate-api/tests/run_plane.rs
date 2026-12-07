@@ -18,6 +18,7 @@ use axum::{
     Router,
 };
 use futures::StreamExt;
+use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -1084,6 +1085,641 @@ async fn cleanup_fixture(fixture: &RunPlaneFixture) {
         .execute(fixture.store.pool())
         .await
         .expect("clean up lifecycle tenant");
+}
+
+fn open_url_digest(value: &str) -> String {
+    let mut digest = String::from("sha256:");
+    for byte in Sha256::digest(value.as_bytes()) {
+        use std::fmt::Write;
+        write!(&mut digest, "{byte:02x}").expect("format SHA-256 digest");
+    }
+    digest
+}
+
+fn assert_private_no_store(response: &axum::response::Response) {
+    let cache_control = response
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .expect("run response cache-control");
+    let cache_control = cache_control
+        .to_str()
+        .expect("ASCII cache-control")
+        .to_ascii_lowercase();
+    assert!(cache_control.contains("private"), "{cache_control}");
+    assert!(cache_control.contains("no-store"), "{cache_control}");
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn open_url_records_only_safe_origin_path_and_digest() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-audit",
+            "open-url-audit-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let exact_url = "https://example.test/matter/123?ticket=private-token#review-section";
+
+    let response = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/open-url"),
+        Some(serde_json::json!({
+            "actionId": "open-action-1",
+            "url": exact_url
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = response_json(response).await;
+    assert_eq!(response["runId"], run_id.to_string());
+    let audit_ref =
+        Uuid::parse_str(response["auditRef"].as_str().expect("audit reference")).expect("UUID");
+    assert!(response.get("url").is_none());
+    assert!(response.get("model").is_none());
+
+    let events = fixture
+        .store
+        .list_events(run_id, &fixture.primary_scope(fixture.matter_a), 0)
+        .await
+        .expect("list open-url audit event");
+    let event = events
+        .iter()
+        .find(|event| event.engine_event_id.as_deref() == Some("open-action-1"))
+        .expect("open-url event");
+    assert_eq!(event.kind, "CUSTOM");
+    assert_eq!(event.event_source, pacgate_api::RunEventSource::Client);
+    assert_eq!(
+        event.operation_id.as_deref(),
+        Some(audit_ref.to_string().as_str())
+    );
+    assert_eq!(
+        event.payload,
+        serde_json::json!({
+            "name": "openui_action",
+            "actionId": "open-action-1",
+            "actor": fixture.user_id.to_string(),
+            "actionType": "open_url",
+            "origin": "https://example.test",
+            "path": "/matter/123",
+            "urlDigest": open_url_digest(exact_url)
+        })
+    );
+    let serialized = serde_json::to_string(&event.payload).expect("serialize audit payload");
+    assert!(!serialized.contains(exact_url));
+    assert!(!serialized.contains("ticket=private-token"));
+    assert!(!serialized.contains("review-section"));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn unsafe_open_url_is_rejected() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-unsafe",
+            "open-url-unsafe-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("run ID");
+
+    for (index, unsafe_url) in [
+        "",
+        "/matter/123",
+        "//example.test/matter/123",
+        "javascript:alert(1)",
+        "data:text/html,hello",
+        "file:///etc/passwd",
+        "https://user:password@example.test/matter/123",
+        "https://@example.test/matter/123",
+        "https:///matter/123",
+        "https://example.test/matter\n/123",
+        "https://example.test/%00",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = lifecycle_request(
+            &fixture,
+            "POST",
+            &format!("/api/runs/{run_id}/actions/open-url"),
+            Some(serde_json::json!({
+                "actionId": format!("unsafe-open-{index}"),
+                "url": unsafe_url
+            })),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "unsafe URL {unsafe_url:?}"
+        );
+    }
+
+    let events = fixture
+        .store
+        .list_events(
+            Uuid::parse_str(run_id).expect("run UUID"),
+            &fixture.primary_scope(fixture.matter_a),
+            0,
+        )
+        .await
+        .expect("list events after unsafe URLs");
+    assert_eq!(
+        events.len(),
+        1,
+        "unsafe URLs must never create audit events"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn open_url_action_id_is_idempotent() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-idempotent",
+            "open-url-idempotent-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let body = serde_json::json!({
+        "actionId": "same-open-url-action",
+        "url": "https://example.test/matter/123?view=review#latest"
+    });
+
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/open-url"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first = response_json(first).await;
+    let retry = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/open-url"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry = response_json(retry).await;
+    assert_eq!(first["auditRef"], retry["auditRef"]);
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1 AND engine_event_id = $2",
+    )
+    .bind(run_id)
+    .bind("same-open-url-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count idempotent action rows");
+    assert_eq!(event_count, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn cross_matter_action_returns_not_found() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-owned",
+            "open-url-owned-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("run ID");
+    let body = serde_json::json!({
+        "actionId": "scope-hidden-action",
+        "url": "https://example.test/matter/123"
+    });
+
+    let wrong_matter = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/actions/open-url?matter_id={}",
+            fixture.matter_b
+        ),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(wrong_matter.status(), StatusCode::NOT_FOUND);
+
+    for token in [&fixture.second_human_token, &fixture.second_service_token] {
+        let wrong_actor = lifecycle_request_with_token(
+            &fixture,
+            token,
+            "POST",
+            &format!(
+                "/api/runs/{run_id}/actions/open-url?matter_id={}",
+                fixture.matter_a
+            ),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(
+            wrong_actor.status(),
+            StatusCode::NOT_FOUND,
+            "wrong actors must receive a scoped miss"
+        );
+    }
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1 AND engine_event_id = $2",
+    )
+    .bind(Uuid::parse_str(run_id).expect("run UUID"))
+    .bind("scope-hidden-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count refused actions");
+    assert_eq!(event_count, 0);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn open_url_action_id_reused_for_other_target_returns_conflict() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-conflict",
+            "open-url-conflict-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("run ID");
+    let first_url = "https://example.test/first?view=one#one";
+    let second_url = "https://example.test/second?view=two#two";
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/open-url"),
+        Some(serde_json::json!({
+            "actionId": "conflicting-open-action",
+            "url": first_url
+        })),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let conflict = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/open-url"),
+        Some(serde_json::json!({
+            "actionId": "conflicting-open-action",
+            "url": second_url
+        })),
+    )
+    .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_body = axum::body::to_bytes(conflict.into_body(), usize::MAX)
+        .await
+        .expect("read conflict body");
+    let conflict_body = String::from_utf8(conflict_body.to_vec()).expect("UTF-8 conflict body");
+    assert!(!conflict_body.contains(first_url));
+    assert!(!conflict_body.contains(second_url));
+
+    let stored: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload
+         FROM agent_run_events
+         WHERE run_id = $1 AND engine_event_id = $2",
+    )
+    .bind(Uuid::parse_str(run_id).expect("run UUID"))
+    .bind("conflicting-open-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load original action payload");
+    assert_eq!(stored["urlDigest"], open_url_digest(first_url));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn concurrent_open_url_action_retries_share_one_audit_reference() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-concurrent",
+            "open-url-concurrent-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("run ID");
+    let body = serde_json::json!({
+        "actionId": "concurrent-same-open-action",
+        "url": "https://example.test/concurrent?view=one#section"
+    });
+    let uri = format!("/api/runs/{run_id}/actions/open-url");
+    let (first, second) = tokio::join!(
+        lifecycle_request(&fixture, "POST", &uri, Some(body.clone())),
+        lifecycle_request(&fixture, "POST", &uri, Some(body))
+    );
+    let statuses = [first.status(), second.status()];
+    assert!(
+        statuses.contains(&StatusCode::CREATED) && statuses.contains(&StatusCode::OK),
+        "concurrent identical requests should produce one create and one replay: {statuses:?}"
+    );
+    let first = response_json(first).await;
+    let second = response_json(second).await;
+    assert_eq!(first["auditRef"], second["auditRef"]);
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1 AND engine_event_id = $2",
+    )
+    .bind(Uuid::parse_str(run_id).expect("run UUID"))
+    .bind("concurrent-same-open-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count concurrent idempotent actions");
+    assert_eq!(event_count, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn postgres_concurrent_open_url_action_conflict_is_atomic() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-conflict-race",
+            "open-url-conflict-race-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let uri = format!("/api/runs/{run_id}/actions/open-url");
+    let (first, second) = tokio::join!(
+        lifecycle_request(
+            &fixture,
+            "POST",
+            &uri,
+            Some(serde_json::json!({
+                "actionId": "atomic-conflict-action",
+                "url": "https://example.test/race/one?value=one"
+            }))
+        ),
+        lifecycle_request(
+            &fixture,
+            "POST",
+            &uri,
+            Some(serde_json::json!({
+                "actionId": "atomic-conflict-action",
+                "url": "https://example.test/race/two?value=two"
+            }))
+        )
+    );
+    let statuses = [first.status(), second.status()];
+    assert!(
+        statuses.contains(&StatusCode::CREATED) && statuses.contains(&StatusCode::CONFLICT),
+        "one concurrent target must win and the other must conflict: {statuses:?}"
+    );
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1 AND engine_event_id = $2",
+    )
+    .bind(run_id)
+    .bind("atomic-conflict-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count atomic conflict action");
+    assert_eq!(
+        event_count, 1,
+        "the run-row lock must check and insert as one operation"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_surfaces_send_private_no_store_headers_on_success_and_errors() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-run-no-store",
+            "run-no-store-key",
+        )),
+    )
+    .await;
+    assert_private_no_store(&created);
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("run ID");
+
+    for (method, uri, body) in [
+        ("GET", format!("/api/runs/{run_id}"), None),
+        ("GET", format!("/api/runs/{run_id}/events"), None),
+        (
+            "GET",
+            format!("/api/runs/{run_id}/actions/open-url"),
+            None,
+        ),
+        (
+            "POST",
+            format!("/api/runs/{run_id}/actions/open-url"),
+            Some(serde_json::json!({
+                "actionId": "no-store-unsafe",
+                "url": "javascript:alert(1)"
+            })),
+        ),
+        ("POST", format!("/api/runs/{run_id}/cancel"), None),
+        (
+            "POST",
+            format!("/api/runs/{run_id}/continue"),
+            Some(serde_json::json!({
+                "threadId": "",
+                "actionId": "no-store-continue",
+                "actionPayload": {},
+                "clientRunKey": "no-store-child"
+            })),
+        ),
+    ] {
+        let response = lifecycle_request(&fixture, method, &uri, body).await;
+        assert_private_no_store(&response);
+    }
+
+    let unauthorized = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/runs/{run_id}"))
+                .body(Body::empty())
+                .expect("unauthorized run request"),
+        )
+        .await
+        .expect("unauthorized run response");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_private_no_store(&unauthorized);
+
+    let non_run = lifecycle_request(&fixture, "GET", "/health", None).await;
+    assert!(
+        non_run.headers().get(header::CACHE_CONTROL).is_none(),
+        "run-surface caching policy must not leak to unrelated routes"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn open_url_action_write_failure_returns_service_unavailable() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-failure",
+            "open-url-failure-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let function_name = format!("task8_reject_open_url_{suffix}");
+    let trigger_name = format!("task8_reject_open_url_trigger_{suffix}");
+    sqlx::query(&format!(
+        "CREATE FUNCTION {function_name}() RETURNS TRIGGER
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'task 8 injected open-url write failure';
+         END;
+         $$"
+    ))
+    .execute(fixture.store.pool())
+    .await
+    .expect("create injected write-failure function");
+    sqlx::query(&format!(
+        "CREATE TRIGGER {trigger_name}
+         BEFORE INSERT ON agent_run_events
+         FOR EACH ROW
+         WHEN (NEW.run_id = '{run_id}'::uuid
+           AND NEW.payload ->> 'name' = 'openui_action')
+         EXECUTE FUNCTION {function_name}()"
+    ))
+    .execute(fixture.store.pool())
+    .await
+    .expect("create injected write-failure trigger");
+
+    let response = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/open-url"),
+        Some(serde_json::json!({
+            "actionId": "write-failure-action",
+            "url": "https://example.test/must-not-survive"
+        })),
+    )
+    .await;
+    assert_private_no_store(&response);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read write-failure body");
+    assert!(!String::from_utf8_lossy(&body).contains("https://example.test"));
+
+    sqlx::query(&format!("DROP TRIGGER {trigger_name} ON agent_run_events"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("drop injected write-failure trigger");
+    sqlx::query(&format!("DROP FUNCTION {function_name}()"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("drop injected write-failure function");
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1 AND engine_event_id = $2",
+    )
+    .bind(run_id)
+    .bind("write-failure-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count failed action writes");
+    assert_eq!(event_count, 0);
+
+    cleanup_fixture(&fixture).await;
 }
 
 #[tokio::test]
