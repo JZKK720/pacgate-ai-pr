@@ -38,7 +38,15 @@ impl RunEventDraft {
             }
             AgentEventKind::ToolArgs { .. } => {
                 let mut payload = tool_payload(run_id, event)?;
-                payload.insert("arguments_redacted".to_string(), json!(true));
+                let argument_digest =
+                    required_field(event.argument_digest.as_deref(), "argument digest")?;
+                payload.insert(
+                    "delta".to_string(),
+                    json!(serde_json::to_string(&json!({
+                        "argumentDigest": argument_digest,
+                        "argumentsRedacted": true
+                    }))?),
+                );
                 vec![Self::new(
                     run_id,
                     "TOOL_CALL_ARGS",
@@ -61,8 +69,13 @@ impl RunEventDraft {
                 let result_digest =
                     required_field(event.result_digest.as_deref(), "result digest")?;
                 let mut payload = tool_payload(run_id, event)?;
-                payload.insert("result".to_string(), json!({ "ok": !is_error }));
-                payload.insert("resultDigest".to_string(), json!(result_digest));
+                payload.insert(
+                    "result".to_string(),
+                    json!({
+                        "ok": !is_error,
+                        "resultDigest": result_digest
+                    }),
+                );
                 vec![Self::new(
                     run_id,
                     "TOOL_CALL_END",
@@ -157,34 +170,47 @@ pub struct RunEventSink {
 #[async_trait]
 impl AgentEventSink for RunEventSink {
     async fn append(&self, event: AgentEventEnvelope) -> Result<()> {
-        let drafts = RunEventDraft::from_agent_event(self.run_id, &event)?;
+        self.append_many(vec![event]).await
+    }
+
+    async fn append_many(&self, events: Vec<AgentEventEnvelope>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+
         let scope = self
             .store
             .event_scope(self.run_id)
             .await
             .map_err(|_| durable_sink_error())?;
 
-        if scope.matter_id != event.matter_id {
-            return Err(PacgateError::ValidationError(
-                "durable event matter does not match the bound run".to_string(),
-            ));
+        let mut drafts = Vec::new();
+        for event in events {
+            if scope.matter_id != event.matter_id {
+                return Err(PacgateError::ValidationError(
+                    "durable event matter does not match the bound run".to_string(),
+                ));
+            }
+            drafts.extend(
+                RunEventDraft::from_agent_event(self.run_id, &event)?
+                    .into_iter()
+                    .map(|draft| StoreRunEventDraft {
+                        run_id: draft.run_id,
+                        scope: scope.clone(),
+                        kind: draft.kind,
+                        payload: draft.payload,
+                        engine_event_id: draft.engine_event_id,
+                        operation_id: draft.operation_id,
+                        event_source: draft.event_source,
+                        redaction_class: draft.redaction_class,
+                    }),
+            );
         }
 
-        for draft in drafts {
-            self.store
-                .append(StoreRunEventDraft {
-                    run_id: draft.run_id,
-                    scope: scope.clone(),
-                    kind: draft.kind,
-                    payload: draft.payload,
-                    engine_event_id: draft.engine_event_id,
-                    operation_id: draft.operation_id,
-                    event_source: draft.event_source,
-                    redaction_class: draft.redaction_class,
-                })
-                .await
-                .map_err(|_| durable_sink_error())?;
-        }
+        self.store
+            .append_batch(drafts)
+            .await
+            .map_err(|_| durable_sink_error())?;
 
         Ok(())
     }
@@ -202,12 +228,10 @@ fn tool_payload(run_id: Uuid, event: &AgentEventEnvelope) -> Result<Map<String, 
     let tool_call_id = required_field(event.tool_call_id.as_deref(), "tool call ID")?;
     let tool_name = required_field(event.tool_name.as_deref(), "tool name")?;
     let operation_id = required_field(event.operation_id.as_deref(), "operation ID")?;
-    let argument_digest = required_field(event.argument_digest.as_deref(), "argument digest")?;
     let mut payload = common_payload(run_id, event);
     payload.insert("toolCallId".to_string(), json!(tool_call_id));
     payload.insert("toolCallName".to_string(), json!(tool_name));
     payload.insert("operationId".to_string(), json!(operation_id));
-    payload.insert("argumentDigest".to_string(), json!(argument_digest));
     Ok(payload)
 }
 
@@ -231,7 +255,7 @@ mod event_sink_tests {
         net::TcpListener,
         sync::{
             atomic::{AtomicUsize, Ordering},
-            Arc,
+            Arc, Mutex,
         },
     };
 
@@ -276,13 +300,13 @@ mod event_sink_tests {
     fn tool_events_share_stable_id() {
         let run_id = Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
         let drafts = [
+            AgentEventKind::ToolStart,
             AgentEventKind::ToolArgs {
                 arguments: serde_json::json!({
                     "document_id": "not replayable",
                     "replace": "not replayable either"
                 }),
             },
-            AgentEventKind::ToolStart,
             AgentEventKind::ToolEnd { is_error: false },
         ]
         .into_iter()
@@ -299,6 +323,13 @@ mod event_sink_tests {
                 .collect::<Vec<_>>(),
             vec![Some("call-7"), Some("call-7"), Some("call-7")]
         );
+        assert_eq!(
+            drafts
+                .iter()
+                .map(|draft| draft.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+        );
         assert!(drafts
             .iter()
             .all(|draft| draft.payload["toolCallName"] == "edit_document"));
@@ -308,9 +339,26 @@ mod event_sink_tests {
         assert!(drafts
             .iter()
             .all(|draft| draft.payload["stepName"] == "round-2"));
-        assert!(drafts
-            .iter()
-            .all(|draft| draft.payload["argumentDigest"] == "argument-digest-7"));
+        let args_delta = drafts[1].payload["delta"]
+            .as_str()
+            .expect("TOOL_CALL_ARGS delta must be a JSON string");
+        let args_payload: serde_json::Value =
+            serde_json::from_str(args_delta).expect("valid redacted argument JSON");
+        assert_eq!(
+            args_payload,
+            serde_json::json!({
+                "argumentDigest": "argument-digest-7",
+                "argumentsRedacted": true
+            })
+        );
+        assert_eq!(
+            drafts[2].payload["result"],
+            serde_json::json!({
+                "ok": true,
+                "resultDigest": "result-digest-7"
+            })
+        );
+        assert!(drafts[2].payload.get("resultDigest").is_none());
         assert!(drafts
             .iter()
             .all(|draft| draft.event_source == RunEventSource::Engine));
@@ -347,8 +395,23 @@ mod event_sink_tests {
         assert_eq!(drafts.len(), 1);
         assert!(!serialized.contains(secret));
         assert_eq!(drafts[0].kind, "TOOL_CALL_ARGS");
-        assert_eq!(drafts[0].payload["arguments_redacted"], true);
-        assert_eq!(drafts[0].payload["argumentDigest"], "argument-digest-7");
+        let delta = drafts[0].payload["delta"]
+            .as_str()
+            .expect("TOOL_CALL_ARGS delta must be a JSON string");
+        let delta: serde_json::Value =
+            serde_json::from_str(delta).expect("valid replay-safe argument delta");
+        assert_eq!(
+            delta,
+            serde_json::json!({
+                "argumentDigest": "argument-digest-7",
+                "argumentsRedacted": true
+            })
+        );
+        assert_eq!(
+            delta.as_object().expect("argument delta object").len(),
+            2,
+            "the ARGS delta contains only classified digest/redaction fields"
+        );
         assert!(
             drafts
                 .iter()
@@ -496,7 +559,9 @@ mod event_sink_tests {
         }
     }
 
-    struct RejectToolStartSink;
+    struct RejectToolStartSink {
+        batches: Arc<Mutex<Vec<Vec<&'static str>>>>,
+    }
 
     #[async_trait]
     impl AgentEventSink for RejectToolStartSink {
@@ -507,6 +572,21 @@ mod event_sink_tests {
                 ));
             }
             Ok(())
+        }
+
+        async fn append_many(&self, events: Vec<AgentEventEnvelope>) -> Result<()> {
+            let labels = events
+                .iter()
+                .map(|event| match event.kind {
+                    AgentEventKind::ToolStart => "tool_start",
+                    AgentEventKind::ToolArgs { .. } => "tool_args",
+                    _ => "other",
+                })
+                .collect();
+            self.batches.lock().unwrap().push(labels);
+            Err(PacgateError::StorageError(
+                "durable TOOL_CALL_START batch append failed".into(),
+            ))
         }
     }
 
@@ -563,6 +643,7 @@ mod event_sink_tests {
     #[tokio::test]
     async fn append_failure_stops_before_tool_dispatch() {
         let dispatches = Arc::new(AtomicUsize::new(0));
+        let batches = Arc::new(Mutex::new(Vec::new()));
         let store = Arc::new(CountingStore {
             dispatches: dispatches.clone(),
         });
@@ -582,7 +663,9 @@ mod event_sink_tests {
                 "list the matter documents",
                 None,
                 &context,
-                &RejectToolStartSink,
+                &RejectToolStartSink {
+                    batches: batches.clone(),
+                },
                 &ActiveRun,
             )
             .await;
@@ -593,6 +676,11 @@ mod event_sink_tests {
             dispatches.load(Ordering::SeqCst),
             0,
             "tool dispatch must not occur after TOOL_CALL_START persistence fails"
+        );
+        assert_eq!(
+            *batches.lock().unwrap(),
+            vec![vec!["tool_start", "tool_args"]],
+            "each call must persist START then ARGS as one pre-dispatch batch"
         );
     }
 }

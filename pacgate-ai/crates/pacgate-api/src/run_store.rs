@@ -381,8 +381,42 @@ impl RunStore {
     }
 
     pub async fn append(&self, event: RunEventDraft) -> Result<StoredRunEvent, RunStoreError> {
+        let mut stored = self.append_batch(vec![event]).await?;
+        stored
+            .pop()
+            .ok_or_else(|| RunStoreError::InvalidData("single event batch returned no row".into()))
+    }
+
+    pub async fn append_batch(
+        &self,
+        events: Vec<RunEventDraft>,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let first = &events[0];
+        if events
+            .iter()
+            .skip(1)
+            .any(|event| event.run_id != first.run_id || event.scope != first.scope)
+        {
+            return Err(RunStoreError::InvalidInput(
+                "event batches must remain within one run scope".into(),
+            ));
+        }
+
         let mut transaction = self.pool.begin().await?;
-        let stored = append_in_transaction(&mut transaction, event).await?;
+        let mut stored = Vec::with_capacity(events.len());
+        for event in events {
+            match append_in_transaction(&mut transaction, event).await {
+                Ok(event) => stored.push(event),
+                Err(error) => {
+                    transaction.rollback().await?;
+                    return Err(error);
+                }
+            }
+        }
         transaction.commit().await?;
         Ok(stored)
     }
@@ -1050,27 +1084,13 @@ async fn append_in_transaction(
         ));
     }
 
-    let insert_sql = if draft.engine_event_id.is_some() {
-        format!(
-            "INSERT INTO agent_run_events (
-                run_id, tenant_id, matter_id, sequence, type, payload,
-                engine_event_id, operation_id, event_source, redaction_class
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (run_id, engine_event_id)
-             WHERE engine_event_id IS NOT NULL
-             DO NOTHING
-             RETURNING {EVENT_COLUMNS}"
-        )
-    } else {
-        format!(
-            "INSERT INTO agent_run_events (
-                run_id, tenant_id, matter_id, sequence, type, payload,
-                engine_event_id, operation_id, event_source, redaction_class
-             ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $8, $9, $10)
-             RETURNING {EVENT_COLUMNS}"
-        )
-    };
-
+    let insert_sql = format!(
+        "INSERT INTO agent_run_events (
+            run_id, tenant_id, matter_id, sequence, type, payload,
+            engine_event_id, operation_id, event_source, redaction_class
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING {EVENT_COLUMNS}"
+    );
     let inserted = sqlx::query(&insert_sql)
         .bind(draft.run_id)
         .bind(run.tenant_id.0)
@@ -1082,50 +1102,9 @@ async fn append_in_transaction(
         .bind(&draft.operation_id)
         .bind(draft.event_source.as_str())
         .bind(draft.redaction_class.as_str())
-        .fetch_optional(&mut **transaction)
+        .fetch_one(&mut **transaction)
         .await?;
-
-    if let Some(row) = inserted {
-        return row_to_event(row);
-    }
-
-    let Some(engine_event_id) = draft.engine_event_id.as_deref() else {
-        return Err(RunStoreError::InvalidData(
-            "event insertion conflicted without an engine event ID".into(),
-        ));
-    };
-    let query = format!(
-        "SELECT e.run_id, e.tenant_id, e.matter_id, e.sequence, e.type, e.payload,
-                e.created_at, e.engine_event_id, e.operation_id, e.event_source,
-                e.redaction_class
-         FROM agent_run_events e
-         JOIN agent_runs r
-           ON r.id = e.run_id
-          AND r.tenant_id = e.tenant_id
-          AND r.matter_id = e.matter_id
-         WHERE e.run_id = $1
-           AND r.tenant_id = $2
-           AND r.matter_id = $3
-           AND r.principal_kind = $4
-           AND r.principal_id = $5
-           AND r.actor_user_id IS NOT DISTINCT FROM $6
-           AND e.engine_event_id = $7"
-    );
-    sqlx::query(&query)
-        .bind(draft.run_id)
-        .bind(draft.scope.tenant_id.0)
-        .bind(draft.scope.matter_id.0)
-        .bind(&draft.scope.principal_kind)
-        .bind(&draft.scope.principal_id)
-        .bind(draft.scope.actor_user_id.as_ref().map(|id| id.0))
-        .bind(engine_event_id)
-        .fetch_optional(&mut **transaction)
-        .await?
-        .map(row_to_event)
-        .transpose()?
-        .ok_or_else(|| {
-            RunStoreError::InvalidData("event conflict did not expose a stored event".into())
-        })
+    row_to_event(inserted)
 }
 
 fn audit_event(

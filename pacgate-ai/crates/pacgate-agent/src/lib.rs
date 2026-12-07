@@ -835,6 +835,13 @@ pub struct AgentEventEnvelope {
 #[async_trait]
 pub trait AgentEventSink: Send + Sync {
     async fn append(&self, event: AgentEventEnvelope) -> Result<()>;
+
+    async fn append_many(&self, events: Vec<AgentEventEnvelope>) -> Result<()> {
+        for event in events {
+            self.append(event).await?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1003,10 +1010,12 @@ impl AgentLoop {
         kind: AgentEventKind,
     ) -> Result<()> {
         if let Some(control) = control {
-            control
-                .sink
-                .append(round_event_envelope(control.context, round_id, kind))
-                .await?;
+            let event = round_event_envelope(control.context, round_id, kind);
+            if matches!(&event.kind, AgentEventKind::Final { .. }) {
+                control.sink.append_many(vec![event]).await?;
+            } else {
+                control.sink.append(event).await?;
+            }
         }
         Ok(())
     }
@@ -1021,6 +1030,35 @@ impl AgentLoop {
             control
                 .sink
                 .append(tool_event_envelope(control.context, round_id, call, kind))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn append_tool_dispatch_events(
+        control: Option<&DurableRunControl<'_>>,
+        round_id: &str,
+        call: &ToolCall,
+    ) -> Result<()> {
+        if let Some(control) = control {
+            control
+                .sink
+                .append_many(vec![
+                    tool_event_envelope(
+                        control.context,
+                        round_id,
+                        call,
+                        AgentEventKind::ToolStart,
+                    ),
+                    tool_event_envelope(
+                        control.context,
+                        round_id,
+                        call,
+                        AgentEventKind::ToolArgs {
+                            arguments: call.arguments.clone(),
+                        },
+                    ),
+                ])
                 .await?;
         }
         Ok(())
@@ -1212,18 +1250,6 @@ impl AgentLoop {
                 }
             };
 
-            for call in &tool_calls {
-                Self::append_tool_event(
-                    control,
-                    &round_id,
-                    call,
-                    AgentEventKind::ToolArgs {
-                        arguments: call.arguments.clone(),
-                    },
-                )
-                .await?;
-            }
-
             // Retained so a turn that ends without a closing message can still say
             // something truthful. The model often narrates before calling a tool.
             if let Some(ref text) = content {
@@ -1396,8 +1422,7 @@ impl AgentLoop {
             let mut round_had_error = false;
             for tc in &tool_calls {
                 Self::ensure_run_active(control).await?;
-                Self::append_tool_event(control, &round_id, tc, AgentEventKind::ToolStart)
-                    .await?;
+                Self::append_tool_dispatch_events(control, &round_id, tc).await?;
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolStart {
                         name: tc.tool_name.clone(),
@@ -2119,7 +2144,9 @@ mod tests {
 
     #[tokio::test]
     async fn append_failure_stops_before_tool_dispatch() {
-        struct RejectToolStartSink;
+        struct RejectToolStartSink {
+            batches: std::sync::Mutex<Vec<Vec<&'static str>>>,
+        }
 
         #[async_trait::async_trait]
         impl AgentEventSink for RejectToolStartSink {
@@ -2130,6 +2157,21 @@ mod tests {
                     ));
                 }
                 Ok(())
+            }
+
+            async fn append_many(&self, events: Vec<AgentEventEnvelope>) -> Result<()> {
+                let labels = events
+                    .iter()
+                    .map(|event| match event.kind {
+                        AgentEventKind::ToolStart => "tool_start",
+                        AgentEventKind::ToolArgs { .. } => "tool_args",
+                        _ => "other",
+                    })
+                    .collect();
+                self.batches.lock().unwrap().push(labels);
+                Err(PacgateError::StorageError(
+                    "durable TOOL_CALL_START batch append failed".into(),
+                ))
             }
         }
 
@@ -2158,6 +2200,9 @@ mod tests {
             run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
             matter_id,
         };
+        let sink = RejectToolStartSink {
+            batches: std::sync::Mutex::new(Vec::new()),
+        };
 
         let result = agent
             .run_with_router_and_control(
@@ -2166,7 +2211,7 @@ mod tests {
                 "list the matter documents",
                 None,
                 &context,
-                &RejectToolStartSink,
+                &sink,
                 &ActiveRun,
             )
             .await;
@@ -2176,6 +2221,11 @@ mod tests {
             dispatches.load(Ordering::SeqCst),
             0,
             "tool dispatch must not occur after TOOL_CALL_START persistence fails"
+        );
+        assert_eq!(
+            *sink.batches.lock().unwrap(),
+            vec![vec!["tool_start", "tool_args"]],
+            "controlled dispatch must append START and ARGS in one ordered batch"
         );
     }
 

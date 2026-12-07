@@ -1454,6 +1454,174 @@ async fn run_append_allocates_sequences_and_recovers_engine_retries() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
+async fn run_append_batch_rolls_back_and_recovers_without_mixing_message_ids() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-batch-atomicity",
+            "batch-atomicity-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let engine_ids = [
+        format!("{run_id}:final:text:start"),
+        format!("{run_id}:final:text:content"),
+        format!("{run_id}:final:text:end"),
+    ];
+    let draft = |index: usize,
+                 kind: &str,
+                 message_id: &str,
+                 content: Option<&str>|
+     -> pacgate_api::RunEventDraft {
+        let mut payload = serde_json::json!({
+            "runId": run_id,
+            "messageId": message_id,
+        });
+        if let Some(content) = content {
+            payload["delta"] = serde_json::json!(content);
+        }
+        pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: kind.to_string(),
+            payload,
+            engine_event_id: Some(engine_ids[index].clone()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        }
+    };
+
+    let failed_batch = vec![
+        draft(0, "TEXT_MESSAGE_START", "message-failed", None),
+        draft(
+            1,
+            "TEXT_MESSAGE_CONTENT",
+            "message-failed",
+            Some("content that must roll back"),
+        ),
+        draft(2, "TEXT_MESSAGE_END\n", "message-failed", None),
+    ];
+    let failure = fixture
+        .store
+        .append_batch(failed_batch)
+        .await
+        .expect_err("the third draft must fail the batch");
+    assert!(matches!(
+        failure,
+        pacgate_api::RunStoreError::InvalidInput(_)
+    ));
+
+    let rolled_back = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("reload run after batch failure");
+    assert_eq!(
+        rolled_back.last_event_sequence, 1,
+        "a rolled-back batch must not advance or skip the sequence"
+    );
+    let visible_after_failure = fixture
+        .store
+        .list_events(run_id, &scope, 1)
+        .await
+        .expect("list events after failed batch");
+    assert!(
+        visible_after_failure.is_empty(),
+        "no row from a failed batch may become visible"
+    );
+
+    let persisted = fixture
+        .store
+        .append_batch(vec![
+            draft(0, "TEXT_MESSAGE_START", "message-retry", None),
+            draft(
+                1,
+                "TEXT_MESSAGE_CONTENT",
+                "message-retry",
+                Some("complete content"),
+            ),
+            draft(2, "TEXT_MESSAGE_END", "message-retry", None),
+        ])
+        .await
+        .expect("retry complete event group");
+    assert_eq!(
+        persisted
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+
+    let replayed = fixture
+        .store
+        .append_batch(vec![
+            draft(0, "TEXT_MESSAGE_START", "different-message-id", None),
+            draft(
+                1,
+                "TEXT_MESSAGE_CONTENT",
+                "different-message-id",
+                Some("replacement must not win"),
+            ),
+            draft(2, "TEXT_MESSAGE_END", "different-message-id", None),
+        ])
+        .await
+        .expect("recover the complete event group by engine IDs");
+    assert_eq!(
+        replayed
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+    assert_eq!(
+        replayed
+            .iter()
+            .map(|event| event.payload.clone())
+            .collect::<Vec<_>>(),
+        persisted
+            .iter()
+            .map(|event| event.payload.clone())
+            .collect::<Vec<_>>(),
+        "an idempotent retry must not mix a new message ID into an existing group"
+    );
+    assert!(replayed
+        .iter()
+        .all(|event| event.payload["messageId"] == "message-retry"));
+
+    let stored = fixture
+        .store
+        .list_events(run_id, &scope, 1)
+        .await
+        .expect("list complete event group");
+    assert_eq!(stored.len(), 3);
+    assert_eq!(
+        stored
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+    let unchanged = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("reload run after idempotent batch");
+    assert_eq!(unchanged.last_event_sequence, 4);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
 async fn run_terminal_statuses_are_immutable() {
     let fixture = run_plane_fixture().await;
     let created = lifecycle_request(
