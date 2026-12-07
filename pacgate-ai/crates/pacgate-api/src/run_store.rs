@@ -71,18 +71,21 @@ impl RunStore {
         validate_safe_text("thread_id", &input.thread_id, 512)?;
         validate_safe_text("client_run_key", &input.client_run_key, 512)?;
         validate_safe_text("engine", &input.engine, 64)?;
-        validate_actor(&input.actor)?;
+        validate_scope_actor(&input.scope, &input.actor)?;
 
         let mut transaction = self.pool.begin().await?;
-        lock_client_run_key(&mut transaction, &input.client_run_key).await?;
+        lock_client_run_key(&mut transaction, &input.scope, &input.client_run_key).await?;
 
         if let Some(existing) =
-            find_run_by_client_key(&mut transaction, &input.client_run_key).await?
+            find_scoped_run_by_client_key(&mut transaction, &input.scope, &input.client_run_key)
+                .await?
         {
-            if same_client_scope(&existing, &input.scope, input.actor.principal_id.as_str()) {
-                transaction.commit().await?;
-                return Ok(existing);
-            }
+            transaction.commit().await?;
+            return Ok(existing);
+        }
+        if same_actor_used_key_elsewhere(&mut transaction, &input.scope, &input.client_run_key)
+            .await?
+        {
             return Err(RunStoreError::ClientRunKeyConflict);
         }
 
@@ -91,10 +94,11 @@ impl RunStore {
         let dispatch_context = serde_json::json!({
             "tenantId": input.scope.tenant_id.as_str(),
             "matterId": input.scope.matter_id.as_str(),
-            "principalId": input.actor.principal_id,
+            "principalKind": input.scope.principal_kind,
+            "principalId": input.scope.principal_id,
             "forwardedProps": input.forwarded_props,
         });
-        let actor_user_id = input.actor.actor_user_id.as_ref().map(|id| id.0);
+        let actor_user_id = input.scope.actor_user_id.as_ref().map(|id| id.0);
 
         sqlx::query(
             "INSERT INTO agent_runs (
@@ -112,8 +116,8 @@ impl RunStore {
         .bind(run_id)
         .bind(input.scope.tenant_id.0)
         .bind(input.scope.matter_id.0)
-        .bind(&input.actor.principal_kind)
-        .bind(&input.actor.principal_id)
+        .bind(&input.scope.principal_kind)
+        .bind(&input.scope.principal_id)
         .bind(actor_user_id)
         .bind(&input.thread_id)
         .bind(&input.client_run_key)
@@ -130,6 +134,7 @@ impl RunStore {
             &mut transaction,
             audit_event(
                 run_id,
+                &input.scope,
                 "create",
                 &input.actor.subject,
                 &input.actor.role,
@@ -139,7 +144,7 @@ impl RunStore {
         )
         .await?;
 
-        let record = fetch_run_by_id(&mut transaction, run_id).await?;
+        let record = fetch_scoped_run(&mut transaction, run_id, &input.scope).await?;
         transaction.commit().await?;
         Ok(record)
     }
@@ -148,26 +153,29 @@ impl RunStore {
         validate_safe_text("thread_id", &input.thread_id, 512)?;
         validate_safe_text("action_id", &input.action_id, 512)?;
         validate_safe_text("client_run_key", &input.client_run_key, 512)?;
-        validate_actor(&input.actor)?;
+        validate_scope_actor(&input.scope, &input.actor)?;
 
         let mut transaction = self.pool.begin().await?;
         let parent =
             fetch_scoped_run_for_update(&mut transaction, input.parent_run_id, &input.scope)
                 .await?;
 
-        lock_client_run_key(&mut transaction, &input.client_run_key).await?;
+        lock_client_run_key(&mut transaction, &input.scope, &input.client_run_key).await?;
         if let Some(existing) =
-            find_run_by_client_key(&mut transaction, &input.client_run_key).await?
+            find_scoped_run_by_client_key(&mut transaction, &input.scope, &input.client_run_key)
+                .await?
         {
-            if same_client_scope(&existing, &input.scope, input.actor.principal_id.as_str()) {
-                transaction.commit().await?;
-                return Ok(existing);
-            }
+            transaction.commit().await?;
+            return Ok(existing);
+        }
+        if same_actor_used_key_elsewhere(&mut transaction, &input.scope, &input.client_run_key)
+            .await?
+        {
             return Err(RunStoreError::ClientRunKeyConflict);
         }
 
         let run_id = Uuid::new_v4();
-        let actor_user_id = input.actor.actor_user_id.as_ref().map(|id| id.0);
+        let actor_user_id = input.scope.actor_user_id.as_ref().map(|id| id.0);
         let input_payload = serde_json::json!({
             "actionId": input.action_id,
             "actionPayload": input.action_payload,
@@ -175,7 +183,8 @@ impl RunStore {
         let dispatch_context = serde_json::json!({
             "tenantId": input.scope.tenant_id.as_str(),
             "matterId": input.scope.matter_id.as_str(),
-            "principalId": input.actor.principal_id,
+            "principalKind": input.scope.principal_kind,
+            "principalId": input.scope.principal_id,
             "parentRunId": parent.run_id,
         });
 
@@ -195,8 +204,8 @@ impl RunStore {
         .bind(run_id)
         .bind(input.scope.tenant_id.0)
         .bind(input.scope.matter_id.0)
-        .bind(&input.actor.principal_kind)
-        .bind(&input.actor.principal_id)
+        .bind(&input.scope.principal_kind)
+        .bind(&input.scope.principal_id)
         .bind(actor_user_id)
         .bind(&input.thread_id)
         .bind(parent.run_id)
@@ -214,6 +223,7 @@ impl RunStore {
             &mut transaction,
             audit_event(
                 run_id,
+                &input.scope,
                 "continue",
                 &input.actor.subject,
                 &input.actor.role,
@@ -223,7 +233,7 @@ impl RunStore {
         )
         .await?;
 
-        let record = fetch_run_by_id(&mut transaction, run_id).await?;
+        let record = fetch_scoped_run(&mut transaction, run_id, &input.scope).await?;
         transaction.commit().await?;
         Ok(record)
     }
@@ -233,11 +243,23 @@ impl RunStore {
         run_id: Uuid,
         scope: &RunScope,
     ) -> Result<RunRecord, RunStoreError> {
-        let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1 AND tenant_id = $2 AND matter_id = $3");
+        let query = format!(
+            "SELECT {RUN_COLUMNS}
+             FROM agent_runs
+             WHERE id = $1
+               AND tenant_id = $2
+               AND matter_id = $3
+               AND principal_kind = $4
+               AND principal_id = $5
+               AND actor_user_id IS NOT DISTINCT FROM $6"
+        );
         sqlx::query(&query)
             .bind(run_id)
             .bind(scope.tenant_id.0)
             .bind(scope.matter_id.0)
+            .bind(&scope.principal_kind)
+            .bind(&scope.principal_id)
+            .bind(scope.actor_user_id.as_ref().map(|id| id.0))
             .fetch_optional(&self.pool)
             .await?
             .map(row_to_run)
@@ -245,32 +267,33 @@ impl RunStore {
             .ok_or(RunStoreError::NotFound)
     }
 
-    /// Locate a run within a tenant without returning any cross-tenant row.
+    /// Resolve the immutable matter only within the caller's principal identity.
     ///
-    /// Handlers use this only to learn the immutable matter ID before applying a
-    /// `MatterPrincipal` check, then repeat the operation through a
-    /// matter-scoped method. Storage itself accepts no Axum principal type.
+    /// Handlers immediately verify matter authorization and repeat the payload
+    /// read through [`get_scoped`]. No row data is returned to another principal.
     pub async fn get_tenant_scoped(
         &self,
         run_id: Uuid,
         tenant_id: &TenantId,
+        principal_kind: &str,
+        principal_id: &str,
+        actor_user_id: &Option<UserId>,
     ) -> Result<RunRecord, RunStoreError> {
-        let query =
-            format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1 AND tenant_id = $2");
+        let query = format!(
+            "SELECT {RUN_COLUMNS}
+             FROM agent_runs
+             WHERE id = $1
+               AND tenant_id = $2
+               AND principal_kind = $3
+               AND principal_id = $4
+               AND actor_user_id IS NOT DISTINCT FROM $5"
+        );
         sqlx::query(&query)
             .bind(run_id)
             .bind(tenant_id.0)
-            .fetch_optional(&self.pool)
-            .await?
-            .map(row_to_run)
-            .transpose()?
-            .ok_or(RunStoreError::NotFound)
-    }
-
-    pub async fn get(&self, run_id: Uuid) -> Result<RunRecord, RunStoreError> {
-        let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1");
-        sqlx::query(&query)
-            .bind(run_id)
+            .bind(principal_kind)
+            .bind(principal_id)
+            .bind(actor_user_id.as_ref().map(|id| id.0))
             .fetch_optional(&self.pool)
             .await?
             .map(row_to_run)
@@ -281,32 +304,6 @@ impl RunStore {
     pub async fn list_events(
         &self,
         run_id: Uuid,
-        after_sequence: i64,
-    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
-        if after_sequence < 0 {
-            return Err(RunStoreError::InvalidInput(
-                "after_sequence must not be negative".into(),
-            ));
-        }
-        let query = format!(
-            "SELECT {EVENT_COLUMNS}
-             FROM agent_run_events
-             WHERE run_id = $1
-               AND sequence > $2
-               AND redaction_class <> 'internal'
-             ORDER BY sequence"
-        );
-        let rows = sqlx::query(&query)
-            .bind(run_id)
-            .bind(after_sequence)
-            .fetch_all(&self.pool)
-            .await?;
-        rows.into_iter().map(row_to_event).collect()
-    }
-
-    pub async fn list_events_scoped(
-        &self,
-        run_id: Uuid,
         scope: &RunScope,
         after_sequence: i64,
     ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
@@ -315,35 +312,32 @@ impl RunStore {
                 "after_sequence must not be negative".into(),
             ));
         }
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM agent_runs
-                WHERE id = $1 AND tenant_id = $2 AND matter_id = $3
-            )",
-        )
-        .bind(run_id)
-        .bind(scope.tenant_id.0)
-        .bind(scope.matter_id.0)
-        .fetch_one(&self.pool)
-        .await?;
-        if !exists {
-            return Err(RunStoreError::NotFound);
-        }
-
         let query = format!(
-            "SELECT {EVENT_COLUMNS}
-             FROM agent_run_events
-             WHERE run_id = $1
-               AND tenant_id = $2
-               AND matter_id = $3
-               AND sequence > $4
-               AND redaction_class <> 'internal'
-             ORDER BY sequence"
+            "SELECT e.run_id, e.tenant_id, e.matter_id, e.sequence, e.type, e.payload,
+                    e.created_at, e.engine_event_id, e.operation_id, e.event_source,
+                    e.redaction_class
+             FROM agent_run_events e
+             JOIN agent_runs r
+               ON r.id = e.run_id
+              AND r.tenant_id = e.tenant_id
+              AND r.matter_id = e.matter_id
+             WHERE e.run_id = $1
+               AND r.tenant_id = $2
+               AND r.matter_id = $3
+               AND r.principal_kind = $4
+               AND r.principal_id = $5
+               AND r.actor_user_id IS NOT DISTINCT FROM $6
+               AND e.sequence > $7
+               AND e.redaction_class <> 'internal'
+             ORDER BY e.sequence"
         );
         let rows = sqlx::query(&query)
             .bind(run_id)
             .bind(scope.tenant_id.0)
             .bind(scope.matter_id.0)
+            .bind(&scope.principal_kind)
+            .bind(&scope.principal_id)
+            .bind(scope.actor_user_id.as_ref().map(|id| id.0))
             .bind(after_sequence)
             .fetch_all(&self.pool)
             .await?;
@@ -358,7 +352,7 @@ impl RunStore {
     }
 
     pub async fn request_cancel(&self, input: CancelRun) -> Result<RunRecord, RunStoreError> {
-        validate_actor(&input.actor)?;
+        validate_scope_actor(&input.scope, &input.actor)?;
         let mut transaction = self.pool.begin().await?;
         let current =
             fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
@@ -377,6 +371,7 @@ impl RunStore {
             &mut transaction,
             audit_event(
                 input.run_id,
+                &input.scope,
                 "cancel",
                 &input.actor.subject,
                 &input.actor.role,
@@ -386,7 +381,7 @@ impl RunStore {
         )
         .await?;
 
-        let record = fetch_run_by_id(&mut transaction, input.run_id).await?;
+        let record = fetch_scoped_run(&mut transaction, input.run_id, &input.scope).await?;
         transaction.commit().await?;
         Ok(record)
     }
@@ -394,19 +389,26 @@ impl RunStore {
     pub async fn transition_status(
         &self,
         run_id: Uuid,
+        scope: &RunScope,
         to: RunStatus,
         error_code: Option<&str>,
-        error_message: Option<&str>,
+        raw_error_message: Option<&str>,
     ) -> Result<RunRecord, RunStoreError> {
         let mut transaction = self.pool.begin().await?;
-        let current = fetch_run_for_update(&mut transaction, run_id).await?;
+        let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
         if current.status == to {
             transaction.commit().await?;
             return Ok(current);
         }
-        transition_status_in_transaction(&mut transaction, &current, to, error_code, error_message)
-            .await?;
-        let record = fetch_run_by_id(&mut transaction, run_id).await?;
+        transition_status_in_transaction(
+            &mut transaction,
+            &current,
+            to,
+            error_code,
+            raw_error_message,
+        )
+        .await?;
+        let record = fetch_scoped_run(&mut transaction, run_id, scope).await?;
         transaction.commit().await?;
         Ok(record)
     }
@@ -414,13 +416,14 @@ impl RunStore {
     pub async fn transition_status_owned(
         &self,
         run_id: Uuid,
+        scope: &RunScope,
         lease_owner: &str,
         to: RunStatus,
         error_code: Option<&str>,
-        error_message: Option<&str>,
+        raw_error_message: Option<&str>,
     ) -> Result<RunRecord, RunStoreError> {
         let mut transaction = self.pool.begin().await?;
-        let current = fetch_run_for_update(&mut transaction, run_id).await?;
+        let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
         if current.lease_owner.as_deref() != Some(lease_owner) {
             return Err(RunStoreError::LeaseLost);
         }
@@ -428,9 +431,15 @@ impl RunStore {
             transaction.commit().await?;
             return Ok(current);
         }
-        transition_status_in_transaction(&mut transaction, &current, to, error_code, error_message)
-            .await?;
-        let record = fetch_run_by_id(&mut transaction, run_id).await?;
+        transition_status_in_transaction(
+            &mut transaction,
+            &current,
+            to,
+            error_code,
+            raw_error_message,
+        )
+        .await?;
+        let record = fetch_scoped_run(&mut transaction, run_id, scope).await?;
         transaction.commit().await?;
         Ok(record)
     }
@@ -479,16 +488,26 @@ impl RunStore {
                  lease_expires_at = NOW() + ($4 * INTERVAL '1 second'),
                  started_at = COALESCE(started_at, NOW()),
                  updated_at = NOW()
-             WHERE id = $1",
+             WHERE id = $1
+               AND tenant_id = $5
+               AND matter_id = $6
+               AND principal_kind = $7
+               AND principal_id = $8
+               AND actor_user_id IS NOT DISTINCT FROM $9",
         )
         .bind(current.run_id)
         .bind(next_status.as_str())
         .bind(worker_id)
         .bind(lease_seconds)
+        .bind(current.tenant_id.0)
+        .bind(current.matter_id.0)
+        .bind(&current.principal_kind)
+        .bind(&current.principal_id)
+        .bind(current.actor_user_id.as_ref().map(|id| id.0))
         .execute(&mut *transaction)
         .await?;
 
-        let record = fetch_run_by_id(&mut transaction, current.run_id).await?;
+        let record = fetch_scoped_run(&mut transaction, current.run_id, &current.scope()).await?;
         transaction.commit().await?;
         Ok(Some(record))
     }
@@ -496,6 +515,7 @@ impl RunStore {
     pub async fn heartbeat(
         &self,
         run_id: Uuid,
+        scope: &RunScope,
         worker_id: &str,
         lease_ttl: Duration,
     ) -> Result<bool, RunStoreError> {
@@ -506,12 +526,22 @@ impl RunStore {
              SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
                  updated_at = NOW()
              WHERE id = $1
+               AND tenant_id = $4
+               AND matter_id = $5
+               AND principal_kind = $6
+               AND principal_id = $7
+               AND actor_user_id IS NOT DISTINCT FROM $8
                AND lease_owner = $2
                AND status IN ('running', 'cancelling')",
         )
         .bind(run_id)
         .bind(worker_id)
         .bind(lease_seconds)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
@@ -521,6 +551,7 @@ impl RunStore {
     pub async fn release_lease(
         &self,
         run_id: Uuid,
+        scope: &RunScope,
         worker_id: &str,
     ) -> Result<bool, RunStoreError> {
         let mut transaction = self.pool.begin().await?;
@@ -529,22 +560,50 @@ impl RunStore {
              SET lease_owner = NULL,
                  lease_expires_at = NULL,
                  updated_at = NOW()
-             WHERE id = $1 AND lease_owner = $2",
+             WHERE id = $1
+               AND lease_owner = $2
+               AND tenant_id = $3
+               AND matter_id = $4
+               AND principal_kind = $5
+               AND principal_id = $6
+               AND actor_user_id IS NOT DISTINCT FROM $7",
         )
         .bind(run_id)
         .bind(worker_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 
-    pub async fn stop_requested(&self, run_id: Uuid) -> Result<bool, RunStoreError> {
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM agent_runs WHERE id = $1")
-                .bind(run_id)
-                .fetch_optional(&self.pool)
-                .await?;
+    pub async fn stop_requested(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+    ) -> Result<bool, RunStoreError> {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status
+             FROM agent_runs
+             WHERE id = $1
+               AND tenant_id = $2
+               AND matter_id = $3
+               AND principal_kind = $4
+               AND principal_id = $5
+               AND actor_user_id IS NOT DISTINCT FROM $6",
+        )
+        .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
+        .fetch_optional(&self.pool)
+        .await?;
         let Some(status) = status else {
             return Err(RunStoreError::NotFound);
         };
@@ -554,19 +613,34 @@ impl RunStore {
     pub async fn committed_operation_result(
         &self,
         run_id: Uuid,
+        scope: &RunScope,
         operation_id: &str,
     ) -> Result<Option<Value>, RunStoreError> {
         Ok(sqlx::query_scalar(
-            "SELECT payload
-             FROM agent_run_events
-             WHERE run_id = $1
-               AND operation_id = $2
-               AND type = 'TOOL_CALL_END'
-               AND redaction_class <> 'internal'
-             ORDER BY sequence DESC
+            "SELECT e.payload
+             FROM agent_run_events e
+             JOIN agent_runs r
+               ON r.id = e.run_id
+              AND r.tenant_id = e.tenant_id
+              AND r.matter_id = e.matter_id
+             WHERE e.run_id = $1
+               AND r.tenant_id = $2
+               AND r.matter_id = $3
+               AND r.principal_kind = $4
+               AND r.principal_id = $5
+               AND r.actor_user_id IS NOT DISTINCT FROM $6
+               AND e.operation_id = $7
+               AND e.type = 'TOOL_CALL_END'
+               AND e.redaction_class <> 'internal'
+             ORDER BY e.sequence DESC
              LIMIT 1",
         )
         .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
         .bind(operation_id)
         .fetch_optional(&self.pool)
         .await?)
@@ -576,6 +650,7 @@ impl RunStore {
         &self,
         input: CreateRunArtifact,
     ) -> Result<RunArtifactReference, RunStoreError> {
+        validate_scope(&input.scope)?;
         if input.document_id.is_none() && input.artifact_uri.is_none() {
             return Err(RunStoreError::InvalidInput(
                 "an artifact reference requires document_id or artifact_uri".into(),
@@ -643,11 +718,16 @@ impl RunStore {
                 "SELECT run_id, tenant_id, matter_id, source_ref_id,
                         document_id, artifact_uri, purpose, state, lineage
                  FROM agent_run_artifacts
-                 WHERE run_id = $1 AND source_ref_id = $2
+                 WHERE run_id = $1
+                   AND tenant_id = $3
+                   AND matter_id = $4
+                   AND source_ref_id = $2
                  LIMIT 1",
             )
             .bind(input.run_id)
             .bind(&input.source_ref_id)
+            .bind(input.scope.tenant_id.0)
+            .bind(input.scope.matter_id.0)
             .fetch_one(&mut *transaction)
             .await?
         };
@@ -659,21 +739,50 @@ impl RunStore {
 
 async fn lock_client_run_key(
     transaction: &mut Transaction<'_, Postgres>,
+    scope: &RunScope,
     client_run_key: &str,
 ) -> Result<(), sqlx::Error> {
+    let actor_user_id = scope
+        .actor_user_id
+        .as_ref()
+        .map(|id| id.as_str())
+        .unwrap_or_default();
+    let lock_identity = format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        scope.tenant_id.as_str(),
+        scope.principal_kind,
+        scope.principal_id,
+        actor_user_id,
+        client_run_key
+    );
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(client_run_key)
+        .bind(lock_identity)
         .execute(&mut **transaction)
         .await?;
     Ok(())
 }
 
-async fn find_run_by_client_key(
+async fn find_scoped_run_by_client_key(
     transaction: &mut Transaction<'_, Postgres>,
+    scope: &RunScope,
     client_run_key: &str,
 ) -> Result<Option<RunRecord>, RunStoreError> {
-    let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE client_run_key = $1 LIMIT 2");
+    let query = format!(
+        "SELECT {RUN_COLUMNS}
+         FROM agent_runs
+         WHERE tenant_id = $1
+           AND matter_id = $2
+           AND principal_kind = $3
+           AND principal_id = $4
+           AND actor_user_id IS NOT DISTINCT FROM $5
+           AND client_run_key = $6"
+    );
     let rows = sqlx::query(&query)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
         .bind(client_run_key)
         .fetch_all(&mut **transaction)
         .await?;
@@ -685,24 +794,31 @@ async fn find_run_by_client_key(
     rows.into_iter().next().map(row_to_run).transpose()
 }
 
-fn same_client_scope(run: &RunRecord, scope: &RunScope, principal_id: &str) -> bool {
-    run.tenant_id == scope.tenant_id
-        && run.matter_id == scope.matter_id
-        && run.principal_id == principal_id
-}
-
-async fn fetch_run_for_update(
+async fn same_actor_used_key_elsewhere(
     transaction: &mut Transaction<'_, Postgres>,
-    run_id: Uuid,
-) -> Result<RunRecord, RunStoreError> {
-    let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1 FOR UPDATE");
-    sqlx::query(&query)
-        .bind(run_id)
-        .fetch_optional(&mut **transaction)
-        .await?
-        .map(row_to_run)
-        .transpose()?
-        .ok_or(RunStoreError::NotFound)
+    scope: &RunScope,
+    client_run_key: &str,
+) -> Result<bool, RunStoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1
+              FROM agent_runs
+             WHERE tenant_id = $1
+               AND matter_id <> $2
+               AND principal_kind = $3
+               AND principal_id = $4
+               AND actor_user_id IS NOT DISTINCT FROM $5
+               AND client_run_key = $6
+        )",
+    )
+    .bind(scope.tenant_id.0)
+    .bind(scope.matter_id.0)
+    .bind(&scope.principal_kind)
+    .bind(&scope.principal_id)
+    .bind(scope.actor_user_id.as_ref().map(|id| id.0))
+    .bind(client_run_key)
+    .fetch_one(&mut **transaction)
+    .await?)
 }
 
 async fn fetch_scoped_run_for_update(
@@ -713,13 +829,21 @@ async fn fetch_scoped_run_for_update(
     let query = format!(
         "SELECT {RUN_COLUMNS}
          FROM agent_runs
-         WHERE id = $1 AND tenant_id = $2 AND matter_id = $3
+         WHERE id = $1
+           AND tenant_id = $2
+           AND matter_id = $3
+           AND principal_kind = $4
+           AND principal_id = $5
+           AND actor_user_id IS NOT DISTINCT FROM $6
          FOR UPDATE"
     );
     sqlx::query(&query)
         .bind(run_id)
         .bind(scope.tenant_id.0)
         .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
         .fetch_optional(&mut **transaction)
         .await?
         .map(row_to_run)
@@ -727,13 +851,28 @@ async fn fetch_scoped_run_for_update(
         .ok_or(RunStoreError::NotFound)
 }
 
-async fn fetch_run_by_id(
+async fn fetch_scoped_run(
     transaction: &mut Transaction<'_, Postgres>,
     run_id: Uuid,
+    scope: &RunScope,
 ) -> Result<RunRecord, RunStoreError> {
-    let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1");
+    let query = format!(
+        "SELECT {RUN_COLUMNS}
+         FROM agent_runs
+         WHERE id = $1
+           AND tenant_id = $2
+           AND matter_id = $3
+           AND principal_kind = $4
+           AND principal_id = $5
+           AND actor_user_id IS NOT DISTINCT FROM $6"
+    );
     sqlx::query(&query)
         .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
         .fetch_optional(&mut **transaction)
         .await?
         .map(row_to_run)
@@ -746,20 +885,18 @@ async fn transition_status_in_transaction(
     current: &RunRecord,
     to: RunStatus,
     error_code: Option<&str>,
-    error_message: Option<&str>,
+    raw_error_message: Option<&str>,
 ) -> Result<(), RunStoreError> {
     transition_run_status(current.status, to)?;
-    let safe_error_message = error_message.map(sanitize_operator_message).transpose()?;
-    if error_message.is_some() && safe_error_message.is_none() {
-        return Err(RunStoreError::InvalidInput(
-            "error_message must contain operator-safe text".into(),
-        ));
-    }
     if let Some(code) = error_code {
-        validate_safe_text("error_code", code, 128)?;
+        validate_error_code(code)?;
     }
+    // Raw provider/stack/request/prompt text is intentionally never inspected
+    // or persisted. The public record is selected from an allowlist only.
+    let _ = raw_error_message;
+    let safe_error_message = public_error_message(error_code, to);
 
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE agent_runs
          SET status = $2,
              error_code = $3,
@@ -775,15 +912,28 @@ async fn transition_status_in_transaction(
              END,
              updated_at = NOW()
          WHERE id = $1
-           AND status = $5",
+           AND status = $5
+           AND tenant_id = $6
+           AND matter_id = $7
+           AND principal_kind = $8
+           AND principal_id = $9
+           AND actor_user_id IS NOT DISTINCT FROM $10",
     )
     .bind(current.run_id)
     .bind(to.as_str())
     .bind(error_code)
-    .bind(safe_error_message.as_deref())
+    .bind(safe_error_message)
     .bind(current.status.as_str())
+    .bind(current.tenant_id.0)
+    .bind(current.matter_id.0)
+    .bind(&current.principal_kind)
+    .bind(&current.principal_id)
+    .bind(current.actor_user_id.as_ref().map(|id| id.0))
     .execute(&mut **transaction)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(RunStoreError::NotFound);
+    }
     Ok(())
 }
 
@@ -791,6 +941,7 @@ async fn append_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     draft: RunEventDraft,
 ) -> Result<StoredRunEvent, RunStoreError> {
+    validate_scope(&draft.scope)?;
     validate_safe_text("event kind", &draft.kind, 128)?;
     if let Some(engine_event_id) = &draft.engine_event_id {
         validate_safe_text("engine_event_id", engine_event_id, 512)?;
@@ -799,16 +950,33 @@ async fn append_in_transaction(
         validate_safe_text("operation_id", operation_id, 512)?;
     }
 
-    let run = fetch_run_for_update(transaction, draft.run_id).await?;
+    let run = fetch_scoped_run_for_update(transaction, draft.run_id, &draft.scope).await?;
 
     if let Some(engine_event_id) = draft.engine_event_id.as_deref() {
         let query = format!(
-            "SELECT {EVENT_COLUMNS}
-             FROM agent_run_events
-             WHERE run_id = $1 AND engine_event_id = $2"
+            "SELECT e.run_id, e.tenant_id, e.matter_id, e.sequence, e.type, e.payload,
+                    e.created_at, e.engine_event_id, e.operation_id, e.event_source,
+                    e.redaction_class
+             FROM agent_run_events e
+             JOIN agent_runs r
+               ON r.id = e.run_id
+              AND r.tenant_id = e.tenant_id
+              AND r.matter_id = e.matter_id
+             WHERE e.run_id = $1
+               AND r.tenant_id = $2
+               AND r.matter_id = $3
+               AND r.principal_kind = $4
+               AND r.principal_id = $5
+               AND r.actor_user_id IS NOT DISTINCT FROM $6
+               AND e.engine_event_id = $7"
         );
         if let Some(existing) = sqlx::query(&query)
             .bind(draft.run_id)
+            .bind(draft.scope.tenant_id.0)
+            .bind(draft.scope.matter_id.0)
+            .bind(&draft.scope.principal_kind)
+            .bind(&draft.scope.principal_id)
+            .bind(draft.scope.actor_user_id.as_ref().map(|id| id.0))
             .bind(engine_event_id)
             .fetch_optional(&mut **transaction)
             .await?
@@ -825,10 +993,21 @@ async fn append_in_transaction(
         "UPDATE agent_runs
          SET last_event_sequence = last_event_sequence + 1,
              updated_at = NOW()
-         WHERE id = $1 AND last_event_sequence = $2",
+         WHERE id = $1
+           AND last_event_sequence = $2
+           AND tenant_id = $3
+           AND matter_id = $4
+           AND principal_kind = $5
+           AND principal_id = $6
+           AND actor_user_id IS NOT DISTINCT FROM $7",
     )
     .bind(draft.run_id)
     .bind(run.last_event_sequence)
+    .bind(draft.scope.tenant_id.0)
+    .bind(draft.scope.matter_id.0)
+    .bind(&draft.scope.principal_kind)
+    .bind(&draft.scope.principal_id)
+    .bind(draft.scope.actor_user_id.as_ref().map(|id| id.0))
     .execute(&mut **transaction)
     .await?;
     if advanced.rows_affected() != 1 {
@@ -882,12 +1061,29 @@ async fn append_in_transaction(
         ));
     };
     let query = format!(
-        "SELECT {EVENT_COLUMNS}
-         FROM agent_run_events
-         WHERE run_id = $1 AND engine_event_id = $2"
+        "SELECT e.run_id, e.tenant_id, e.matter_id, e.sequence, e.type, e.payload,
+                e.created_at, e.engine_event_id, e.operation_id, e.event_source,
+                e.redaction_class
+         FROM agent_run_events e
+         JOIN agent_runs r
+           ON r.id = e.run_id
+          AND r.tenant_id = e.tenant_id
+          AND r.matter_id = e.matter_id
+         WHERE e.run_id = $1
+           AND r.tenant_id = $2
+           AND r.matter_id = $3
+           AND r.principal_kind = $4
+           AND r.principal_id = $5
+           AND r.actor_user_id IS NOT DISTINCT FROM $6
+           AND e.engine_event_id = $7"
     );
     sqlx::query(&query)
         .bind(draft.run_id)
+        .bind(draft.scope.tenant_id.0)
+        .bind(draft.scope.matter_id.0)
+        .bind(&draft.scope.principal_kind)
+        .bind(&draft.scope.principal_id)
+        .bind(draft.scope.actor_user_id.as_ref().map(|id| id.0))
         .bind(engine_event_id)
         .fetch_optional(&mut **transaction)
         .await?
@@ -900,6 +1096,7 @@ async fn append_in_transaction(
 
 fn audit_event(
     run_id: Uuid,
+    scope: &RunScope,
     action: &str,
     actor_subject: &str,
     actor_role: &str,
@@ -921,6 +1118,7 @@ fn audit_event(
 
     RunEventDraft {
         run_id,
+        scope: scope.clone(),
         kind: "CUSTOM".to_string(),
         payload: serde_json::json!({
             "name": "audit_ref",
@@ -937,6 +1135,12 @@ fn row_to_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, RunStoreError> {
     let status: String = row
         .try_get("status")
         .map_err(|e| RunStoreError::InvalidData(e.to_string()))?;
+    let status = RunStatus::parse(&status)?;
+    let error_code: Option<String> = row
+        .try_get("error_code")
+        .map_err(|e| RunStoreError::InvalidData(e.to_string()))?;
+    let public_error_message =
+        public_error_message(error_code.as_deref(), status).map(str::to_string);
     Ok(RunRecord {
         run_id: row
             .try_get::<Uuid, _>("id")
@@ -980,7 +1184,7 @@ fn row_to_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, RunStoreError> {
         authority_source: row
             .try_get("authority_source")
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        status: RunStatus::parse(&status)?,
+        status,
         engine_status: row
             .try_get("engine_status")
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
@@ -1005,12 +1209,8 @@ fn row_to_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, RunStoreError> {
         last_event_sequence: row
             .try_get("last_event_sequence")
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        error_code: row
-            .try_get("error_code")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        error_message: row
-            .try_get("error_message")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        error_code,
+        error_message: public_error_message,
         created_at: row
             .try_get("created_at")
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
@@ -1128,11 +1328,34 @@ fn authority_for_engine(engine: &str) -> &str {
     }
 }
 
-fn validate_actor(actor: &crate::run_types::RunActor) -> Result<(), RunStoreError> {
+fn validate_scope(scope: &RunScope) -> Result<(), RunStoreError> {
+    validate_safe_text("principal_id", &scope.principal_id, 512)?;
+    validate_safe_text("principal_kind", &scope.principal_kind, 64)?;
+    if scope.actor_user_id.is_none() {
+        return Err(RunStoreError::InvalidInput(
+            "actor_user_id is required for a durable run identity".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_scope_actor(
+    scope: &RunScope,
+    actor: &crate::run_types::RunActor,
+) -> Result<(), RunStoreError> {
+    validate_scope(scope)?;
     validate_safe_text("principal_id", &actor.principal_id, 512)?;
     validate_safe_text("principal_kind", &actor.principal_kind, 64)?;
     validate_safe_text("actor_subject", &actor.subject, 512)?;
     validate_safe_text("actor_role", &actor.role, 128)?;
+    if scope.principal_kind != actor.principal_kind
+        || scope.principal_id != actor.principal_id
+        || scope.actor_user_id != actor.actor_user_id
+    {
+        return Err(RunStoreError::InvalidInput(
+            "run scope does not match the acting principal".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1154,13 +1377,39 @@ fn validate_safe_text(label: &str, value: &str, max_bytes: usize) -> Result<(), 
     Ok(())
 }
 
-fn sanitize_operator_message(message: &str) -> Result<String, RunStoreError> {
-    let sanitized = message
+fn validate_error_code(code: &str) -> Result<(), RunStoreError> {
+    validate_safe_text("error_code", code, 128)?;
+    if !code
         .chars()
-        .filter(|character| !character.is_control())
-        .take(1024)
-        .collect::<String>();
-    Ok(sanitized)
+        .all(|character| character.is_ascii_alphanumeric() || "_-.:".contains(character))
+    {
+        return Err(RunStoreError::InvalidInput(
+            "error_code must be a machine-readable identifier".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn public_error_message(error_code: Option<&str>, status: RunStatus) -> Option<&'static str> {
+    match status {
+        RunStatus::Cancelled => Some("The run was cancelled."),
+        RunStatus::InterruptedUnknown => {
+            Some("The run was interrupted; the outcome of in-flight work could not be determined.")
+        }
+        RunStatus::Failed => Some(match error_code {
+            Some("provider_error" | "provider_request_failed") => {
+                "The model provider could not complete the run."
+            }
+            Some("tool_error" | "tool_dispatch_failed") => "A tool could not complete the run.",
+            Some("journal_error" | "event_persistence_failed") => {
+                "The run could not persist required execution state."
+            }
+            Some("lease_lost") => "The run worker no longer owns the execution lease.",
+            Some("validation_error") => "The run input could not be processed.",
+            _ => "The run failed.",
+        }),
+        _ => None,
+    }
 }
 
 fn duration_seconds(duration: Duration) -> Result<i64, RunStoreError> {

@@ -150,6 +150,9 @@ pub fn transition_run_status(
 pub struct RunScope {
     pub tenant_id: TenantId,
     pub matter_id: MatterId,
+    pub principal_kind: String,
+    pub principal_id: String,
+    pub actor_user_id: Option<UserId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,6 +238,16 @@ impl RunRecord {
             events_url: format!("/api/runs/{}/events", self.run_id),
         }
     }
+
+    pub fn scope(&self) -> RunScope {
+        RunScope {
+            tenant_id: self.tenant_id.clone(),
+            matter_id: self.matter_id.clone(),
+            principal_kind: self.principal_kind.clone(),
+            principal_id: self.principal_id.clone(),
+            actor_user_id: self.actor_user_id.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -276,6 +289,7 @@ impl RunEventRedaction {
 #[derive(Clone, Debug)]
 pub struct RunEventDraft {
     pub run_id: Uuid,
+    pub scope: RunScope,
     pub kind: String,
     pub payload: Value,
     pub engine_event_id: Option<String>,

@@ -57,13 +57,11 @@ pub async fn create_run(
         .map_err(|_| ApiError::not_found("matter not found"))?;
 
     let actor = run_actor(&principal)?;
+    let scope = run_scope(&tenant_id, matter_id, &actor);
     let record = state
         .run_store
         .create_or_recover(CreateRun {
-            scope: RunScope {
-                tenant_id,
-                matter_id,
-            },
+            scope,
             actor,
             thread_id: input.thread_id,
             client_run_key: input.client_run_key,
@@ -114,13 +112,10 @@ pub async fn list_run_events(
         query.matter_id.as_deref(),
     )
     .await?;
-    let scope = RunScope {
-        tenant_id: record.tenant_id,
-        matter_id: record.matter_id,
-    };
+    let scope = record.scope();
     let events = state
         .run_store
-        .list_events_scoped(run_id, &scope, after_sequence)
+        .list_events(run_id, &scope, after_sequence)
         .await
         .map_err(map_store_error)?;
     Ok(Json(events))
@@ -145,10 +140,7 @@ pub async fn cancel_run(
         .run_store
         .request_cancel(CancelRun {
             run_id,
-            scope: RunScope {
-                tenant_id: record.tenant_id,
-                matter_id: record.matter_id,
-            },
+            scope: record.scope(),
             actor,
         })
         .await
@@ -199,10 +191,7 @@ pub async fn continue_run(
         .run_store
         .continue_run(ContinueRun {
             parent_run_id,
-            scope: RunScope {
-                tenant_id: parent.tenant_id,
-                matter_id: parent.matter_id,
-            },
+            scope: parent.scope(),
             actor,
             thread_id: input.thread_id,
             action_id: input.action_id,
@@ -221,30 +210,35 @@ async fn locate_scoped_run(
     requested_matter_id: Option<&str>,
 ) -> Result<RunRecord, ApiError> {
     let tenant_id = principal.tenant()?;
+    let actor = run_actor(principal)?;
     let record = if let Some(requested) = requested_matter_id {
         let matter_id = parse_matter_id(requested)?;
         principal
             .ensure_matter(&matter_id)
             .map_err(|_| ApiError::not_found("run not found"))?;
+        let scope = run_scope(&tenant_id, matter_id, &actor);
         store
-            .get_scoped(
-                run_id,
-                &RunScope {
-                    tenant_id,
-                    matter_id,
-                },
-            )
+            .get_scoped(run_id, &scope)
             .await
             .map_err(map_store_error)?
     } else {
         let located = store
-            .get_tenant_scoped(run_id, &tenant_id)
+            .get_tenant_scoped(
+                run_id,
+                &tenant_id,
+                &actor.principal_kind,
+                &actor.principal_id,
+                &actor.actor_user_id,
+            )
             .await
             .map_err(map_store_error)?;
         principal
             .ensure_matter(&located.matter_id)
             .map_err(|_| ApiError::not_found("run not found"))?;
-        located
+        store
+            .get_scoped(run_id, &located.scope())
+            .await
+            .map_err(map_store_error)?
     };
     Ok(record)
 }
@@ -262,6 +256,20 @@ fn run_actor(principal: &MatterPrincipal) -> Result<RunActor, ApiError> {
         actor_user_id,
         role: principal.audit_role().to_string(),
     })
+}
+
+fn run_scope(
+    tenant_id: &pacgate_core::TenantId,
+    matter_id: MatterId,
+    actor: &RunActor,
+) -> RunScope {
+    RunScope {
+        tenant_id: tenant_id.clone(),
+        matter_id,
+        principal_kind: actor.principal_kind.clone(),
+        principal_id: actor.principal_id.clone(),
+        actor_user_id: actor.actor_user_id.clone(),
+    }
 }
 
 fn parse_run_id(value: &str) -> Result<Uuid, ApiError> {

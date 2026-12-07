@@ -82,12 +82,33 @@ ALTER TABLE agent_runs
         REFERENCES users(id, tenant_id)
         ON DELETE SET NULL (actor_user_id);
 
-CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_client_run_key_unique
-    ON agent_runs (tenant_id, matter_id, principal_id, client_run_key)
-    WHERE client_run_key IS NOT NULL;
+-- Client idempotency is namespaced by the complete acting identity. Recreate
+-- the original Task 1 index when upgrading so a service subject that acts for
+-- two provisioned users is not collapsed into one run.
+DROP INDEX IF EXISTS agent_runs_client_run_key_unique;
+CREATE UNIQUE INDEX agent_runs_client_run_key_unique
+    ON agent_runs (
+        tenant_id,
+        matter_id,
+        principal_kind,
+        principal_id,
+        actor_user_id,
+        client_run_key
+    )
+    WHERE client_run_key IS NOT NULL
+      AND actor_user_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS idx_agent_runs_scope_status
-    ON agent_runs (tenant_id, matter_id, principal_id, status, created_at);
+DROP INDEX IF EXISTS idx_agent_runs_scope_status;
+CREATE INDEX idx_agent_runs_scope_status
+    ON agent_runs (
+        tenant_id,
+        matter_id,
+        principal_kind,
+        principal_id,
+        actor_user_id,
+        status,
+        created_at
+    );
 
 CREATE TABLE IF NOT EXISTS agent_run_events (
     run_id          UUID NOT NULL,
@@ -162,3 +183,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_run_artifacts_source_ref_unique
 
 CREATE INDEX IF NOT EXISTS idx_agent_run_artifacts_run
     ON agent_run_artifacts (tenant_id, matter_id, run_id);
+
+-- Public run errors are categorical. This also upgrades any row created by the
+-- first Task 3 implementation, which accepted arbitrary provider/operator text.
+UPDATE agent_runs
+   SET error_message = CASE
+       WHEN status = 'cancelled'
+           THEN 'The run was cancelled.'
+       WHEN status = 'interrupted_unknown'
+           THEN 'The run was interrupted; the outcome of in-flight work could not be determined.'
+       WHEN status = 'failed' AND error_code IN ('provider_error', 'provider_request_failed')
+           THEN 'The model provider could not complete the run.'
+       WHEN status = 'failed' AND error_code IN ('tool_error', 'tool_dispatch_failed')
+           THEN 'A tool could not complete the run.'
+       WHEN status = 'failed' AND error_code IN ('journal_error', 'event_persistence_failed')
+           THEN 'The run could not persist required execution state.'
+       WHEN status = 'failed' AND error_code = 'lease_lost'
+           THEN 'The run worker no longer owns the execution lease.'
+       WHEN status = 'failed' AND error_code = 'validation_error'
+           THEN 'The run input could not be processed.'
+       WHEN status = 'failed'
+           THEN 'The run failed.'
+       ELSE NULL
+   END
+ WHERE error_message IS NOT NULL;

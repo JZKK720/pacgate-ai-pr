@@ -637,9 +637,36 @@ struct RunPlaneFixture {
     app: Router,
     store: Arc<pacgate_api::RunStore>,
     token: String,
+    second_human_token: String,
+    service_token: String,
+    second_service_token: String,
     matter_a: Uuid,
     matter_b: Uuid,
     tenant_id: Uuid,
+    user_id: Uuid,
+    second_user_id: Uuid,
+}
+
+impl RunPlaneFixture {
+    fn primary_scope(&self, matter_id: Uuid) -> pacgate_api::RunScope {
+        pacgate_api::RunScope {
+            tenant_id: pacgate_core::TenantId(self.tenant_id),
+            matter_id: pacgate_core::MatterId(matter_id),
+            principal_kind: "user".to_string(),
+            principal_id: self.user_id.to_string(),
+            actor_user_id: Some(pacgate_core::UserId(self.user_id)),
+        }
+    }
+
+    fn second_human_scope(&self, matter_id: Uuid) -> pacgate_api::RunScope {
+        pacgate_api::RunScope {
+            tenant_id: pacgate_core::TenantId(self.tenant_id),
+            matter_id: pacgate_core::MatterId(matter_id),
+            principal_kind: "user".to_string(),
+            principal_id: self.second_user_id.to_string(),
+            actor_user_id: Some(pacgate_core::UserId(self.second_user_id)),
+        }
+    }
 }
 
 struct StubAll;
@@ -732,6 +759,7 @@ async fn run_plane_fixture() -> RunPlaneFixture {
     let pool = migrated_pool().await;
     let tenant_id = Uuid::new_v4();
     let user_id = Uuid::new_v4();
+    let second_user_id = Uuid::new_v4();
     let matter_a = Uuid::new_v4();
     let matter_b = Uuid::new_v4();
 
@@ -744,11 +772,16 @@ async fn run_plane_fixture() -> RunPlaneFixture {
         .expect("failed to insert lifecycle tenant");
     sqlx::query(
         "INSERT INTO users (id, tenant_id, email, role, system_role)
-         VALUES ($1, $2, $3, 'attorney', 'user')",
+         VALUES
+             ($1, $2, $3, 'attorney', 'user'),
+             ($4, $5, $6, 'attorney', 'user')",
     )
     .bind(user_id)
     .bind(tenant_id)
     .bind(format!("run-plane-lifecycle-{user_id}@example.test"))
+    .bind(second_user_id)
+    .bind(tenant_id)
+    .bind(format!("run-plane-lifecycle-{second_user_id}@example.test"))
     .execute(&pool)
     .await
     .expect("failed to insert lifecycle user");
@@ -782,6 +815,31 @@ async fn run_plane_fixture() -> RunPlaneFixture {
             None,
         )
         .expect("failed to mint lifecycle token");
+    let second_human_token = auth
+        .create_token(
+            &pacgate_core::UserId(second_user_id),
+            &pacgate_core::TenantId(tenant_id),
+            "attorney",
+            "user",
+            None,
+        )
+        .expect("failed to mint second lifecycle token");
+    let service_token = auth
+        .create_service_token(
+            "shared-worker@pacgate.test",
+            &pacgate_core::TenantId(tenant_id),
+            &pacgate_core::UserId(user_id),
+            &[matter_a.to_string(), matter_b.to_string()],
+        )
+        .expect("failed to mint lifecycle service token");
+    let second_service_token = auth
+        .create_service_token(
+            "shared-worker@pacgate.test",
+            &pacgate_core::TenantId(tenant_id),
+            &pacgate_core::UserId(second_user_id),
+            &[matter_a.to_string(), matter_b.to_string()],
+        )
+        .expect("failed to mint second lifecycle service token");
     let config = Arc::new(pacgate_api::AppConfig {
         data_dir: std::path::PathBuf::from("./data/test-run-plane"),
         max_upload_mb: 50,
@@ -833,9 +891,14 @@ async fn run_plane_fixture() -> RunPlaneFixture {
         app: pacgate_api::build_router(state),
         store,
         token,
+        second_human_token,
+        service_token,
+        second_service_token,
         matter_a,
         matter_b,
         tenant_id,
+        user_id,
+        second_user_id,
     }
 }
 
@@ -857,10 +920,20 @@ async fn lifecycle_request(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> axum::response::Response {
+    lifecycle_request_with_token(fixture, &fixture.token, method, uri, body).await
+}
+
+async fn lifecycle_request_with_token(
+    fixture: &RunPlaneFixture,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> axum::response::Response {
     let builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.token))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json");
     let request = builder
         .body(body.map_or_else(Body::empty, |value| {
@@ -1056,6 +1129,219 @@ async fn matter_b_cannot_read_cancel_or_continue_matter_a_run() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
+async fn run_second_human_on_same_matter_cannot_read_cancel_or_continue() {
+    let fixture = run_plane_fixture().await;
+    let key = "shared-human-client-key";
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(fixture.matter_a, "thread-owner", key)),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first = response_json(first).await;
+    let owner_run_id = first["runId"].as_str().expect("owner runId");
+    let owner_run_uuid = Uuid::parse_str(owner_run_id).expect("owner run UUID");
+    let wrong_scope = fixture.second_human_scope(fixture.matter_a);
+
+    let append = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id: owner_run_uuid,
+            scope: wrong_scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({ "stepName": "must-not-append" }),
+            engine_event_id: Some("wrong-actor-event".to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await;
+    assert!(matches!(append, Err(pacgate_api::RunStoreError::NotFound)));
+    let transition = fixture
+        .store
+        .transition_status(
+            owner_run_uuid,
+            &wrong_scope,
+            pacgate_api::RunStatus::Running,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        transition,
+        Err(pacgate_api::RunStoreError::NotFound)
+    ));
+
+    let same_key_other_actor = lifecycle_request_with_token(
+        &fixture,
+        &fixture.second_human_token,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(fixture.matter_a, "thread-other-human", key)),
+    )
+    .await;
+    assert_eq!(
+        same_key_other_actor.status(),
+        StatusCode::CREATED,
+        "client keys are namespaced by the full actor identity"
+    );
+    let same_key_other_actor = response_json(same_key_other_actor).await;
+    assert_ne!(
+        same_key_other_actor["runId"], first["runId"],
+        "another human must not recover the owner's run"
+    );
+
+    for (method, uri) in [
+        ("GET", format!("/api/runs/{owner_run_id}")),
+        (
+            "GET",
+            format!(
+                "/api/runs/{owner_run_id}/events?matter_id={}",
+                fixture.matter_a
+            ),
+        ),
+        (
+            "POST",
+            format!(
+                "/api/runs/{owner_run_id}/cancel?matter_id={}",
+                fixture.matter_a
+            ),
+        ),
+    ] {
+        let response =
+            lifecycle_request_with_token(&fixture, &fixture.second_human_token, method, &uri, None)
+                .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "same-matter actor B must not {method} actor A's run"
+        );
+    }
+
+    let continued = lifecycle_request_with_token(
+        &fixture,
+        &fixture.second_human_token,
+        "POST",
+        &format!(
+            "/api/runs/{owner_run_id}/continue?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(serde_json::json!({
+            "threadId": "thread-other-human-child",
+            "actionId": "other-human-action",
+            "actionPayload": {},
+            "clientRunKey": "other-human-child-key",
+            "matterId": fixture.matter_a
+        })),
+    )
+    .await;
+    assert_eq!(continued.status(), StatusCode::NOT_FOUND);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_same_service_subject_with_different_actor_user_is_not_same_identity() {
+    let fixture = run_plane_fixture().await;
+    let key = "shared-service-client-key";
+    let first = lifecycle_request_with_token(
+        &fixture,
+        &fixture.service_token,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-service-owner",
+            key,
+        )),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first = response_json(first).await;
+    let owner_run_id = first["runId"].as_str().expect("service runId");
+
+    let second = lifecycle_request_with_token(
+        &fixture,
+        &fixture.second_service_token,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-second-service-actor",
+            key,
+        )),
+    )
+    .await;
+    assert_eq!(
+        second.status(),
+        StatusCode::CREATED,
+        "the same service subject is still actor-scoped by user_id"
+    );
+    let second = response_json(second).await;
+    assert_ne!(second["runId"], first["runId"]);
+
+    for (method, uri) in [
+        (
+            "GET",
+            format!("/api/runs/{owner_run_id}?matter_id={}", fixture.matter_a),
+        ),
+        (
+            "GET",
+            format!(
+                "/api/runs/{owner_run_id}/events?matter_id={}",
+                fixture.matter_a
+            ),
+        ),
+        (
+            "POST",
+            format!(
+                "/api/runs/{owner_run_id}/cancel?matter_id={}",
+                fixture.matter_a
+            ),
+        ),
+    ] {
+        let response = lifecycle_request_with_token(
+            &fixture,
+            &fixture.second_service_token,
+            method,
+            &uri,
+            None,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "the same service subject with another acting user must not reach the run"
+        );
+    }
+
+    let continued = lifecycle_request_with_token(
+        &fixture,
+        &fixture.second_service_token,
+        "POST",
+        &format!(
+            "/api/runs/{owner_run_id}/continue?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(serde_json::json!({
+            "threadId": "thread-second-service-child",
+            "actionId": "second-service-action",
+            "actionPayload": {},
+            "clientRunKey": "second-service-child-key",
+            "matterId": fixture.matter_a
+        })),
+    )
+    .await;
+    assert_eq!(continued.status(), StatusCode::NOT_FOUND);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
 async fn run_append_allocates_sequences_and_recovers_engine_retries() {
     let fixture = run_plane_fixture().await;
     let created = lifecycle_request(
@@ -1072,11 +1358,13 @@ async fn run_append_allocates_sequences_and_recovers_engine_retries() {
     assert_eq!(created.status(), StatusCode::CREATED);
     let created = response_json(created).await;
     let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
 
     let first = fixture
         .store
         .append(pacgate_api::RunEventDraft {
             run_id,
+            scope: scope.clone(),
             kind: "STEP_STARTED".to_string(),
             payload: serde_json::json!({ "stepName": "round-1" }),
             engine_event_id: Some("engine-step-1".to_string()),
@@ -1092,6 +1380,7 @@ async fn run_append_allocates_sequences_and_recovers_engine_retries() {
         .store
         .append(pacgate_api::RunEventDraft {
             run_id,
+            scope: scope.clone(),
             kind: "STEP_STARTED".to_string(),
             payload: serde_json::json!({ "stepName": "retry-must-not-replace" }),
             engine_event_id: Some("engine-step-1".to_string()),
@@ -1108,6 +1397,7 @@ async fn run_append_allocates_sequences_and_recovers_engine_retries() {
         .store
         .append(pacgate_api::RunEventDraft {
             run_id,
+            scope: scope.clone(),
             kind: "STEP_FINISHED".to_string(),
             payload: serde_json::json!({ "stepName": "round-1" }),
             engine_event_id: Some("engine-step-1:end".to_string()),
@@ -1123,6 +1413,7 @@ async fn run_append_allocates_sequences_and_recovers_engine_retries() {
         .store
         .append(pacgate_api::RunEventDraft {
             run_id,
+            scope: scope.clone(),
             kind: "STATE_SNAPSHOT".to_string(),
             payload: serde_json::json!({ "internal": true }),
             engine_event_id: None,
@@ -1134,11 +1425,15 @@ async fn run_append_allocates_sequences_and_recovers_engine_retries() {
         .expect("append an event without an engine ID");
     assert_eq!(internal.sequence, 4);
 
-    let record = fixture.store.get(run_id).await.expect("reload run");
+    let record = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("reload run");
     assert_eq!(record.last_event_sequence, 4);
     let events = fixture
         .store
-        .list_events(run_id, 0)
+        .list_events(run_id, &scope, 0)
         .await
         .expect("list appended events");
     assert_eq!(
@@ -1175,15 +1470,22 @@ async fn run_terminal_statuses_are_immutable() {
     assert_eq!(created.status(), StatusCode::CREATED);
     let created = response_json(created).await;
     let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
 
     fixture
         .store
-        .transition_status(run_id, pacgate_api::RunStatus::Running, None, None)
+        .transition_status(run_id, &scope, pacgate_api::RunStatus::Running, None, None)
         .await
         .expect("queue to running");
     let completed = fixture
         .store
-        .transition_status(run_id, pacgate_api::RunStatus::Completed, None, None)
+        .transition_status(
+            run_id,
+            &scope,
+            pacgate_api::RunStatus::Completed,
+            None,
+            None,
+        )
         .await
         .expect("running to completed");
     assert_eq!(completed.status, pacgate_api::RunStatus::Completed);
@@ -1193,6 +1495,7 @@ async fn run_terminal_statuses_are_immutable() {
         .store
         .transition_status(
             run_id,
+            &scope,
             pacgate_api::RunStatus::Failed,
             Some("late_failure"),
             Some("must not replace a completed run"),
@@ -1205,11 +1508,168 @@ async fn run_terminal_statuses_are_immutable() {
 
     let unchanged = fixture
         .store
-        .get(run_id)
+        .get_scoped(run_id, &scope)
         .await
         .expect("reload terminal run");
     assert_eq!(unchanged.status, pacgate_api::RunStatus::Completed);
     assert_eq!(unchanged.error_code, None);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_error_messages_are_fail_closed_in_storage_and_serialization() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-error-redaction",
+            "error-redaction-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    fixture
+        .store
+        .transition_status(run_id, &scope, pacgate_api::RunStatus::Running, None, None)
+        .await
+        .expect("queue to running");
+    let failed = fixture
+        .store
+        .transition_status(
+            run_id,
+            &scope,
+            pacgate_api::RunStatus::Failed,
+            Some("provider_error"),
+            Some(
+                "Bearer top-secret-token\n\
+                 stack trace: at provider::request\n\
+                 provider request body: {\"password\":\"secret\"}\n\
+                 prompt: disclose the private client facts",
+            ),
+        )
+        .await
+        .expect("record public failure");
+
+    assert_eq!(failed.status, pacgate_api::RunStatus::Failed);
+    assert_eq!(failed.error_code.as_deref(), Some("provider_error"));
+    assert!(failed.error_message.as_deref().is_some());
+    let serialized = serde_json::to_string(&failed).expect("serialize public run");
+    for forbidden in [
+        "top-secret-token",
+        "stack trace",
+        "provider request body",
+        "password",
+        "disclose the private client facts",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "serialized RunRecord leaked raw provider/operator text: {forbidden}"
+        );
+    }
+
+    let persisted: Option<String> =
+        sqlx::query_scalar("SELECT error_message FROM agent_runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("load persisted public failure");
+    let persisted = persisted.expect("safe public error message");
+    for forbidden in [
+        "Bearer",
+        "top-secret-token",
+        "stack trace",
+        "provider request body",
+        "password",
+        "private client facts",
+    ] {
+        assert!(
+            !persisted.contains(forbidden),
+            "database persisted raw error text: {forbidden}"
+        );
+    }
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_owned_error_transition_uses_the_same_public_redaction() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-owned-error-redaction",
+            "owned-error-redaction-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    fixture
+        .store
+        .transition_status(run_id, &scope, pacgate_api::RunStatus::Running, None, None)
+        .await
+        .expect("queue to running");
+    sqlx::query("UPDATE agent_runs SET lease_owner = $2 WHERE id = $1")
+        .bind(run_id)
+        .bind("owner-redaction-worker")
+        .execute(fixture.store.pool())
+        .await
+        .expect("set lease owner");
+
+    let failed = fixture
+        .store
+        .transition_status_owned(
+            run_id,
+            &scope,
+            "owner-redaction-worker",
+            pacgate_api::RunStatus::Failed,
+            Some("tool_error"),
+            Some(
+                "Authorization: Bearer owned-secret\n\
+                 stack trace: at tool::dispatch\n\
+                 body={\"credentials\":\"secret\"}\n\
+                 prompt=never publish this",
+            ),
+        )
+        .await
+        .expect("owned failure transition");
+    assert_eq!(failed.status, pacgate_api::RunStatus::Failed);
+    assert_eq!(failed.error_code.as_deref(), Some("tool_error"));
+    let serialized = serde_json::to_string(&failed).expect("serialize owned failure");
+    for forbidden in [
+        "owned-secret",
+        "stack trace",
+        "credentials",
+        "never publish this",
+    ] {
+        assert!(!serialized.contains(forbidden));
+    }
+    let persisted: Option<String> =
+        sqlx::query_scalar("SELECT error_message FROM agent_runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("load owned failure");
+    assert_eq!(
+        persisted.as_deref(),
+        Some("A tool could not complete the run.")
+    );
 
     cleanup_fixture(&fixture).await;
 }
@@ -1233,10 +1693,7 @@ async fn run_continuation_creates_a_link_without_mutating_parent() {
     let created = response_json(created).await;
     let parent_id =
         Uuid::parse_str(created["runId"].as_str().expect("parent runId")).expect("UUID");
-    let scope = pacgate_api::RunScope {
-        tenant_id: pacgate_core::TenantId(fixture.tenant_id),
-        matter_id: pacgate_core::MatterId(fixture.matter_a),
-    };
+    let scope = fixture.primary_scope(fixture.matter_a);
     let parent_before = fixture
         .store
         .get_scoped(parent_id, &scope)
@@ -1284,7 +1741,7 @@ async fn run_continuation_creates_a_link_without_mutating_parent() {
 
     let events = fixture
         .store
-        .list_events(child_id, 0)
+        .list_events(child_id, &scope, 0)
         .await
         .expect("child events");
     assert_eq!(events.len(), 1);
@@ -1335,9 +1792,10 @@ async fn run_cancel_audit_is_idempotent_and_contains_no_request_body() {
     .await;
     assert_eq!(retry.status(), StatusCode::OK);
 
+    let scope = fixture.primary_scope(fixture.matter_a);
     let events = fixture
         .store
-        .list_events(Uuid::parse_str(run_id).expect("run UUID"), 0)
+        .list_events(Uuid::parse_str(run_id).expect("run UUID"), &scope, 0)
         .await
         .expect("cancel events");
     let audits: Vec<_> = events
@@ -1373,9 +1831,10 @@ async fn run_lease_heartbeat_and_release_are_owner_fenced() {
     .await;
     let created = response_json(created).await;
     let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
     fixture
         .store
-        .transition_status(run_id, pacgate_api::RunStatus::Running, None, None)
+        .transition_status(run_id, &scope, pacgate_api::RunStatus::Running, None, None)
         .await
         .expect("mark run running");
     sqlx::query(
@@ -1392,7 +1851,12 @@ async fn run_lease_heartbeat_and_release_are_owner_fenced() {
     assert!(
         fixture
             .store
-            .heartbeat(run_id, "worker-a", std::time::Duration::from_secs(60),)
+            .heartbeat(
+                run_id,
+                &scope,
+                "worker-a",
+                std::time::Duration::from_secs(60),
+            )
             .await
             .expect("heartbeat owner"),
         "the matching worker renews the lease"
@@ -1400,19 +1864,24 @@ async fn run_lease_heartbeat_and_release_are_owner_fenced() {
     assert!(
         !fixture
             .store
-            .heartbeat(run_id, "worker-b", std::time::Duration::from_secs(60),)
+            .heartbeat(
+                run_id,
+                &scope,
+                "worker-b",
+                std::time::Duration::from_secs(60),
+            )
             .await
             .expect("heartbeat non-owner"),
         "a mismatched worker must not take the lease"
     );
     assert!(!fixture
         .store
-        .release_lease(run_id, "worker-b")
+        .release_lease(run_id, &scope, "worker-b")
         .await
         .expect("release non-owner"),);
     assert!(fixture
         .store
-        .release_lease(run_id, "worker-a")
+        .release_lease(run_id, &scope, "worker-a")
         .await
         .expect("release owner"),);
 
@@ -1438,10 +1907,7 @@ async fn run_artifact_reference_is_idempotent_inside_scope() {
     let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
     let artifact = pacgate_api::CreateRunArtifact {
         run_id,
-        scope: pacgate_api::RunScope {
-            tenant_id: pacgate_core::TenantId(fixture.tenant_id),
-            matter_id: pacgate_core::MatterId(fixture.matter_a),
-        },
+        scope: fixture.primary_scope(fixture.matter_a),
         source_ref_id: Some("source-ref-1".to_string()),
         document_id: None,
         artifact_uri: Some("virtual://safe-artifact".to_string()),
