@@ -9,12 +9,14 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use pacgate_core::{
     AgentMessage, CitationRef, DocumentId, LlmTier, MatterId, MessageId, PacgateError, Result,
     ToolCall, ToolResult,
 };
 use pacgate_llm::{ChatMessage, LlmRouter, OaiFunctionDef, OaiTool};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{info, instrument, warn};
 
 pub mod workflow_executor;
@@ -654,6 +656,74 @@ pub struct AgentTurnResult {
     pub max_rounds_reached: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct AgentRunContext {
+    pub run_id: uuid::Uuid,
+    pub matter_id: MatterId,
+}
+
+impl AgentRunContext {
+    pub fn operation_id(
+        &self,
+        round_id: &str,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+    ) -> String {
+        let material = serde_json::json!({
+            "run_id": self.run_id,
+            "round_id": round_id,
+            "tool_name": tool_name,
+            "argument_digest": json_digest(arguments),
+        });
+        json_digest(&material)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEventKind {
+    RoundStart {
+        round: u32,
+    },
+    ToolArgs {
+        arguments: serde_json::Value,
+    },
+    ToolStart,
+    ToolEnd {
+        is_error: bool,
+    },
+    RoundEnd {
+        tool_call_count: usize,
+        had_error: bool,
+    },
+    Final {
+        result: AgentTurnResult,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentEventEnvelope {
+    pub engine_event_id: String,
+    pub matter_id: MatterId,
+    pub round_id: String,
+    pub tool_call_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub operation_id: Option<String>,
+    pub argument_digest: Option<String>,
+    pub result_digest: Option<String>,
+    pub kind: AgentEventKind,
+}
+
+#[async_trait]
+pub trait AgentEventSink: Send + Sync {
+    async fn append(&self, event: AgentEventEnvelope) -> Result<()>;
+}
+
+#[async_trait]
+pub trait RunCancellation: Send + Sync {
+    async fn stop_requested(&self) -> Result<bool>;
+}
+
 pub struct AgentLoop {
     pub router: Arc<LlmRouter>,
     pub dispatcher: Arc<ToolDispatcher>,
@@ -673,18 +743,131 @@ pub struct AgentLoop {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    ToolStart { name: String },
-    ToolEnd { name: String, is_error: bool },
-    RoundStart { round: u32 },
+    ToolStart {
+        name: String,
+    },
+    ToolEnd {
+        name: String,
+        is_error: bool,
+    },
+    RoundStart {
+        round: u32,
+    },
     /// A pre-serialised terminal frame (text / citations / done / error).
     ///
     /// The concrete payload type lives in `pacgate-api`, so it is serialised where
     /// it is known and carried here opaquely. Keeping the final answer on the same
     /// channel as the progress frames is what stops it being dropped when the turn
     /// runs in a detached task.
-    Final { payload: String },
+    Final {
+        payload: String,
+    },
 }
 
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut keys = object.keys().collect::<Vec<_>>();
+            keys.sort_unstable();
+            let fields = keys
+                .into_iter()
+                .map(|key| {
+                    let encoded_key =
+                        serde_json::to_string(key).expect("JSON object key must serialize");
+                    let encoded_value = canonical_json(
+                        object
+                            .get(key)
+                            .expect("JSON object key was collected from the same object"),
+                    );
+                    format!("{encoded_key}:{encoded_value}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{fields}}}")
+        }
+        serde_json::Value::Array(items) => {
+            let items = items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{items}]")
+        }
+        value => serde_json::to_string(value).expect("JSON value must serialize"),
+    }
+}
+
+fn json_digest(value: &serde_json::Value) -> String {
+    let digest = Sha256::digest(canonical_json(value).as_bytes());
+    format!("{digest:x}")
+}
+
+fn tool_event_envelope(
+    context: &AgentRunContext,
+    round_id: &str,
+    call: &ToolCall,
+    kind: AgentEventKind,
+) -> AgentEventEnvelope {
+    let engine_event_id = match &kind {
+        AgentEventKind::ToolArgs { .. } => format!("{}:{}", context.run_id, call.id),
+        AgentEventKind::ToolStart => format!("{}:{}:start", context.run_id, call.id),
+        AgentEventKind::ToolEnd { .. } => format!("{}:{}:end", context.run_id, call.id),
+        _ => unreachable!("tool event envelopes only carry tool event kinds"),
+    };
+    let result_digest = match &kind {
+        AgentEventKind::ToolEnd { is_error } => {
+            Some(json_digest(&serde_json::json!({ "ok": !is_error })))
+        }
+        _ => None,
+    };
+
+    AgentEventEnvelope {
+        engine_event_id,
+        matter_id: context.matter_id.clone(),
+        round_id: round_id.to_string(),
+        tool_call_id: Some(call.id.clone()),
+        tool_name: Some(call.tool_name.clone()),
+        operation_id: Some(context.operation_id(round_id, &call.tool_name, &call.arguments)),
+        argument_digest: Some(json_digest(&call.arguments)),
+        result_digest,
+        kind,
+    }
+}
+
+fn round_event_envelope(
+    context: &AgentRunContext,
+    round_id: &str,
+    kind: AgentEventKind,
+) -> AgentEventEnvelope {
+    let phase = match &kind {
+        AgentEventKind::RoundStart { .. } => "start",
+        AgentEventKind::RoundEnd { .. } => "end",
+        AgentEventKind::Final { .. } => "final",
+        _ => unreachable!("round event envelopes only carry round or final event kinds"),
+    };
+
+    AgentEventEnvelope {
+        engine_event_id: if matches!(&kind, AgentEventKind::Final { .. }) {
+            format!("{}:final", context.run_id)
+        } else {
+            format!("{}:{round_id}:{phase}", context.run_id)
+        },
+        matter_id: context.matter_id.clone(),
+        round_id: round_id.to_string(),
+        tool_call_id: None,
+        tool_name: None,
+        operation_id: None,
+        argument_digest: None,
+        result_digest: None,
+        kind,
+    }
+}
+
+struct DurableRunControl<'a> {
+    context: &'a AgentRunContext,
+    sink: &'a dyn AgentEventSink,
+    cancellation: &'a dyn RunCancellation,
+}
 
 impl AgentLoop {
     pub fn new(router: Arc<LlmRouter>, dispatcher: Arc<ToolDispatcher>) -> Self {
@@ -696,6 +879,46 @@ impl AgentLoop {
         }
     }
 
+    async fn append_round_event(
+        control: Option<&DurableRunControl<'_>>,
+        round_id: &str,
+        kind: AgentEventKind,
+    ) -> Result<()> {
+        if let Some(control) = control {
+            control
+                .sink
+                .append(round_event_envelope(control.context, round_id, kind))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn append_tool_event(
+        control: Option<&DurableRunControl<'_>>,
+        round_id: &str,
+        call: &ToolCall,
+        kind: AgentEventKind,
+    ) -> Result<()> {
+        if let Some(control) = control {
+            control
+                .sink
+                .append(tool_event_envelope(control.context, round_id, call, kind))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_run_active(control: Option<&DurableRunControl<'_>>) -> Result<()> {
+        if let Some(control) = control {
+            if control.cancellation.stop_requested().await? {
+                return Err(PacgateError::Internal(anyhow::anyhow!(
+                    "agent run cancelled before the next step"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     #[instrument(skip(self, history, persona_prompt))]
     pub async fn run(
         &self,
@@ -704,8 +927,14 @@ impl AgentLoop {
         persona_prompt: Option<&str>,
         matter_id: Option<&MatterId>,
     ) -> Result<AgentTurnResult> {
-        self.run_with_router(&self.router, history, user_message, persona_prompt, matter_id)
-            .await
+        self.run_with_router(
+            &self.router,
+            history,
+            user_message,
+            persona_prompt,
+            matter_id,
+        )
+        .await
     }
 
     /// Run one agent turn using an explicit router. Used by the API layer to
@@ -745,6 +974,59 @@ impl AgentLoop {
         matter_id: Option<&MatterId>,
         progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
     ) -> Result<AgentTurnResult> {
+        self.run_with_router_inner(
+            router,
+            history,
+            user_message,
+            persona_prompt,
+            matter_id,
+            progress,
+            None,
+        )
+        .await
+    }
+
+    /// Run one controlled turn and durably append each event boundary before
+    /// continuing. This is deliberately separate from the lossy progress
+    /// callback used by ordinary chat streaming.
+    #[instrument(skip(self, router, history, persona_prompt, context, sink, cancellation))]
+    pub async fn run_with_router_and_control(
+        &self,
+        router: &Arc<LlmRouter>,
+        history: Vec<AgentMessage>,
+        user_message: &str,
+        persona_prompt: Option<&str>,
+        context: &AgentRunContext,
+        sink: &dyn AgentEventSink,
+        cancellation: &dyn RunCancellation,
+    ) -> Result<AgentTurnResult> {
+        let control = DurableRunControl {
+            context,
+            sink,
+            cancellation,
+        };
+        self.run_with_router_inner(
+            router,
+            history,
+            user_message,
+            persona_prompt,
+            Some(&context.matter_id),
+            None,
+            Some(&control),
+        )
+        .await
+    }
+
+    async fn run_with_router_inner(
+        &self,
+        router: &Arc<LlmRouter>,
+        history: Vec<AgentMessage>,
+        user_message: &str,
+        persona_prompt: Option<&str>,
+        matter_id: Option<&MatterId>,
+        progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
+        control: Option<&DurableRunControl<'_>>,
+    ) -> Result<AgentTurnResult> {
         let llm = router.get(self.tier)?;
         let tools = tool_definitions();
 
@@ -781,12 +1063,48 @@ impl AgentLoop {
             std::collections::HashSet::new();
         let mut consecutive_failed_rounds = 0u32;
         let mut last_model_text: Option<String> = None;
+        let mut rounds_started = 0u32;
 
         for round in 0..self.max_rounds {
+            let round_id = format!("round-{round}");
+            Self::ensure_run_active(control).await?;
+            Self::append_round_event(
+                control,
+                &round_id,
+                AgentEventKind::RoundStart { round },
+            )
+            .await?;
+            rounds_started += 1;
             if let Some(emit) = progress {
                 emit(AgentEvent::RoundStart { round });
             }
-            let (content, tool_calls) = llm.complete(messages.clone(), tools.clone()).await?;
+            let (content, tool_calls) = match llm.complete(messages.clone(), tools.clone()).await {
+                Ok(response) => response,
+                Err(error) => {
+                    Self::append_round_event(
+                        control,
+                        &round_id,
+                        AgentEventKind::RoundEnd {
+                            tool_call_count: 0,
+                            had_error: true,
+                        },
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
+
+            for call in &tool_calls {
+                Self::append_tool_event(
+                    control,
+                    &round_id,
+                    call,
+                    AgentEventKind::ToolArgs {
+                        arguments: call.arguments.clone(),
+                    },
+                )
+                .await?;
+            }
 
             // Retained so a turn that ends without a closing message can still say
             // something truthful. The model often narrates before calling a tool.
@@ -814,14 +1132,41 @@ impl AgentLoop {
                     // something truthful to say - prefer that over an error.
                     if let Some(ref prior) = last_model_text {
                         let citations = extract_citations(prior.as_str());
-                        return Ok(AgentTurnResult {
+                        let result = AgentTurnResult {
                             message_id: MessageId::new(),
                             content: last_model_text.clone(),
                             citations,
                             tool_calls_made,
                             max_rounds_reached: false,
-                        });
+                        };
+                        Self::append_round_event(
+                            control,
+                            &round_id,
+                            AgentEventKind::RoundEnd {
+                                tool_call_count: 0,
+                                had_error: false,
+                            },
+                        )
+                        .await?;
+                        Self::append_round_event(
+                            control,
+                            &round_id,
+                            AgentEventKind::Final {
+                                result: result.clone(),
+                            },
+                        )
+                        .await?;
+                        return Ok(result);
                     }
+                    Self::append_round_event(
+                        control,
+                        &round_id,
+                        AgentEventKind::RoundEnd {
+                            tool_call_count: 0,
+                            had_error: true,
+                        },
+                    )
+                    .await?;
                     return Err(pacgate_core::PacgateError::LlmError(
                         "the model returned an empty final answer and no tool call \
                          produced any text; there is nothing to show the user"
@@ -830,13 +1175,31 @@ impl AgentLoop {
                 }
 
                 let citations = extract_citations(text);
-                return Ok(AgentTurnResult {
+                let result = AgentTurnResult {
                     message_id: MessageId::new(),
                     content,
                     citations,
                     tool_calls_made,
                     max_rounds_reached: false,
-                });
+                };
+                Self::append_round_event(
+                    control,
+                    &round_id,
+                    AgentEventKind::RoundEnd {
+                        tool_call_count: 0,
+                        had_error: false,
+                    },
+                )
+                .await?;
+                Self::append_round_event(
+                    control,
+                    &round_id,
+                    AgentEventKind::Final {
+                        result: result.clone(),
+                    },
+                )
+                .await?;
+                return Ok(result);
             }
 
             // ── Runaway regeneration detection ────────────────────────────────
@@ -875,6 +1238,15 @@ impl AgentLoop {
                     "the model repeated an identical tool call; asking for the final \
                      answer instead of dispatching it again"
                 );
+                Self::append_round_event(
+                    control,
+                    &round_id,
+                    AgentEventKind::RoundEnd {
+                        tool_call_count: 0,
+                        had_error: false,
+                    },
+                )
+                .await?;
                 break;
             }
 
@@ -905,6 +1277,9 @@ impl AgentLoop {
             // Execute each tool and push results
             let mut round_had_error = false;
             for tc in &tool_calls {
+                Self::ensure_run_active(control).await?;
+                Self::append_tool_event(control, &round_id, tc, AgentEventKind::ToolStart)
+                    .await?;
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolStart {
                         name: tc.tool_name.clone(),
@@ -915,6 +1290,13 @@ impl AgentLoop {
                 if is_error {
                     round_had_error = true;
                 }
+                Self::append_tool_event(
+                    control,
+                    &round_id,
+                    tc,
+                    AgentEventKind::ToolEnd { is_error },
+                )
+                .await?;
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolEnd {
                         name: tc.tool_name.clone(),
@@ -936,6 +1318,16 @@ impl AgentLoop {
                     name: None,
                 });
             }
+
+            Self::append_round_event(
+                control,
+                &round_id,
+                AgentEventKind::RoundEnd {
+                    tool_call_count: tool_calls.len(),
+                    had_error: round_had_error,
+                },
+            )
+            .await?;
 
             // ── Stop retrying calls that cannot succeed ────────────────────────
             //
@@ -988,13 +1380,33 @@ impl AgentLoop {
         // in text. A failure here is NOT fatal: the turn's real work is already done
         // and its tool log is intact, so the error is logged and the turn is still
         // returned with the flag set.
-        let closing = match llm.complete(messages.clone(), Vec::new()).await {
-            Ok((content, _)) => content,
+        let closing_round = rounds_started;
+        let closing_round_id = format!("round-{closing_round}");
+        Self::ensure_run_active(control).await?;
+        Self::append_round_event(
+            control,
+            &closing_round_id,
+            AgentEventKind::RoundStart {
+                round: closing_round,
+            },
+        )
+        .await?;
+        let (closing, closing_had_error) = match llm.complete(messages.clone(), Vec::new()).await {
+            Ok((content, _)) => (content, false),
             Err(e) => {
                 tracing::warn!(error = %e, "the forced final-answer pass failed; returning the turn without a closing message");
-                None
+                (None, true)
             }
         };
+        Self::append_round_event(
+            control,
+            &closing_round_id,
+            AgentEventKind::RoundEnd {
+                tool_call_count: 0,
+                had_error: closing_had_error,
+            },
+        )
+        .await?;
 
         // An EMPTY closing message is not an answer.
         //
@@ -1008,9 +1420,11 @@ impl AgentLoop {
                 // Fall back to whatever the last round's model message said. The
                 // model often explains itself before emitting tool calls, and that
                 // text is real content the user has not seen.
-                last_model_text.filter(|t| !t.trim().is_empty()).or_else(|| {
-                    Some(self.fallback_message(&tool_calls_made, consecutive_failed_rounds))
-                })
+                last_model_text
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        Some(self.fallback_message(&tool_calls_made, consecutive_failed_rounds))
+                    })
             }
         };
 
@@ -1020,13 +1434,22 @@ impl AgentLoop {
             answered = closing.is_some(),
             "agent loop stopped before a natural close; returning the turn produced so far"
         );
-        Ok(AgentTurnResult {
+        let result = AgentTurnResult {
             message_id: MessageId::new(),
             content: closing,
             citations: Vec::new(),
             tool_calls_made,
             max_rounds_reached: true,
-        })
+        };
+        Self::append_round_event(
+            control,
+            &closing_round_id,
+            AgentEventKind::Final {
+                result: result.clone(),
+            },
+        )
+        .await?;
+        Ok(result)
     }
 
     /// A truthful, non-empty message for a turn that ran tools but never produced a
@@ -1173,6 +1596,73 @@ fn extract_citations(text: &str) -> Vec<CitationRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_events_keep_model_tool_identity() {
+        let context = AgentRunContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: MatterId(
+                uuid::Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap(),
+            ),
+        };
+        let model_call = ToolCall {
+            id: "model-call-17".to_string(),
+            tool_name: "edit_document".to_string(),
+            arguments: serde_json::json!({
+                "document_id": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "find": "old",
+                "replace": "new"
+            }),
+        };
+
+        let event = tool_event_envelope(
+            &context,
+            "round-2",
+            &model_call,
+            AgentEventKind::ToolArgs {
+                arguments: model_call.arguments.clone(),
+            },
+        );
+
+        assert_eq!(event.tool_call_id, Some(model_call.id.clone()));
+        assert_eq!(
+            event.engine_event_id,
+            format!("{}:{}", context.run_id, model_call.id)
+        );
+        assert_eq!(
+            event.operation_id,
+            Some(context.operation_id("round-2", "edit_document", &model_call.arguments))
+        );
+        assert_eq!(event.round_id, "round-2");
+        assert_eq!(event.matter_id, context.matter_id);
+    }
+
+    #[test]
+    fn operation_id_is_stable_for_one_run_and_call() {
+        let context = AgentRunContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: MatterId(
+                uuid::Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap(),
+            ),
+        };
+        let arguments =
+            serde_json::json!({"replace": "new", "find": "old", "document_id": "doc-1"});
+        let reordered_arguments =
+            serde_json::json!({"document_id": "doc-1", "find": "old", "replace": "new"});
+
+        let first = context.operation_id("round-2", "edit_document", &arguments);
+        let replayed = context.operation_id("round-2", "edit_document", &reordered_arguments);
+
+        assert_eq!(first, replayed);
+        assert_ne!(
+            first,
+            context.operation_id("round-3", "edit_document", &arguments)
+        );
+        assert_ne!(
+            first,
+            context.operation_id("round-2", "generate_docx", &arguments)
+        );
+    }
 
     #[test]
     fn system_prompt_includes_matter_context() {
@@ -1766,4 +2256,3 @@ mod tests {
         assert!(turn.tool_calls_made.is_empty());
     }
 }
-
