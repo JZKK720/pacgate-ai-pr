@@ -347,7 +347,7 @@ impl RunWorker {
         let prior_events = self
             .state
             .run_store
-            .list_events(run.run_id, &run.scope(), 0)
+            .list_recovery_tool_starts(run.run_id, &run.scope())
             .await?;
         if contains_mutating_start(&prior_events) {
             self.finalize(

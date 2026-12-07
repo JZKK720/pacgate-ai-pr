@@ -380,6 +380,46 @@ impl RunStore {
         rows.into_iter().map(row_to_event).collect()
     }
 
+    /// List persisted tool starts needed for worker recovery, including rows
+    /// withheld from HTTP replay because they carry internal redaction.
+    ///
+    /// This method is server-internal in purpose: callers must still supply the
+    /// complete persisted run scope and must never expose these rows over the
+    /// public event endpoint.
+    pub async fn list_recovery_tool_starts(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        let rows = sqlx::query(
+            "SELECT e.run_id, e.tenant_id, e.matter_id, e.sequence, e.type, e.payload,
+                    e.created_at, e.engine_event_id, e.operation_id, e.event_source,
+                    e.redaction_class
+             FROM agent_run_events e
+             JOIN agent_runs r
+               ON r.id = e.run_id
+              AND r.tenant_id = e.tenant_id
+              AND r.matter_id = e.matter_id
+             WHERE e.run_id = $1
+               AND r.tenant_id = $2
+               AND r.matter_id = $3
+               AND r.principal_kind = $4
+               AND r.principal_id = $5
+               AND r.actor_user_id IS NOT DISTINCT FROM $6
+               AND e.type = 'TOOL_CALL_START'
+             ORDER BY e.sequence",
+        )
+        .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(row_to_event).collect()
+    }
+
     pub async fn append(&self, event: RunEventDraft) -> Result<StoredRunEvent, RunStoreError> {
         let mut stored = self.append_batch(vec![event]).await?;
         stored

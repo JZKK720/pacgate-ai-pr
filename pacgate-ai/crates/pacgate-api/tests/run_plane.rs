@@ -2664,6 +2664,80 @@ async fn mutating_call_without_end_event_becomes_interrupted_unknown() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
+async fn internal_mutating_start_also_blocks_recovery_dispatch() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "internal-mutating-recovery",
+        "pacgate",
+        worker_input("recover the operation"),
+    )
+    .await;
+    expire_worker_run(&fixture, run_id).await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope,
+            kind: "TOOL_CALL_START".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "toolCallId": "internal-mutating-call",
+                "toolCallName": "edit_document",
+                "operationId": "internal-mutating-operation"
+            }),
+            engine_event_id: Some(format!("{run_id}:internal-mutating:start")),
+            operation_id: Some("internal-mutating-operation".to_string()),
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Internal,
+        })
+        .await
+        .expect("persist internal recovery boundary");
+    let recovery_events = fixture
+        .store
+        .list_recovery_tool_starts(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("list internal recovery events");
+    assert!(
+        recovery_events
+            .iter()
+            .any(|event| event.kind == "TOOL_CALL_START"
+                && event.redaction_class == pacgate_api::RunEventRedaction::Internal),
+        "the recovery-only tool-start store method must retain internal boundaries"
+    );
+
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    isolate_claimable_run(&fixture, run_id).await;
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "internal-boundary-recovery-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: dispatches.clone(),
+    }));
+    assert!(worker.run_once().await.expect("recover internal boundary"));
+    assert_eq!(
+        dispatches.load(Ordering::SeqCst),
+        0,
+        "internal persistence must not weaken the mutating START no-replay rule"
+    );
+    let interrupted = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("load internal-boundary run");
+    assert_eq!(
+        interrupted.status,
+        pacgate_api::RunStatus::InterruptedUnknown
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
 async fn committed_mutating_call_is_not_replayed() {
     let fixture = run_plane_fixture().await;
     let run_id = create_worker_run(
