@@ -10,6 +10,7 @@ mod extract;
 mod matters;
 mod memory_scope;
 mod principal;
+pub mod run_events;
 pub mod run_store;
 pub mod run_types;
 mod runs;
@@ -24,6 +25,7 @@ pub use egress::{assert_readable, admit, BodySource, ReadAdmission, ReadContext,
 pub use error::ApiError;
 pub use memory_scope::{check_memory_scope, MemoryScopeViolation, MEMORY_MAX_BYTES};
 pub use run_store::{RunStore, RunStoreError};
+pub use run_events::RunEventSink;
 pub use run_types::{
     transition_run_status, CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun,
     CreateRunArtifact, CreateRunInput, CreateRunResponse, RunActor, RunArtifactReference,

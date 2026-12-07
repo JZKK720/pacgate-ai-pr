@@ -1752,6 +1752,7 @@ mod tests {
         }
 
         async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         }
 
@@ -2114,6 +2115,68 @@ mod tests {
             ],
             std::collections::HashMap::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn append_failure_stops_before_tool_dispatch() {
+        struct RejectToolStartSink;
+
+        #[async_trait::async_trait]
+        impl AgentEventSink for RejectToolStartSink {
+            async fn append(&self, event: AgentEventEnvelope) -> Result<()> {
+                if matches!(event.kind, AgentEventKind::ToolStart) {
+                    return Err(PacgateError::StorageError(
+                        "durable TOOL_CALL_START append failed".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        struct ActiveRun;
+
+        #[async_trait::async_trait]
+        impl RunCancellation for ActiveRun {
+            async fn stop_requested(&self) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let matter_id = MatterId(
+            uuid::Uuid::parse_str("bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa").unwrap(),
+        );
+        let (dispatcher, dispatches, _) = scope_tracking_dispatcher(matter_id.clone());
+        let (base, _hits) = spawn_tool_calling_server();
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: Arc::new(dispatcher),
+            tier: LlmTier::Main,
+            max_rounds: 3,
+        };
+        let context = AgentRunContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id,
+        };
+
+        let result = agent
+            .run_with_router_and_control(
+                &router,
+                Vec::new(),
+                "list the matter documents",
+                None,
+                &context,
+                &RejectToolStartSink,
+                &ActiveRun,
+            )
+            .await;
+
+        assert!(result.is_err(), "the durable append error must propagate");
+        assert_eq!(
+            dispatches.load(Ordering::SeqCst),
+            0,
+            "tool dispatch must not occur after TOOL_CALL_START persistence fails"
+        );
     }
 
     fn dispatcher() -> Arc<ToolDispatcher> {

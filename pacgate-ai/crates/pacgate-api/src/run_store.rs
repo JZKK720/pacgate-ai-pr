@@ -67,6 +67,42 @@ impl RunStore {
         &self.pool
     }
 
+    pub(crate) async fn event_scope(
+        &self,
+        run_id: Uuid,
+    ) -> Result<RunScope, RunStoreError> {
+        let row = sqlx::query(
+            "SELECT tenant_id, matter_id, principal_kind, principal_id, actor_user_id
+             FROM agent_runs
+             WHERE id = $1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(RunStoreError::NotFound)?;
+
+        Ok(RunScope {
+            tenant_id: TenantId(
+                row.try_get("tenant_id")
+                    .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+            ),
+            matter_id: MatterId(
+                row.try_get("matter_id")
+                    .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+            ),
+            principal_kind: row
+                .try_get("principal_kind")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+            principal_id: row
+                .try_get("principal_id")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+            actor_user_id: row
+                .try_get::<Option<Uuid>, _>("actor_user_id")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?
+                .map(UserId),
+        })
+    }
+
     pub async fn create_or_recover(&self, input: CreateRun) -> Result<RunRecord, RunStoreError> {
         validate_safe_text("thread_id", &input.thread_id, 512)?;
         validate_safe_text("client_run_key", &input.client_run_key, 512)?;
