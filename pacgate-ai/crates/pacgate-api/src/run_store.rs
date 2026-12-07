@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::{
     collections::HashMap,
     future::Future,
@@ -23,6 +23,7 @@ use crate::run_types::{
 
 const DISPATCH_FENCE_RETRY_DELAY: Duration = Duration::from_millis(10);
 pub(crate) const MAX_RUN_EVENT_PAGE_SIZE: usize = 64;
+pub const RUN_EVENT_RETENTION_BATCH_RUNS: usize = 100;
 
 const RUN_COLUMNS: &str = "
     id, tenant_id, matter_id, principal_kind, principal_id, actor_user_id,
@@ -60,6 +61,12 @@ pub enum RunStoreError {
     InvalidData(String),
     #[error("run store database error: {0}")]
     Database(#[from] sqlx::Error),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetentionResult {
+    pub runs_examined: u64,
+    pub events_deleted: u64,
 }
 
 impl RunStoreError {
@@ -220,6 +227,74 @@ impl RunStore {
 
     pub(crate) fn record_event_stream_db_read(&self) {
         self.event_stream_db_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Delete replay-only event history for a bounded set of expired terminal runs.
+    ///
+    /// The run row remains the terminal authority. Its scope, input, dispatch
+    /// context, last persisted event sequence, and artifact references are not
+    /// modified by this operation.
+    pub async fn prune_terminal_events(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<RetentionResult, RunStoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let row = sqlx::query(
+            "WITH eligible_runs AS MATERIALIZED (
+                SELECT r.id, r.tenant_id, r.matter_id
+                FROM agent_runs r
+                WHERE r.status IN (
+                        'completed',
+                        'failed',
+                        'cancelled',
+                        'interrupted_unknown'
+                      )
+                  AND r.finished_at < $1
+                  AND EXISTS (
+                      SELECT 1
+                      FROM agent_run_events e
+                      WHERE e.run_id = r.id
+                        AND e.tenant_id = r.tenant_id
+                        AND e.matter_id = r.matter_id
+                  )
+                ORDER BY r.finished_at, r.id
+                LIMIT $2
+                FOR UPDATE SKIP LOCKED
+             ),
+             deleted_events AS (
+                DELETE FROM agent_run_events e
+                USING eligible_runs r
+                WHERE e.run_id = r.id
+                  AND e.tenant_id = r.tenant_id
+                  AND e.matter_id = r.matter_id
+                RETURNING e.run_id
+             )
+             SELECT
+                (SELECT COUNT(*) FROM eligible_runs)::BIGINT AS runs_examined,
+                (SELECT COUNT(*) FROM deleted_events)::BIGINT AS events_deleted",
+        )
+        .bind(before)
+        .bind(i64::try_from(RUN_EVENT_RETENTION_BATCH_RUNS).map_err(|_| {
+            RunStoreError::InvalidData("retention batch run limit is too large".into())
+        })?)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let runs_examined = u64::try_from(
+            row.try_get::<i64, _>("runs_examined")
+                .map_err(|error| RunStoreError::InvalidData(error.to_string()))?,
+        )
+        .map_err(|_| RunStoreError::InvalidData("retention run count is negative".into()))?;
+        let events_deleted = u64::try_from(
+            row.try_get::<i64, _>("events_deleted")
+                .map_err(|error| RunStoreError::InvalidData(error.to_string()))?,
+        )
+        .map_err(|_| RunStoreError::InvalidData("retention event count is negative".into()))?;
+        transaction.commit().await?;
+
+        Ok(RetentionResult {
+            runs_examined,
+            events_deleted,
+        })
     }
 
     fn notify_run_events(&self, run_id: Uuid) {

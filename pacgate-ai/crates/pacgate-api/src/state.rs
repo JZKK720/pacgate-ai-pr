@@ -11,6 +11,68 @@ use pacgate_tenant::{MatterStore, TenantStore};
 use crate::run_store::RunStore;
 use crate::RunWorker;
 
+pub(crate) const DEFAULT_RUN_EVENT_RETENTION_DAYS: u64 = 30;
+pub(crate) const MAX_RUN_EVENT_RETENTION_DAYS: u64 = 3_650;
+const RUN_EVENT_RETENTION_DAYS_ENV: &str = "PACGATE_RUN_EVENT_RETENTION_DAYS";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RunEventRetentionConfig {
+    days: u64,
+}
+
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub(crate) enum RunEventRetentionConfigError {
+    #[error("{RUN_EVENT_RETENTION_DAYS_ENV} must be valid Unicode")]
+    InvalidUnicode,
+    #[error("{RUN_EVENT_RETENTION_DAYS_ENV} must be an integer")]
+    InvalidInteger,
+    #[error("{RUN_EVENT_RETENTION_DAYS_ENV} must be greater than zero")]
+    NonPositive,
+    #[error("{RUN_EVENT_RETENTION_DAYS_ENV} must not exceed {MAX_RUN_EVENT_RETENTION_DAYS} days")]
+    Unreasonable,
+}
+
+impl RunEventRetentionConfig {
+    pub(crate) fn parse(value: Option<&str>) -> Result<Self, RunEventRetentionConfigError> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        let days = value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| RunEventRetentionConfigError::InvalidInteger)?;
+        if days == 0 {
+            return Err(RunEventRetentionConfigError::NonPositive);
+        }
+        if days > MAX_RUN_EVENT_RETENTION_DAYS {
+            return Err(RunEventRetentionConfigError::Unreasonable);
+        }
+        Ok(Self { days })
+    }
+
+    pub(crate) fn from_env() -> Result<Self, RunEventRetentionConfigError> {
+        match std::env::var(RUN_EVENT_RETENTION_DAYS_ENV) {
+            Ok(value) => Self::parse(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(RunEventRetentionConfigError::InvalidUnicode)
+            }
+        }
+    }
+
+    pub(crate) const fn days(self) -> u64 {
+        self.days
+    }
+}
+
+impl Default for RunEventRetentionConfig {
+    fn default() -> Self {
+        Self {
+            days: DEFAULT_RUN_EVENT_RETENTION_DAYS,
+        }
+    }
+}
+
 /// How many sanitize jobs may hold a detector set at once.
 ///
 /// A sanitize job builds its own detector set, and with NER enabled that is a
@@ -114,6 +176,34 @@ mod tests {
                 "keep the detector-memory peak under 1 GiB"
             );
         }
+    }
+
+    #[test]
+    fn retention_config_defaults_to_30_days_and_rejects_zero() {
+        assert_eq!(
+            RunEventRetentionConfig::parse(None)
+                .expect("missing retention config uses the default")
+                .days(),
+            DEFAULT_RUN_EVENT_RETENTION_DAYS
+        );
+        assert!(RunEventRetentionConfig::parse(Some("0")).is_err());
+        assert!(RunEventRetentionConfig::parse(Some(" 0 ")).is_err());
+    }
+
+    #[test]
+    fn retention_config_rejects_invalid_and_unreasonable_values() {
+        for value in ["", "-1", "not-a-number", "3651", "18446744073709551616"] {
+            assert!(
+                RunEventRetentionConfig::parse(Some(value)).is_err(),
+                "invalid retention value {value:?} must fail"
+            );
+        }
+        assert_eq!(
+            RunEventRetentionConfig::parse(Some("3650"))
+                .expect("the maximum supported horizon is valid")
+                .days(),
+            MAX_RUN_EVENT_RETENTION_DAYS
+        );
     }
 }
 

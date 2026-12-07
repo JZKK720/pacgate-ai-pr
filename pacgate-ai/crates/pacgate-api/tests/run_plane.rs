@@ -7236,3 +7236,463 @@ async fn terminal_events_use_persisted_status_and_message() {
 
     cleanup_fixture(&fixture).await;
 }
+
+async fn insert_retention_run(
+    fixture: &RunPlaneFixture,
+    label: &str,
+    status: &str,
+    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    event_kinds: &[&str],
+) -> Uuid {
+    let run_id = Uuid::new_v4();
+    let event_count = i64::try_from(event_kinds.len()).expect("retention event count fits i64");
+    let created_at = finished_at.unwrap_or_else(chrono::Utc::now) - chrono::Duration::hours(1);
+    let error_code = (status == "failed").then_some("model_error");
+    let error_message =
+        (status == "failed").then_some("The model provider could not complete the run.");
+
+    sqlx::query(
+        "INSERT INTO agent_runs (
+            id,
+            tenant_id,
+            matter_id,
+            principal_kind,
+            principal_id,
+            actor_user_id,
+            thread_id,
+            client_run_key,
+            engine,
+            engine_run_id,
+            engine_checkpoint_id,
+            authority_source,
+            status,
+            engine_status,
+            model_id,
+            input_event_id,
+            input_payload,
+            dispatch_context,
+            last_event_sequence,
+            error_code,
+            error_message,
+            created_at,
+            started_at,
+            finished_at,
+            updated_at
+        ) VALUES (
+            $1, $2, $3, 'user', $4, $5,
+            $6, $7, 'pacgate', $8, $9, 'pacgate',
+            $10, $11, 'retention-model', $12, $13, $14,
+            $15, $16, $17, $18, $18, $19, $18
+        )",
+    )
+    .bind(run_id)
+    .bind(fixture.tenant_id)
+    .bind(fixture.matter_a)
+    .bind(fixture.user_id.to_string())
+    .bind(fixture.user_id)
+    .bind(format!("retention-thread-{label}-{run_id}"))
+    .bind(format!("retention-key-{label}-{run_id}"))
+    .bind(format!("engine-run-{label}-{run_id}"))
+    .bind(format!("checkpoint-{label}-{run_id}"))
+    .bind(status)
+    .bind(format!("engine-{status}"))
+    .bind(format!("input-event-{label}-{run_id}"))
+    .bind(serde_json::json!({
+        "prompt": format!("retention input {label}"),
+        "mustRemainPrivate": true
+    }))
+    .bind(serde_json::json!({
+        "tenantId": fixture.tenant_id,
+        "matterId": fixture.matter_a,
+        "retentionMarker": label
+    }))
+    .bind(event_count)
+    .bind(error_code)
+    .bind(error_message)
+    .bind(created_at)
+    .bind(finished_at)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert retention run");
+
+    for (index, kind) in event_kinds.iter().enumerate() {
+        let sequence = i64::try_from(index + 1).expect("retention sequence fits i64");
+        sqlx::query(
+            "INSERT INTO agent_run_events (
+                run_id,
+                tenant_id,
+                matter_id,
+                sequence,
+                type,
+                payload,
+                created_at,
+                engine_event_id,
+                event_source,
+                redaction_class
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'run_plane', 'safe')",
+        )
+        .bind(run_id)
+        .bind(fixture.tenant_id)
+        .bind(fixture.matter_a)
+        .bind(sequence)
+        .bind(kind)
+        .bind(serde_json::json!({
+            "runId": run_id,
+            "retentionMarker": label,
+            "sequence": sequence
+        }))
+        .bind(created_at + chrono::Duration::milliseconds(sequence))
+        .bind(format!("{run_id}:retention:{sequence}"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert retention event");
+    }
+
+    run_id
+}
+
+async fn retention_event_count(fixture: &RunPlaneFixture, run_id: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count retention events")
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn active_run_events_are_never_pruned() {
+    let fixture = run_plane_fixture().await;
+    let finished_at = Some(chrono::Utc::now() - chrono::Duration::days(90));
+    let mut run_ids = Vec::new();
+    for status in ["queued", "running", "cancelling"] {
+        run_ids.push(
+            insert_retention_run(
+                &fixture,
+                status,
+                status,
+                finished_at,
+                &["RUN_STARTED", "TEXT_MESSAGE_CONTENT"],
+            )
+            .await,
+        );
+    }
+
+    let result = fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("prune terminal events");
+
+    assert_eq!(result.runs_examined, 0);
+    assert_eq!(result.events_deleted, 0);
+    for run_id in run_ids {
+        assert_eq!(
+            retention_event_count(&fixture, run_id).await,
+            2,
+            "active run {run_id} lost replay data"
+        );
+    }
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn terminal_events_older_than_30_days_are_pruned() {
+    let fixture = run_plane_fixture().await;
+    let run_id = insert_retention_run(
+        &fixture,
+        "old-completed",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(31)),
+        &["RUN_STARTED", "RUN_FINISHED"],
+    )
+    .await;
+    let before = chrono::Utc::now() - chrono::Duration::days(30);
+
+    let result = fixture
+        .store
+        .prune_terminal_events(before)
+        .await
+        .expect("prune old terminal run events");
+
+    assert_eq!(result.runs_examined, 1);
+    assert_eq!(result.events_deleted, 2);
+    assert_eq!(retention_event_count(&fixture, run_id).await, 0);
+    let record = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("terminal run authority remains queryable");
+    assert_eq!(record.status, pacgate_api::RunStatus::Completed);
+    assert_eq!(record.last_event_sequence, 2);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_preserves_status_and_artifact_references() {
+    let fixture = run_plane_fixture().await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let run_id = insert_retention_run(
+        &fixture,
+        "authority",
+        "failed",
+        Some(chrono::Utc::now() - chrono::Duration::days(45)),
+        &["RUN_STARTED", "RUN_ERROR"],
+    )
+    .await;
+    let artifact_uri = format!("s3://pacgate-retention/{run_id}/result.pdf");
+    sqlx::query(
+        "INSERT INTO agent_run_artifacts (
+            run_id,
+            tenant_id,
+            matter_id,
+            source_ref_id,
+            artifact_uri,
+            purpose,
+            state,
+            lineage
+        ) VALUES ($1, $2, $3, $4, $5, 'output', 'completed', $6::jsonb)",
+    )
+    .bind(run_id)
+    .bind(fixture.tenant_id)
+    .bind(fixture.matter_a)
+    .bind(format!("retention-artifact-{run_id}"))
+    .bind(&artifact_uri)
+    .bind(serde_json::json!({
+        "engine": "pacgate",
+        "source": "retention-test"
+    }))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert authoritative artifact reference");
+    let before = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load run before retention");
+
+    let result = fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("prune terminal replay rows");
+
+    assert_eq!(result.runs_examined, 1);
+    assert_eq!(result.events_deleted, 2);
+    let after = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load run after retention");
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.finished_at, before.finished_at);
+    assert_eq!(after.last_event_sequence, before.last_event_sequence);
+    assert_eq!(after.input_event_id, before.input_event_id);
+    assert_eq!(after.input_payload, before.input_payload);
+    assert_eq!(after.dispatch_context, before.dispatch_context);
+    assert_eq!(after.authority_source, before.authority_source);
+    assert_eq!(after.engine_run_id, before.engine_run_id);
+    assert_eq!(after.engine_checkpoint_id, before.engine_checkpoint_id);
+    assert_eq!(after.scope(), before.scope());
+
+    let artifact: (
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        serde_json::Value,
+    ) = sqlx::query_as(
+        "SELECT source_ref_id, artifact_uri, purpose, state, lineage
+             FROM agent_run_artifacts
+             WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("artifact reference remains queryable");
+    assert_eq!(
+        artifact,
+        (
+            Some(format!("retention-artifact-{run_id}")),
+            Some(artifact_uri),
+            "output".to_string(),
+            "completed".to_string(),
+            serde_json::json!({
+                "engine": "pacgate",
+                "source": "retention-test"
+            })
+        )
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_batch_is_capped_by_run_limit() {
+    let fixture = run_plane_fixture().await;
+    let run_limit = pacgate_api::run_store::RUN_EVENT_RETENTION_BATCH_RUNS;
+    let mut run_ids = Vec::with_capacity(run_limit + 1);
+    for index in 0..=run_limit {
+        run_ids.push(
+            insert_retention_run(
+                &fixture,
+                &format!("batch-{index}"),
+                "completed",
+                Some(chrono::Utc::now() - chrono::Duration::days(60)),
+                &["RUN_FINISHED"],
+            )
+            .await,
+        );
+    }
+
+    let first = fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("first bounded retention pass");
+
+    assert_eq!(first.runs_examined, run_limit as u64);
+    assert_eq!(first.events_deleted, run_limit as u64);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = ANY($1::uuid[])",
+    )
+    .bind(&run_ids)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count events after capped pass");
+    assert_eq!(
+        remaining, 1,
+        "one pass must never select more than the fixed run-ID batch"
+    );
+
+    let second = fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("second bounded retention pass");
+    assert_eq!(second.runs_examined, 1);
+    assert_eq!(second.events_deleted, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_is_idempotent() {
+    let fixture = run_plane_fixture().await;
+    let run_id = insert_retention_run(
+        &fixture,
+        "idempotent",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(60)),
+        &["RUN_STARTED", "TEXT_MESSAGE_END", "RUN_FINISHED"],
+    )
+    .await;
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+
+    let first = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("initial retention pass");
+    assert_eq!(first.runs_examined, 1);
+    assert_eq!(first.events_deleted, 3);
+    let second = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("idempotent retention pass");
+    assert_eq!(second.runs_examined, 0);
+    assert_eq!(second.events_deleted, 0);
+    assert_eq!(retention_event_count(&fixture, run_id).await, 0);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_handles_mixed_old_new_and_active_runs() {
+    let fixture = run_plane_fixture().await;
+    let old_terminal = [
+        ("completed", "RUN_FINISHED"),
+        ("failed", "RUN_ERROR"),
+        ("cancelled", "RUN_ERROR"),
+        ("interrupted_unknown", "RUN_ERROR"),
+    ];
+    let mut expired = Vec::new();
+    for (status, terminal_kind) in old_terminal {
+        expired.push(
+            insert_retention_run(
+                &fixture,
+                &format!("mixed-old-{status}"),
+                status,
+                Some(chrono::Utc::now() - chrono::Duration::days(45)),
+                &["RUN_STARTED", terminal_kind],
+            )
+            .await,
+        );
+    }
+
+    let recent_terminal = insert_retention_run(
+        &fixture,
+        "mixed-new-terminal",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(29)),
+        &["RUN_STARTED", "RUN_FINISHED"],
+    )
+    .await;
+    let mut active = Vec::new();
+    for status in ["queued", "running", "cancelling"] {
+        active.push(
+            insert_retention_run(
+                &fixture,
+                &format!("mixed-active-{status}"),
+                status,
+                Some(chrono::Utc::now() - chrono::Duration::days(90)),
+                &["RUN_STARTED", "TEXT_MESSAGE_CONTENT"],
+            )
+            .await,
+        );
+    }
+
+    let result = fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("mixed retention pass");
+
+    assert_eq!(result.runs_examined, expired.len() as u64);
+    assert_eq!(result.events_deleted, (expired.len() * 2) as u64);
+    for run_id in expired {
+        assert_eq!(retention_event_count(&fixture, run_id).await, 0);
+    }
+    for run_id in active.into_iter().chain([recent_terminal]) {
+        assert_eq!(
+            retention_event_count(&fixture, run_id).await,
+            2,
+            "new terminal and active replay must remain before/without terminal eligibility"
+        );
+    }
+    let recent = fixture
+        .store
+        .list_events(recent_terminal, &fixture.primary_scope(fixture.matter_a), 0)
+        .await
+        .expect("list recent terminal replay");
+    assert!(
+        recent.iter().any(|event| event.kind == "RUN_FINISHED"),
+        "the terminal event must remain intact for the retention window"
+    );
+
+    cleanup_fixture(&fixture).await;
+}

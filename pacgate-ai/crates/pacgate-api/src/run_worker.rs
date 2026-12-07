@@ -3,7 +3,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -23,12 +23,13 @@ use uuid::Uuid;
 use crate::{
     run_store::RunStore,
     run_types::{RunEventDraft, RunEventRedaction, RunEventSource, RunRecord, RunScope, RunStatus},
-    state::AppState,
+    state::{AppState, RunEventRetentionConfig},
     RunEventSink,
 };
 
 pub const DEFAULT_RUN_WORKER_POLL_MS: u64 = 250;
 pub const DEFAULT_RUN_WORKER_LEASE_TTL: Duration = Duration::from_secs(30);
+const RUN_EVENT_RETENTION_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct AbortOnDrop<T> {
     handle: JoinHandle<T>,
@@ -311,6 +312,7 @@ pub struct RunWorker {
     worker_id: String,
     lease_ttl: Duration,
     poll_interval: Duration,
+    retention_days: u64,
     executor: Arc<dyn RunWorkerExecutor>,
 }
 
@@ -324,6 +326,7 @@ impl RunWorker {
             worker_id: worker_id.into(),
             lease_ttl,
             poll_interval: Duration::from_millis(DEFAULT_RUN_WORKER_POLL_MS),
+            retention_days: RunEventRetentionConfig::default().days(),
             executor,
         }
     }
@@ -334,9 +337,14 @@ impl RunWorker {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_RUN_WORKER_POLL_MS);
+        let retention = RunEventRetentionConfig::from_env().unwrap_or_else(|error| {
+            panic!("invalid Pacgate run-event retention configuration: {error}")
+        });
         let worker_id = format!("pacgate-api-{}-{}", std::process::id(), Uuid::new_v4());
-        Self::new(state, worker_id, DEFAULT_RUN_WORKER_LEASE_TTL)
-            .with_poll_interval(Duration::from_millis(poll_ms))
+        let mut worker = Self::new(state, worker_id, DEFAULT_RUN_WORKER_LEASE_TTL)
+            .with_poll_interval(Duration::from_millis(poll_ms));
+        worker.retention_days = retention.days();
+        worker
     }
 
     pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
@@ -385,6 +393,14 @@ impl RunWorker {
         &self,
         mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
+        let retention_worker = self.clone();
+        let retention_shutdown = shutdown.clone();
+        let _retention_task = AbortOnDrop::spawn(async move {
+            retention_worker
+                .run_retention_until_shutdown(retention_shutdown)
+                .await;
+        });
+
         loop {
             if *shutdown.borrow() {
                 return Ok(());
@@ -465,6 +481,43 @@ impl RunWorker {
                         "Pacgate durable run execution failed"
                     );
                 }
+            }
+        }
+    }
+
+    async fn run_retention_until_shutdown(&self, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            self.run_retention_pass().await;
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => return,
+                _ = tokio::time::sleep(RUN_EVENT_RETENTION_INTERVAL) => {}
+            }
+        }
+    }
+
+    async fn run_retention_pass(&self) {
+        let started = Instant::now();
+        let days = i64::try_from(self.retention_days)
+            .expect("validated retention days must fit chrono's signed range");
+        let before = chrono::Utc::now() - chrono::Duration::days(days);
+        match self.state.run_store.prune_terminal_events(before).await {
+            Ok(result) => {
+                tracing::info!(
+                    runs_examined = result.runs_examined,
+                    events_deleted = result.events_deleted,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "Pacgate run-event retention pass completed"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "Pacgate run-event retention pass failed"
+                );
             }
         }
     }
