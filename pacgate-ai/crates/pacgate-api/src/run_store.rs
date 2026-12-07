@@ -1,9 +1,9 @@
 use chrono::Utc;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use pacgate_core::{MatterId, TenantId, UserId};
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{pool::PoolConnection, Connection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::run_types::{
@@ -61,6 +61,68 @@ impl RunStoreError {
 #[derive(Clone)]
 pub struct RunStore {
     pool: PgPool,
+}
+
+struct RunDispatchFence {
+    connection: Option<PoolConnection<Postgres>>,
+    run_id: Uuid,
+}
+
+impl RunDispatchFence {
+    async fn release(mut self) -> Result<(), RunStoreError> {
+        let released = {
+            let connection = self.connection.as_mut().ok_or_else(|| {
+                RunStoreError::InvalidData("dispatch fence already released".into())
+            })?;
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_advisory_unlock(hashtextextended($1::text, 0))",
+            )
+            .bind(self.run_id.to_string())
+            .fetch_one(&mut **connection)
+            .await
+        };
+        let connection = self
+            .connection
+            .take()
+            .ok_or_else(|| RunStoreError::InvalidData("dispatch fence already released".into()))?;
+        match released {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let _ = connection.close().await;
+                Err(RunStoreError::InvalidData(
+                    "dispatch fence was not owned during release".into(),
+                ))
+            }
+            Err(error) => {
+                let _ = connection.close().await;
+                Err(error.into())
+            }
+        }
+    }
+}
+
+impl Drop for RunDispatchFence {
+    fn drop(&mut self) {
+        let Some(mut connection) = self.connection.take() else {
+            return;
+        };
+        let run_id = self.run_id;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let unlocked = sqlx::query_scalar::<_, bool>(
+                    "SELECT pg_advisory_unlock(hashtextextended($1::text, 0))",
+                )
+                .bind(run_id.to_string())
+                .fetch_one(&mut *connection)
+                .await;
+                if !matches!(unlocked, Ok(true)) {
+                    let _ = connection.close().await;
+                }
+            });
+        } else {
+            drop(connection.detach());
+        }
+    }
 }
 
 impl RunStore {
@@ -459,6 +521,30 @@ impl RunStore {
         self.append_batch_inner(events, Some(worker_id)).await
     }
 
+    pub async fn append_batch_and_dispatch_owned<T, F, Fut>(
+        &self,
+        events: Vec<RunEventDraft>,
+        worker_id: &str,
+        dispatch: F,
+    ) -> Result<T, RunStoreError>
+    where
+        T: Send,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        validate_safe_text("worker_id", worker_id, 256)?;
+        let first = events
+            .first()
+            .ok_or_else(|| RunStoreError::InvalidInput("event batch must not be empty".into()))?;
+        validate_event_batch(&events)?;
+        let mut fence = self.acquire_dispatch_fence(first.run_id).await?;
+        self.append_batch_owned_on_connection(&mut fence, events, worker_id)
+            .await?;
+        let result = dispatch().await;
+        fence.release().await?;
+        Ok(result)
+    }
+
     async fn append_batch_inner(
         &self,
         events: Vec<RunEventDraft>,
@@ -481,6 +567,7 @@ impl RunStore {
 
         let mut transaction = self.pool.begin().await?;
         if let Some(worker_id) = worker_id {
+            lock_dispatch_fence(&mut transaction, first.run_id).await?;
             let current =
                 fetch_scoped_run_for_update(&mut transaction, first.run_id, &first.scope).await?;
             ensure_owned_event_append(&current, worker_id)?;
@@ -499,9 +586,62 @@ impl RunStore {
         Ok(stored)
     }
 
+    async fn append_batch_owned_on_connection(
+        &self,
+        fence: &mut RunDispatchFence,
+        events: Vec<RunEventDraft>,
+        worker_id: &str,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        let first = events
+            .first()
+            .ok_or_else(|| RunStoreError::InvalidInput("event batch must not be empty".into()))?;
+        validate_event_batch(&events)?;
+        let connection = fence.connection.as_mut().ok_or_else(|| {
+            RunStoreError::InvalidData("dispatch fence connection is unavailable".into())
+        })?;
+        let mut transaction = connection.begin().await?;
+        let current =
+            fetch_scoped_run_for_update(&mut transaction, first.run_id, &first.scope).await?;
+        ensure_owned_event_append(&current, worker_id)?;
+
+        let mut stored = Vec::with_capacity(events.len());
+        for event in events {
+            match append_in_transaction(&mut transaction, event).await {
+                Ok(event) => stored.push(event),
+                Err(error) => {
+                    transaction.rollback().await?;
+                    return Err(error);
+                }
+            }
+        }
+        transaction.commit().await?;
+        Ok(stored)
+    }
+
+    async fn acquire_dispatch_fence(
+        &self,
+        run_id: Uuid,
+    ) -> Result<RunDispatchFence, RunStoreError> {
+        let connection = self.pool.acquire().await?;
+        let mut fence = RunDispatchFence {
+            connection: Some(connection),
+            run_id,
+        };
+        let connection = fence
+            .connection
+            .as_mut()
+            .expect("new dispatch fence connection");
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1::text, 0))")
+            .bind(run_id.to_string())
+            .execute(&mut **connection)
+            .await?;
+        Ok(fence)
+    }
+
     pub async fn request_cancel(&self, input: CancelRun) -> Result<RunRecord, RunStoreError> {
         validate_scope_actor(&input.scope, &input.actor)?;
         let mut transaction = self.pool.begin().await?;
+        lock_dispatch_fence(&mut transaction, input.run_id).await?;
         let current =
             fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
 
@@ -547,6 +687,7 @@ impl RunStore {
         raw_error_message: Option<&str>,
     ) -> Result<RunRecord, RunStoreError> {
         let mut transaction = self.pool.begin().await?;
+        lock_dispatch_fence(&mut transaction, run_id).await?;
         let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
         if current.status == to {
             transaction.commit().await?;
@@ -575,6 +716,7 @@ impl RunStore {
         raw_error_message: Option<&str>,
     ) -> Result<RunRecord, RunStoreError> {
         let mut transaction = self.pool.begin().await?;
+        lock_dispatch_fence(&mut transaction, run_id).await?;
         let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
         if current.lease_owner.as_deref() != Some(lease_owner) {
             return Err(RunStoreError::LeaseLost);
@@ -618,6 +760,7 @@ impl RunStore {
         }
 
         let mut transaction = self.pool.begin().await?;
+        lock_dispatch_fence(&mut transaction, run_id).await?;
         let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
         ensure_owned_lease(&current, lease_owner)?;
 
@@ -710,8 +853,8 @@ impl RunStore {
         validate_safe_text("worker_id", worker_id, 256)?;
         let lease_seconds = duration_seconds(lease_ttl)?;
         let mut transaction = self.pool.begin().await?;
-        let query = format!(
-            "SELECT {RUN_COLUMNS}
+        let candidate: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id
              FROM agent_runs
              WHERE LOWER(BTRIM(engine)) = 'pacgate'
                AND (
@@ -722,10 +865,33 @@ impl RunStore {
                     )
                 )
              ORDER BY created_at, id
+             LIMIT 1",
+        )
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(run_id) = candidate else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+        lock_dispatch_fence(&mut transaction, run_id).await?;
+
+        let query = format!(
+            "SELECT {RUN_COLUMNS}
+             FROM agent_runs
+             WHERE id = $1
+               AND LOWER(BTRIM(engine)) = 'pacgate'
+               AND (
+                    status = 'queued'
+                    OR (
+                        status IN ('running', 'cancelling')
+                        AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+                    )
+                )
              FOR UPDATE SKIP LOCKED
              LIMIT 1"
         );
         let Some(row) = sqlx::query(&query)
+            .bind(run_id)
             .fetch_optional(&mut *transaction)
             .await?
         else {
@@ -816,6 +982,7 @@ impl RunStore {
         worker_id: &str,
     ) -> Result<bool, RunStoreError> {
         let mut transaction = self.pool.begin().await?;
+        lock_dispatch_fence(&mut transaction, run_id).await?;
         let result = sqlx::query(
             "UPDATE agent_runs
              SET lease_owner = NULL,
@@ -1296,6 +1463,33 @@ async fn append_in_transaction(
         .fetch_one(&mut **transaction)
         .await?;
     row_to_event(inserted)
+}
+
+fn validate_event_batch(events: &[RunEventDraft]) -> Result<(), RunStoreError> {
+    let first = events
+        .first()
+        .ok_or_else(|| RunStoreError::InvalidInput("event batch must not be empty".into()))?;
+    if events
+        .iter()
+        .skip(1)
+        .any(|event| event.run_id != first.run_id || event.scope != first.scope)
+    {
+        return Err(RunStoreError::InvalidInput(
+            "event batches must remain within one run scope".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn lock_dispatch_fence(
+    transaction: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+        .bind(run_id.to_string())
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
 }
 
 fn ensure_owned_lease(current: &RunRecord, worker_id: &str) -> Result<(), RunStoreError> {

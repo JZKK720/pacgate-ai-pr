@@ -58,7 +58,12 @@ impl<T> Drop for AbortOnDrop<T> {
 
 enum WorkerStepOutcome {
     Execution(anyhow::Result<()>),
-    Shutdown,
+    Shutdown(anyhow::Result<()>),
+}
+
+enum ClaimOutcome {
+    Resolved(Result<Option<RunRecord>, crate::RunStoreError>),
+    Shutdown(Result<Option<RunRecord>, crate::RunStoreError>),
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -385,10 +390,23 @@ impl RunWorker {
                 return Ok(());
             }
 
-            let claim = tokio::select! {
+            let claim = self.claim_next();
+            tokio::pin!(claim);
+            let claim_outcome = tokio::select! {
                 biased;
-                _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
-                result = self.claim_next() => result,
+                result = &mut claim => ClaimOutcome::Resolved(result),
+                _ = wait_for_shutdown(&mut shutdown) => {
+                    ClaimOutcome::Shutdown(claim.await)
+                },
+            };
+            let claim = match claim_outcome {
+                ClaimOutcome::Shutdown(result) => match result? {
+                    Some(run) => {
+                        return self.release_on_shutdown(&run).await;
+                    }
+                    None => return Ok(()),
+                },
+                ClaimOutcome::Resolved(result) => result,
             };
             let run = match claim {
                 Ok(Some(run)) => run,
@@ -420,12 +438,22 @@ impl RunWorker {
                 tokio::pin!(execution);
                 tokio::select! {
                     biased;
-                    _ = wait_for_shutdown(&mut shutdown) => WorkerStepOutcome::Shutdown,
+                    _ = wait_for_shutdown(&mut shutdown) => {
+                        WorkerStepOutcome::Shutdown(execution.await)
+                    },
                     result = &mut execution => WorkerStepOutcome::Execution(result),
                 }
             };
             match outcome {
-                WorkerStepOutcome::Shutdown => {
+                WorkerStepOutcome::Shutdown(result) => {
+                    if let Err(error) = result {
+                        tracing::error!(
+                            worker_id = %self.worker_id,
+                            run_id = %run.run_id,
+                            %error,
+                            "Pacgate durable run execution failed during controlled shutdown"
+                        );
+                    }
                     return self.release_on_shutdown(&run).await;
                 }
                 WorkerStepOutcome::Execution(Ok(())) => {}

@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pacgate_agent::{AgentEventEnvelope, AgentEventKind, AgentEventSink};
+use pacgate_agent::{
+    is_mutating_tool, AgentEventEnvelope, AgentEventKind, AgentEventSink, ToolDispatchContext,
+    ToolDispatcher,
+};
 use pacgate_core::{PacgateError, Result};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -197,6 +200,46 @@ impl AgentEventSink for RunEventSink {
             return Ok(());
         }
 
+        let drafts = self.map_events(events).await?;
+
+        let append = if let Some(lease_owner) = self.lease_owner.as_deref() {
+            self.store.append_batch_owned(drafts, lease_owner).await
+        } else {
+            self.store.append_batch(drafts).await
+        };
+        append.map_err(durable_sink_store_error)?;
+
+        Ok(())
+    }
+
+    async fn dispatch_tool(
+        &self,
+        dispatcher: &ToolDispatcher,
+        call: &pacgate_core::ToolCall,
+        context: &ToolDispatchContext,
+        dispatch_events: Vec<AgentEventEnvelope>,
+    ) -> Result<pacgate_core::ToolResult> {
+        if !is_mutating_tool(&call.tool_name) || self.lease_owner.is_none() {
+            self.append_many(dispatch_events).await?;
+            return Ok(dispatcher.dispatch_in_run(call, context).await);
+        }
+
+        let drafts = self.map_events(dispatch_events).await?;
+        self.store
+            .append_batch_and_dispatch_owned(
+                drafts,
+                self.lease_owner
+                    .as_deref()
+                    .expect("owned dispatch checked lease_owner above"),
+                || dispatcher.dispatch_in_run(call, context),
+            )
+            .await
+            .map_err(durable_sink_store_error)
+    }
+}
+
+impl RunEventSink {
+    async fn map_events(&self, events: Vec<AgentEventEnvelope>) -> Result<Vec<StoreRunEventDraft>> {
         let scope = self
             .store
             .event_scope(self.run_id)
@@ -225,15 +268,7 @@ impl AgentEventSink for RunEventSink {
                     }),
             );
         }
-
-        let append = if let Some(lease_owner) = self.lease_owner.as_deref() {
-            self.store.append_batch_owned(drafts, lease_owner).await
-        } else {
-            self.store.append_batch(drafts).await
-        };
-        append.map_err(durable_sink_store_error)?;
-
-        Ok(())
+        Ok(drafts)
     }
 }
 

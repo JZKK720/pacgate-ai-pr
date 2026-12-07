@@ -2499,6 +2499,39 @@ fn mutating_tool_event(
     }
 }
 
+fn fenced_mutating_dispatch_events(
+    context: &pacgate_agent::AgentRunContext,
+    call: &pacgate_core::ToolCall,
+) -> Vec<pacgate_agent::AgentEventEnvelope> {
+    let operation_id = context.operation_id("round-fence", &call.tool_name, &call.arguments);
+    vec![
+        pacgate_agent::AgentEventEnvelope {
+            engine_event_id: format!("{}:{}:start", context.run_id, call.id),
+            matter_id: context.matter_id.clone(),
+            round_id: "round-fence".to_string(),
+            tool_call_id: Some(call.id.clone()),
+            tool_name: Some(call.tool_name.clone()),
+            operation_id: Some(operation_id.clone()),
+            argument_digest: Some("fenced-argument-digest".to_string()),
+            result_digest: None,
+            kind: pacgate_agent::AgentEventKind::ToolStart,
+        },
+        pacgate_agent::AgentEventEnvelope {
+            engine_event_id: format!("{}:{}", context.run_id, call.id),
+            matter_id: context.matter_id.clone(),
+            round_id: "round-fence".to_string(),
+            tool_call_id: Some(call.id.clone()),
+            tool_name: Some(call.tool_name.clone()),
+            operation_id: Some(operation_id),
+            argument_digest: Some("fenced-argument-digest".to_string()),
+            result_digest: None,
+            kind: pacgate_agent::AgentEventKind::ToolArgs {
+                arguments: call.arguments.clone(),
+            },
+        },
+    ]
+}
+
 struct CompletingExecutor {
     executions: Arc<AtomicUsize>,
 }
@@ -2630,6 +2663,111 @@ impl pacgate_api::RunWorkerExecutor for PausedCompletingExecutor {
 
 struct BoundaryDispatchStore {
     dispatches: Arc<AtomicUsize>,
+}
+
+struct BlockingMutatingStore {
+    matter_id: pacgate_core::MatterId,
+    entered: Arc<Notify>,
+    resume: Arc<Notify>,
+    edits: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pacgate_core::DocumentStore for BlockingMutatingStore {
+    async fn matter_for_document(
+        &self,
+        _: &pacgate_core::DocumentId,
+    ) -> pacgate_core::Result<Option<pacgate_core::MatterId>> {
+        Ok(Some(self.matter_id.clone()))
+    }
+
+    async fn read(&self, _: &pacgate_core::DocumentId) -> pacgate_core::Result<String> {
+        Ok(String::new())
+    }
+
+    async fn read_version(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: u32,
+    ) -> pacgate_core::Result<String> {
+        Ok(String::new())
+    }
+
+    async fn list_for_matter(
+        &self,
+        _: &pacgate_core::MatterId,
+    ) -> pacgate_core::Result<Vec<pacgate_core::Document>> {
+        Ok(Vec::new())
+    }
+
+    async fn find_in(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: &str,
+    ) -> pacgate_core::Result<Vec<pacgate_core::FindResult>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_from_structure(
+        &self,
+        _: &pacgate_core::MatterId,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> pacgate_core::Result<pacgate_core::Document> {
+        Err(pacgate_core::PacgateError::StorageError(
+            "not used by fenced mutating test".into(),
+        ))
+    }
+
+    async fn apply_edit(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> pacgate_core::Result<pacgate_core::Document> {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        self.edits.fetch_add(1, Ordering::SeqCst);
+        Err(pacgate_core::PacgateError::StorageError(
+            "controlled mutating completion".into(),
+        ))
+    }
+
+    async fn replicate(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: u32,
+    ) -> pacgate_core::Result<Vec<pacgate_core::Document>> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl pacgate_core::WorkflowStore for BlockingMutatingStore {
+    async fn get_prompt(&self, _: &str) -> pacgate_core::Result<String> {
+        Ok(String::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl pacgate_core::KbStore for BlockingMutatingStore {
+    async fn sanitised_text(
+        &self,
+        _: &pacgate_core::DocumentId,
+    ) -> pacgate_core::Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn search(
+        &self,
+        _: &pacgate_core::MatterId,
+        _: &str,
+        _: u32,
+    ) -> pacgate_core::Result<Vec<pacgate_core::KbChunk>> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait::async_trait]
@@ -3213,7 +3351,7 @@ async fn aborted_worker_owner_stops_heartbeat_and_lease_becomes_reclaimable() {
         )
         .with_executor(Arc::new(PausedCompletingExecutor {
             entered: entered.clone(),
-            resume,
+            resume: resume.clone(),
         })),
     );
     let worker_task = {
@@ -3308,7 +3446,7 @@ async fn controlled_worker_shutdown_releases_the_active_lease() {
         )
         .with_executor(Arc::new(PausedCompletingExecutor {
             entered: entered.clone(),
-            resume,
+            resume: resume.clone(),
         })),
     );
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -3318,6 +3456,12 @@ async fn controlled_worker_shutdown_releases_the_active_lease() {
     };
     entered.notified().await;
     shutdown_tx.send(true).expect("send controlled shutdown");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !worker_task.is_finished(),
+        "controlled shutdown must wait for an admitted executor"
+    );
+    resume.notify_one();
     worker_task
         .await
         .expect("controlled worker task")
@@ -3329,7 +3473,7 @@ async fn controlled_worker_shutdown_releases_the_active_lease() {
         .get_scoped(run_id, &scope)
         .await
         .expect("load shutdown run");
-    assert_eq!(released.status, pacgate_api::RunStatus::Running);
+    assert_eq!(released.status, pacgate_api::RunStatus::Completed);
     assert_eq!(released.lease_owner, None);
     assert_eq!(released.lease_expires_at, None);
 
@@ -3341,9 +3485,300 @@ async fn controlled_worker_shutdown_releases_the_active_lease() {
     let reclaimed = replacement
         .claim_next()
         .await
-        .expect("claim released run")
-        .expect("controlled shutdown leaves run reclaimable");
-    assert_eq!(reclaimed.run_id, run_id);
+        .expect("check for released work");
+    assert!(
+        reclaimed.is_none() || reclaimed.as_ref().map(|record| record.run_id) != Some(run_id),
+        "a terminal completed run must never be claimed after controlled shutdown"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn shutdown_waits_for_inflight_claim_then_releases_resulting_lease() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "shutdown-during-claim",
+        "pacgate",
+        worker_input("claim while shutdown is already pending"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+
+    let mut claim_fence = fixture
+        .store
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire claim fence connection");
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1::text, 0))")
+        .bind(run_id.to_string())
+        .execute(&mut *claim_fence)
+        .await
+        .expect("block the worker claim at its fence");
+
+    let worker = Arc::new(pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "shutdown-claim-owner",
+        std::time::Duration::from_secs(30),
+    ));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker_task = {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.run_until_shutdown(shutdown_rx).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    shutdown_tx
+        .send(true)
+        .expect("signal shutdown during claim");
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(
+        !worker_task.is_finished(),
+        "shutdown must not drop an admitted claim future"
+    );
+
+    sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1::text, 0))")
+        .bind(run_id.to_string())
+        .execute(&mut *claim_fence)
+        .await
+        .expect("release the claim fence");
+    drop(claim_fence);
+    worker_task
+        .await
+        .expect("claim-settled shutdown task")
+        .expect("claim-settled shutdown");
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let settled = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load run after claim-settled shutdown");
+    assert!(
+        settled.started_at.is_some(),
+        "the admitted claim must resolve and prove it was committed before release"
+    );
+    assert_eq!(settled.lease_owner, None);
+    assert_eq!(settled.lease_expires_at, None);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "fenced-mutating-dispatch",
+        "pacgate",
+        worker_input("edit the document behind the dispatch fence"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+
+    let owner_id = "fenced-mutating-owner";
+    let owner = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        owner_id,
+        std::time::Duration::from_secs(30),
+    );
+    let claimed = owner
+        .claim_next()
+        .await
+        .expect("claim fenced mutating run")
+        .expect("fenced mutating run");
+    assert_eq!(claimed.run_id, run_id);
+
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let edits = Arc::new(AtomicUsize::new(0));
+    let mutating_store = Arc::new(BlockingMutatingStore {
+        matter_id: claimed.matter_id.clone(),
+        entered: entered.clone(),
+        resume: resume.clone(),
+        edits: edits.clone(),
+    });
+    let dispatcher = Arc::new(pacgate_agent::ToolDispatcher::new(
+        mutating_store.clone(),
+        mutating_store.clone(),
+        mutating_store,
+    ));
+    let call = pacgate_core::ToolCall {
+        id: "fenced-edit-call".to_string(),
+        tool_name: "edit_document".to_string(),
+        arguments: serde_json::json!({
+            "document_id": Uuid::new_v4(),
+            "find": "before",
+            "replace": "after"
+        }),
+    };
+    let agent_context = pacgate_agent::AgentRunContext {
+        run_id,
+        matter_id: claimed.matter_id.clone(),
+    };
+    let dispatch_context = pacgate_agent::ToolDispatchContext {
+        run_id,
+        matter_id: claimed.matter_id.clone(),
+        operation_id: agent_context.operation_id("round-fence", &call.tool_name, &call.arguments),
+    };
+    let dispatch_events = fenced_mutating_dispatch_events(&agent_context, &call);
+    let operation_id = dispatch_context.operation_id.clone();
+    let sink =
+        pacgate_api::RunEventSink::owned(run_id, fixture.store.clone(), owner_id.to_string());
+    let dispatch_task = {
+        let dispatcher = dispatcher.clone();
+        tokio::spawn(async move {
+            pacgate_agent::AgentEventSink::dispatch_tool(
+                &sink,
+                &dispatcher,
+                &call,
+                &dispatch_context,
+                dispatch_events,
+            )
+            .await
+        })
+    };
+    entered.notified().await;
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let persisted_during_dispatch = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list START committed before external tool return");
+    assert_eq!(
+        persisted_during_dispatch
+            .iter()
+            .filter(|event| event.kind == "TOOL_CALL_START")
+            .count(),
+        1,
+        "START must commit before the fenced external side effect begins"
+    );
+
+    let cancel_store = fixture.store.clone();
+    let cancel_scope = scope.clone();
+    let cancel_actor = pacgate_api::RunActor {
+        principal_id: fixture.user_id.to_string(),
+        principal_kind: "user".to_string(),
+        actor_user_id: Some(pacgate_core::UserId(fixture.user_id)),
+        subject: fixture.user_id.to_string(),
+        role: "attorney".to_string(),
+    };
+    let cancel_task = tokio::spawn(async move {
+        cancel_store
+            .request_cancel(pacgate_api::CancelRun {
+                run_id,
+                scope: cancel_scope,
+                actor: cancel_actor,
+            })
+            .await
+    });
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET lease_expires_at = NOW() - INTERVAL '1 second'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("simulate abrupt lease expiry during fenced dispatch");
+    let replacement = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "replacement-fence-owner",
+        std::time::Duration::from_secs(30),
+    );
+    let claim_task = tokio::spawn(async move { replacement.claim_next().await });
+    let stale_terminal_store = fixture.store.clone();
+    let stale_terminal_scope = scope.clone();
+    let stale_terminal_task = tokio::spawn(async move {
+        stale_terminal_store
+            .finalize_owned(
+                run_id,
+                &stale_terminal_scope,
+                owner_id,
+                pacgate_api::RunStatus::Failed,
+                Some("tool_error"),
+                None,
+            )
+            .await
+    });
+    let stale_sink =
+        pacgate_api::RunEventSink::owned(run_id, fixture.store.clone(), owner_id.to_string());
+    let stale_end_event = pacgate_agent::AgentEventEnvelope {
+        engine_event_id: format!("{run_id}:fenced-edit-call:end"),
+        matter_id: claimed.matter_id.clone(),
+        round_id: "round-fence".to_string(),
+        tool_call_id: Some("fenced-edit-call".to_string()),
+        tool_name: Some("edit_document".to_string()),
+        operation_id: Some(operation_id),
+        argument_digest: Some("fenced-argument-digest".to_string()),
+        result_digest: Some("fenced-result-digest".to_string()),
+        kind: pacgate_agent::AgentEventKind::ToolEnd { is_error: true },
+    };
+    let stale_append_task = tokio::spawn(async move {
+        pacgate_agent::AgentEventSink::append(&stale_sink, stale_end_event).await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(
+        !cancel_task.is_finished(),
+        "cancellation must wait for the mutating fence"
+    );
+    assert!(
+        !claim_task.is_finished(),
+        "replacement claim must wait for the mutating fence"
+    );
+    assert!(
+        !stale_terminal_task.is_finished(),
+        "terminalization must wait for the mutating fence"
+    );
+    assert!(
+        !stale_append_task.is_finished(),
+        "owned event append must wait for the mutating fence"
+    );
+    assert_eq!(
+        edits.load(Ordering::SeqCst),
+        0,
+        "the controlled external operation is still in flight"
+    );
+
+    resume.notify_one();
+    let dispatch_result = dispatch_task
+        .await
+        .expect("fenced dispatch task")
+        .expect("fenced dispatch API");
+    assert!(dispatch_result.is_error);
+    assert_eq!(edits.load(Ordering::SeqCst), 1);
+
+    cancel_task
+        .await
+        .expect("fenced cancellation task")
+        .expect("cancellation after external return");
+    let replacement_claim = claim_task
+        .await
+        .expect("fenced replacement claim")
+        .expect("replacement claim")
+        .expect("replacement must claim only after the fence releases");
+    assert_eq!(replacement_claim.run_id, run_id);
+    assert_eq!(
+        replacement_claim.lease_owner.as_deref(),
+        Some("replacement-fence-owner")
+    );
+    assert!(matches!(
+        stale_terminal_task.await.expect("stale terminal task"),
+        Err(pacgate_api::RunStoreError::LeaseLost)
+    ));
+    assert!(
+        stale_append_task
+            .await
+            .expect("stale owned append task")
+            .is_err(),
+        "the original owner cannot journal after expiry or replacement"
+    );
 
     cleanup_fixture(&fixture).await;
 }

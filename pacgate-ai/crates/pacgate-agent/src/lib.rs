@@ -842,6 +842,17 @@ pub trait AgentEventSink: Send + Sync {
         }
         Ok(())
     }
+
+    async fn dispatch_tool(
+        &self,
+        dispatcher: &ToolDispatcher,
+        call: &ToolCall,
+        context: &ToolDispatchContext,
+        dispatch_events: Vec<AgentEventEnvelope>,
+    ) -> Result<ToolResult> {
+        self.append_many(dispatch_events).await?;
+        Ok(dispatcher.dispatch_in_run(call, context).await)
+    }
 }
 
 #[async_trait]
@@ -1030,35 +1041,6 @@ impl AgentLoop {
             control
                 .sink
                 .append(tool_event_envelope(control.context, round_id, call, kind))
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn append_tool_dispatch_events(
-        control: Option<&DurableRunControl<'_>>,
-        round_id: &str,
-        call: &ToolCall,
-    ) -> Result<()> {
-        if let Some(control) = control {
-            control
-                .sink
-                .append_many(vec![
-                    tool_event_envelope(
-                        control.context,
-                        round_id,
-                        call,
-                        AgentEventKind::ToolStart,
-                    ),
-                    tool_event_envelope(
-                        control.context,
-                        round_id,
-                        call,
-                        AgentEventKind::ToolArgs {
-                            arguments: call.arguments.clone(),
-                        },
-                    ),
-                ])
                 .await?;
         }
         Ok(())
@@ -1422,13 +1404,6 @@ impl AgentLoop {
             let mut round_had_error = false;
             for tc in &tool_calls {
                 Self::ensure_run_active(control).await?;
-                Self::append_tool_dispatch_events(control, &round_id, tc).await?;
-                // The owned durable sink can reject cancellation or a lease
-                // takeover that arrives after the first check but before the
-                // atomic START+ARGS batch. Re-read the boundary immediately
-                // before side-effect dispatch so a rejected/stale run never
-                // proceeds merely because the pre-append check was current.
-                Self::ensure_run_active(control).await?;
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolStart {
                         name: tc.tool_name.clone(),
@@ -1444,7 +1419,35 @@ impl AgentLoop {
                             &tc.arguments,
                         ),
                     };
-                    self.dispatcher.dispatch_in_run(tc, &dispatch_context).await
+                    let dispatch_events = vec![
+                        tool_event_envelope(
+                            control.context,
+                            &round_id,
+                            tc,
+                            AgentEventKind::ToolStart,
+                        ),
+                        tool_event_envelope(
+                            control.context,
+                            &round_id,
+                            tc,
+                            AgentEventKind::ToolArgs {
+                                arguments: tc.arguments.clone(),
+                            },
+                        ),
+                    ];
+                    if is_mutating_tool(&tc.tool_name) {
+                        control
+                            .sink
+                            .dispatch_tool(&self.dispatcher, tc, &dispatch_context, dispatch_events)
+                            .await?
+                    } else {
+                        control.sink.append_many(dispatch_events).await?;
+                        // Read-only work is not covered by the mutating dispatch
+                        // fence, so retain the boundary cancellation check
+                        // between journaling and dispatch.
+                        Self::ensure_run_active(Some(control)).await?;
+                        self.dispatcher.dispatch_in_run(tc, &dispatch_context).await
+                    }
                 } else {
                     self.dispatcher.dispatch(tc).await
                 };
