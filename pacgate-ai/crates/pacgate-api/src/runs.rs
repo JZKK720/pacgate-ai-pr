@@ -129,6 +129,12 @@ pub async fn list_run_events(
         query.matter_id.as_deref(),
     )
     .await?;
+    if sse_replay && after_sequence > record.last_event_sequence {
+        return Err(ApiError::bad_request(format!(
+            "SSE replay cursor {after_sequence} is beyond the persisted tail {}",
+            record.last_event_sequence
+        )));
+    }
     if sse_replay {
         let replay_id = headers
             .get("x-pacgate-replay-id")

@@ -13,6 +13,7 @@ use crate::run_types::{
 };
 
 const DISPATCH_FENCE_RETRY_DELAY: Duration = Duration::from_millis(10);
+pub(crate) const MAX_RUN_EVENT_PAGE_SIZE: usize = 64;
 
 const RUN_COLUMNS: &str = "
     id, tenant_id, matter_id, principal_kind, principal_id, actor_user_id,
@@ -194,6 +195,28 @@ impl RunStore {
     }
 
     pub async fn create_or_recover(&self, input: CreateRun) -> Result<RunRecord, RunStoreError> {
+        self.create_or_recover_inner(input, |_| Vec::new()).await
+    }
+
+    pub async fn create_or_recover_with_initial_events<F>(
+        &self,
+        input: CreateRun,
+        initial_events: F,
+    ) -> Result<RunRecord, RunStoreError>
+    where
+        F: FnOnce(&RunRecord) -> Vec<RunEventDraft> + Send,
+    {
+        self.create_or_recover_inner(input, initial_events).await
+    }
+
+    async fn create_or_recover_inner<F>(
+        &self,
+        input: CreateRun,
+        initial_events: F,
+    ) -> Result<RunRecord, RunStoreError>
+    where
+        F: FnOnce(&RunRecord) -> Vec<RunEventDraft> + Send,
+    {
         validate_safe_text("thread_id", &input.thread_id, 512)?;
         validate_safe_text("client_run_key", &input.client_run_key, 512)?;
         validate_safe_text("engine", &input.engine, 64)?;
@@ -202,74 +225,104 @@ impl RunStore {
         let mut transaction = self.pool.begin().await?;
         lock_client_run_key(&mut transaction, &input.scope, &input.client_run_key).await?;
 
-        if let Some(existing) =
+        let run_id = if let Some(existing) =
             find_scoped_run_by_client_key(&mut transaction, &input.scope, &input.client_run_key)
                 .await?
         {
-            transaction.commit().await?;
-            return Ok(existing);
+            let current =
+                fetch_scoped_run_for_update(&mut transaction, existing.run_id, &input.scope)
+                    .await?;
+            current.run_id
+        } else {
+            if same_actor_used_key_elsewhere(&mut transaction, &input.scope, &input.client_run_key)
+                .await?
+            {
+                return Err(RunStoreError::ClientRunKeyConflict);
+            }
+
+            let run_id = Uuid::new_v4();
+            let authority_source = authority_for_engine(&input.engine);
+            let dispatch_context = serde_json::json!({
+                "tenantId": input.scope.tenant_id.as_str(),
+                "matterId": input.scope.matter_id.as_str(),
+                "principalKind": input.scope.principal_kind,
+                "principalId": input.scope.principal_id,
+                "forwardedProps": input.forwarded_props,
+            });
+            let actor_user_id = input.scope.actor_user_id.as_ref().map(|id| id.0);
+
+            sqlx::query(
+                "INSERT INTO agent_runs (
+                    id, tenant_id, matter_id, principal_kind, principal_id,
+                    actor_user_id, thread_id, client_run_key, engine,
+                    authority_source, status, model_id, input_event_id,
+                    input_payload, dispatch_context
+                 ) VALUES (
+                    $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9,
+                    $10, 'queued', $11, $12,
+                    $13, $14
+                 )",
+            )
+            .bind(run_id)
+            .bind(input.scope.tenant_id.0)
+            .bind(input.scope.matter_id.0)
+            .bind(&input.scope.principal_kind)
+            .bind(&input.scope.principal_id)
+            .bind(actor_user_id)
+            .bind(&input.thread_id)
+            .bind(&input.client_run_key)
+            .bind(&input.engine)
+            .bind(authority_source)
+            .bind(&input.model_id)
+            .bind(&input.client_run_key)
+            .bind(&input.input)
+            .bind(dispatch_context)
+            .execute(&mut *transaction)
+            .await?;
+
+            append_in_transaction(
+                &mut transaction,
+                audit_event(
+                    run_id,
+                    &input.scope,
+                    "create",
+                    &input.actor.subject,
+                    &input.actor.role,
+                    None,
+                    None,
+                ),
+            )
+            .await?;
+            run_id
+        };
+
+        let record = fetch_scoped_run(&mut transaction, run_id, &input.scope).await?;
+        let events = initial_events(&record);
+        if !events.is_empty() {
+            validate_event_batch(&events)?;
+            for event in &events {
+                if event.run_id != record.run_id || event.scope != record.scope() {
+                    return Err(RunStoreError::InvalidInput(
+                        "initial event batch must remain within the recovered run scope".into(),
+                    ));
+                }
+                if event
+                    .engine_event_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none()
+                {
+                    return Err(RunStoreError::InvalidInput(
+                        "initial events require a deterministic engine_event_id".into(),
+                    ));
+                }
+            }
+            for event in events {
+                append_in_transaction(&mut transaction, event).await?;
+            }
         }
-        if same_actor_used_key_elsewhere(&mut transaction, &input.scope, &input.client_run_key)
-            .await?
-        {
-            return Err(RunStoreError::ClientRunKeyConflict);
-        }
-
-        let run_id = Uuid::new_v4();
-        let authority_source = authority_for_engine(&input.engine);
-        let dispatch_context = serde_json::json!({
-            "tenantId": input.scope.tenant_id.as_str(),
-            "matterId": input.scope.matter_id.as_str(),
-            "principalKind": input.scope.principal_kind,
-            "principalId": input.scope.principal_id,
-            "forwardedProps": input.forwarded_props,
-        });
-        let actor_user_id = input.scope.actor_user_id.as_ref().map(|id| id.0);
-
-        sqlx::query(
-            "INSERT INTO agent_runs (
-                id, tenant_id, matter_id, principal_kind, principal_id,
-                actor_user_id, thread_id, client_run_key, engine,
-                authority_source, status, model_id, input_event_id,
-                input_payload, dispatch_context
-             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8, $9,
-                $10, 'queued', $11, $12,
-                $13, $14
-             )",
-        )
-        .bind(run_id)
-        .bind(input.scope.tenant_id.0)
-        .bind(input.scope.matter_id.0)
-        .bind(&input.scope.principal_kind)
-        .bind(&input.scope.principal_id)
-        .bind(actor_user_id)
-        .bind(&input.thread_id)
-        .bind(&input.client_run_key)
-        .bind(&input.engine)
-        .bind(authority_source)
-        .bind(&input.model_id)
-        .bind(&input.client_run_key)
-        .bind(&input.input)
-        .bind(dispatch_context)
-        .execute(&mut *transaction)
-        .await?;
-
-        append_in_transaction(
-            &mut transaction,
-            audit_event(
-                run_id,
-                &input.scope,
-                "create",
-                &input.actor.subject,
-                &input.actor.role,
-                None,
-                None,
-            ),
-        )
-        .await?;
-
         let record = fetch_scoped_run(&mut transaction, run_id, &input.scope).await?;
         transaction.commit().await?;
         Ok(record)
@@ -433,12 +486,39 @@ impl RunStore {
         scope: &RunScope,
         after_sequence: i64,
     ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        self.list_events_inner(run_id, scope, after_sequence, None)
+            .await
+    }
+
+    pub async fn list_events_page(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+        after_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        if limit == 0 || limit > MAX_RUN_EVENT_PAGE_SIZE {
+            return Err(RunStoreError::InvalidInput(format!(
+                "event page limit must be between 1 and {MAX_RUN_EVENT_PAGE_SIZE}"
+            )));
+        }
+        self.list_events_inner(run_id, scope, after_sequence, Some(limit))
+            .await
+    }
+
+    async fn list_events_inner(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+        after_sequence: i64,
+        limit: Option<usize>,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
         if after_sequence < 0 {
             return Err(RunStoreError::InvalidInput(
                 "after_sequence must not be negative".into(),
             ));
         }
-        let query = format!(
+        let mut query_sql = format!(
             "SELECT e.run_id, e.tenant_id, e.matter_id, e.sequence, e.type, e.payload,
                     e.created_at, e.engine_event_id, e.operation_id, e.event_source,
                     e.redaction_class
@@ -457,16 +537,27 @@ impl RunStore {
                AND e.redaction_class <> 'internal'
              ORDER BY e.sequence"
         );
-        let rows = sqlx::query(&query)
+        if limit.is_some() {
+            query_sql.push_str("\n             LIMIT $8");
+        }
+        let query = sqlx::query(&query_sql)
             .bind(run_id)
             .bind(scope.tenant_id.0)
             .bind(scope.matter_id.0)
             .bind(&scope.principal_kind)
             .bind(&scope.principal_id)
             .bind(scope.actor_user_id.as_ref().map(|id| id.0))
-            .bind(after_sequence)
-            .fetch_all(&self.pool)
-            .await?;
+            .bind(after_sequence);
+        let rows = if let Some(limit) = limit {
+            query
+                .bind(i64::try_from(limit).map_err(|_| {
+                    RunStoreError::InvalidInput("event page limit is too large".into())
+                })?)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            query.fetch_all(&self.pool).await?
+        };
         rows.into_iter().map(row_to_event).collect()
     }
 
@@ -497,28 +588,28 @@ impl RunStore {
         .await
     }
 
-    pub async fn terminal_event_exists(
+    pub async fn terminal_event_sequence(
         &self,
         run_id: Uuid,
         scope: &RunScope,
-    ) -> Result<bool, RunStoreError> {
-        let exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                 SELECT 1
-                 FROM agent_run_events e
-                 JOIN agent_runs r
-                   ON r.id = e.run_id
-                  AND r.tenant_id = e.tenant_id
-                  AND r.matter_id = e.matter_id
-                 WHERE e.run_id = $1
-                   AND r.tenant_id = $2
-                   AND r.matter_id = $3
-                   AND r.principal_kind = $4
-                   AND r.principal_id = $5
-                   AND r.actor_user_id IS NOT DISTINCT FROM $6
-                   AND e.type IN ('RUN_FINISHED', 'RUN_ERROR')
-                   AND e.redaction_class <> 'internal'
-             )",
+    ) -> Result<Option<i64>, RunStoreError> {
+        let sequence = sqlx::query_scalar::<_, i64>(
+            "SELECT e.sequence
+             FROM agent_run_events e
+             JOIN agent_runs r
+               ON r.id = e.run_id
+              AND r.tenant_id = e.tenant_id
+              AND r.matter_id = e.matter_id
+             WHERE e.run_id = $1
+               AND r.tenant_id = $2
+               AND r.matter_id = $3
+               AND r.principal_kind = $4
+               AND r.principal_id = $5
+               AND r.actor_user_id IS NOT DISTINCT FROM $6
+               AND e.type IN ('RUN_FINISHED', 'RUN_ERROR')
+               AND e.redaction_class <> 'internal'
+             ORDER BY e.sequence DESC
+             LIMIT 1",
         )
         .bind(run_id)
         .bind(scope.tenant_id.0)
@@ -526,9 +617,9 @@ impl RunStore {
         .bind(&scope.principal_kind)
         .bind(&scope.principal_id)
         .bind(scope.actor_user_id.as_ref().map(|id| id.0))
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(exists)
+        Ok(sequence)
     }
 
     /// List persisted tool starts needed for worker recovery, including rows

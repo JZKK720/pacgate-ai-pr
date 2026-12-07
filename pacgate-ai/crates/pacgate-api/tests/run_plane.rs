@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 use axum::{
     body::Body,
@@ -1062,6 +1062,14 @@ fn sse_text(response_body: &[u8]) -> &str {
     std::str::from_utf8(response_body).expect("SSE body is UTF-8")
 }
 
+fn sse_event_ids(response_body: &[u8]) -> Vec<i64> {
+    sse_text(response_body)
+        .lines()
+        .filter_map(|line| line.strip_prefix("id:").map(str::trim))
+        .map(|id| id.parse().expect("numeric persisted SSE id"))
+        .collect()
+}
+
 async fn response_json(response: axum::response::Response) -> serde_json::Value {
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -1129,6 +1137,20 @@ async fn agui_replay_preserves_json_compatibility_and_only_gates_sse() {
         .expect("explicit JSON replay is an array")
         .is_empty());
 
+    let beyond_tail_json = lifecycle_request(
+        &fixture,
+        "GET",
+        &format!("/api/runs/{run_id}/events?after=999999"),
+        None,
+    )
+    .await;
+    assert_eq!(beyond_tail_json.status(), StatusCode::OK);
+    assert!(response_json(beyond_tail_json)
+        .await
+        .as_array()
+        .expect("JSON remains permissive beyond the tail")
+        .is_empty());
+
     let sse_gate = lifecycle_request_with_headers(
         &fixture,
         &fixture.token,
@@ -1190,6 +1212,41 @@ async fn agui_replay_rejects_invalid_and_differing_sequence_cursors() {
             .expect("cursor error message")
             .contains(message));
     }
+
+    let beyond_tail_replay_id = "cursor-beyond-tail";
+    let beyond_tail = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &format!("/api/runs/{run_id}/events?after=2"),
+        None,
+        &[
+            (header::ACCEPT.as_str(), "text/event-stream"),
+            ("x-pacgate-replay-id", beyond_tail_replay_id),
+        ],
+    )
+    .await;
+    assert_eq!(beyond_tail.status(), StatusCode::BAD_REQUEST);
+    let beyond_tail_error = response_json(beyond_tail).await;
+    assert!(beyond_tail_error["error"]["message"]
+        .as_str()
+        .expect("beyond-tail SSE error")
+        .contains("beyond the persisted tail"));
+    let replay_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+             FROM agent_run_events
+             WHERE run_id = $1
+               AND payload->'value'->>'replayId' = $2",
+    )
+    .bind(Uuid::parse_str(run_id).expect("run UUID"))
+    .bind(beyond_tail_replay_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count rejected replay audits");
+    assert_eq!(
+        replay_audits, 0,
+        "an out-of-range SSE cursor must fail before replay audit insertion"
+    );
 
     let equal = lifecycle_request_with_headers(
         &fixture,
@@ -3169,6 +3226,264 @@ async fn agui_replay_admission_is_idempotent_and_disconnected_run_keeps_running(
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_initialization_is_atomic_before_worker_claim() {
+    let fixture = run_plane_fixture().await;
+    let lock_key = 7_392_114_207_i64;
+    let block_token = "atomic-agui-initialization";
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION test_block_agui_initialization()
+         RETURNS trigger
+         LANGUAGE plpgsql
+         AS $$
+         BEGIN
+             IF NEW.payload->>'testBlockToken' = 'atomic-agui-initialization' THEN
+                 PERFORM pg_advisory_xact_lock(7392114207::bigint);
+             END IF;
+             RETURN NEW;
+         END;
+         $$",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("create AG-UI initialization block trigger function");
+    sqlx::query("DROP TRIGGER IF EXISTS test_block_agui_initialization ON agent_run_events")
+        .execute(fixture.store.pool())
+        .await
+        .expect("drop stale AG-UI initialization trigger");
+    sqlx::query(
+        "CREATE TRIGGER test_block_agui_initialization
+         BEFORE INSERT ON agent_run_events
+         FOR EACH ROW EXECUTE FUNCTION test_block_agui_initialization()",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("create AG-UI initialization block trigger");
+
+    let mut blocker = fixture
+        .store
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire advisory blocker connection");
+    sqlx::query("SELECT pg_advisory_lock($1::bigint)")
+        .bind(lock_key)
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("hold AG-UI initialization advisory lock");
+
+    let (run_id_tx, run_id_rx) = oneshot::channel();
+    let initial_matter_id = fixture.matter_a;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let actor = pacgate_api::RunActor {
+        principal_id: fixture.user_id.to_string(),
+        principal_kind: "user".to_string(),
+        actor_user_id: Some(pacgate_core::UserId(fixture.user_id)),
+        subject: fixture.user_id.to_string(),
+        role: "attorney".to_string(),
+    };
+    let store = fixture.store.clone();
+    let creation = tokio::spawn(async move {
+        store
+            .create_or_recover_with_initial_events(
+                pacgate_api::CreateRun {
+                    scope,
+                    actor,
+                    thread_id: "thread-atomic-agui-initialization".to_string(),
+                    client_run_key: "atomic-agui-initialization-key".to_string(),
+                    engine: "pacgate".to_string(),
+                    model_id: None,
+                    input: serde_json::json!({ "prompt": "atomic initialization" }),
+                    forwarded_props: serde_json::json!({ "safe": true }),
+                },
+                move |record| {
+                    let _ = run_id_tx.send(record.run_id);
+                    let scope = record.scope();
+                    vec![
+                        pacgate_api::RunEventDraft {
+                            run_id: record.run_id,
+                            scope: scope.clone(),
+                            kind: "RUN_STARTED".to_string(),
+                            payload: serde_json::json!({
+                                "runId": record.run_id,
+                                "threadId": record.thread_id.clone(),
+                                "testBlockToken": block_token,
+                            }),
+                            engine_event_id: Some(format!("{}:run-started", record.run_id)),
+                            operation_id: None,
+                            event_source: pacgate_api::RunEventSource::RunPlane,
+                            redaction_class: pacgate_api::RunEventRedaction::Safe,
+                        },
+                        pacgate_api::RunEventDraft {
+                            run_id: record.run_id,
+                            scope: scope.clone(),
+                            kind: "STATE_SNAPSHOT".to_string(),
+                            payload: serde_json::json!({
+                                "runId": record.run_id,
+                                "snapshot": { "matter": { "id": initial_matter_id } },
+                            }),
+                            engine_event_id: Some(format!(
+                                "{}:initial-state-snapshot",
+                                record.run_id
+                            )),
+                            operation_id: None,
+                            event_source: pacgate_api::RunEventSource::RunPlane,
+                            redaction_class: pacgate_api::RunEventRedaction::Safe,
+                        },
+                        pacgate_api::RunEventDraft {
+                            run_id: record.run_id,
+                            scope,
+                            kind: "CUSTOM".to_string(),
+                            payload: serde_json::json!({
+                                "runId": record.run_id,
+                                "name": "openui",
+                                "value": { "source": "root = Card([])" },
+                            }),
+                            engine_event_id: Some(format!("{}:initial-openui", record.run_id)),
+                            operation_id: None,
+                            event_source: pacgate_api::RunEventSource::RunPlane,
+                            redaction_class: pacgate_api::RunEventRedaction::Safe,
+                        },
+                    ]
+                },
+            )
+            .await
+    });
+    let run_id = tokio::time::timeout(std::time::Duration::from_secs(5), run_id_rx)
+        .await
+        .expect("initial event builder ran")
+        .expect("initial event builder sent the run ID");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND wait_event = 'advisory'
+                       AND query LIKE '%INSERT INTO agent_run_events%'
+                 )",
+            )
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("inspect blocked initialization");
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initialization blocked inside the create transaction");
+
+    let probe = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        format!("atomic-admission-probe-{}", Uuid::new_v4()),
+        std::time::Duration::from_secs(30),
+    );
+    let premature = probe
+        .claim_next()
+        .await
+        .expect("try to claim while initialization is blocked");
+    if let Some(unrelated) = premature {
+        assert_ne!(
+            unrelated.run_id, run_id,
+            "the uncommitted AG-UI run must remain invisible to the worker"
+        );
+    }
+
+    let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1::bigint)")
+        .bind(lock_key)
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("release AG-UI initialization blocker");
+    assert!(unlocked);
+    drop(blocker);
+
+    let created = tokio::time::timeout(std::time::Duration::from_secs(5), creation)
+        .await
+        .expect("initialization committed after blocker release")
+        .expect("initialization task")
+        .expect("atomic run creation");
+    assert_eq!(created.run_id, run_id);
+    assert_eq!(created.status, pacgate_api::RunStatus::Queued);
+    assert_eq!(created.last_event_sequence, 4);
+
+    sqlx::query("DROP TRIGGER test_block_agui_initialization ON agent_run_events")
+        .execute(fixture.store.pool())
+        .await
+        .expect("drop AG-UI initialization trigger");
+    sqlx::query("DROP FUNCTION test_block_agui_initialization()")
+        .execute(fixture.store.pool())
+        .await
+        .expect("drop AG-UI initialization function");
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET created_at = TIMESTAMPTZ '1000-01-01 00:00:00+00'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("prioritize atomically initialized run");
+    let worker_id = format!("atomic-admission-worker-{}", Uuid::new_v4());
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        worker_id.clone(),
+        std::time::Duration::from_secs(30),
+    );
+    let claimed = worker
+        .claim_next()
+        .await
+        .expect("claim initialized AG-UI run")
+        .expect("initialized AG-UI run was available");
+    assert_eq!(claimed.run_id, run_id);
+    fixture
+        .store
+        .append_owned(
+            pacgate_api::RunEventDraft {
+                run_id,
+                scope: created.scope(),
+                kind: "STEP_STARTED".to_string(),
+                payload: serde_json::json!({
+                    "runId": run_id,
+                    "stepName": "worker-round-1"
+                }),
+                engine_event_id: Some(format!("{run_id}:worker:round-1")),
+                operation_id: None,
+                event_source: pacgate_api::RunEventSource::Engine,
+                redaction_class: pacgate_api::RunEventRedaction::Safe,
+            },
+            &worker_id,
+        )
+        .await
+        .expect("append a worker event after atomic initialization");
+    let events = fixture
+        .store
+        .list_events(run_id, &created.scope(), 0)
+        .await
+        .expect("list atomic initialization events");
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (event.sequence, event.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "CUSTOM"),
+            (2, "RUN_STARTED"),
+            (3, "STATE_SNAPSHOT"),
+            (4, "CUSTOM"),
+            (5, "STEP_STARTED"),
+        ],
+        "all initial events must commit before any worker event"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
 async fn agui_replay_reconnect_does_not_restart_persisted_run() {
     let _enabled = AguiEnabledGuard::set("1");
     let fixture = run_plane_fixture().await;
@@ -3210,6 +3525,7 @@ async fn agui_replay_reconnect_does_not_restart_persisted_run() {
     assert_eq!(executions.load(Ordering::SeqCst), 1);
 
     let uri = format!("/api/runs/{run_id}/events");
+    let replay_id = "terminal-with-audit-tail";
     for expected_sequence in ["5", "5"] {
         let reconnect = lifecycle_request_with_headers(
             &fixture,
@@ -3220,6 +3536,7 @@ async fn agui_replay_reconnect_does_not_restart_persisted_run() {
             &[
                 (header::ACCEPT.as_str(), "text/event-stream"),
                 ("last-event-id", "4"),
+                ("x-pacgate-replay-id", replay_id),
             ],
         )
         .await;
@@ -3230,11 +3547,136 @@ async fn agui_replay_reconnect_does_not_restart_persisted_run() {
         let text = sse_text(&body).replace(": ", ":");
         assert!(text.contains(&format!("id:{expected_sequence}\n")));
         assert!(!text.contains("id:4\n"));
+        assert_eq!(
+            text.matches("id:8\n").count(),
+            1,
+            "the terminal event must be emitted once"
+        );
+        assert_eq!(
+            text.matches("id:9\n").count(),
+            1,
+            "the replay audit tail must survive terminal-page draining"
+        );
+        assert!(text.contains("\"action\":\"replay\""));
     }
     assert_eq!(
         executions.load(Ordering::SeqCst),
         1,
         "SSE reconnect must never dispatch a second durable execution"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_large_backlog_pages_continuously_for_a_slow_consumer() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let response = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/agui/run",
+        Some(agui_body(
+            fixture.matter_a,
+            "thread-agui-large-backlog",
+            Some("agui-large-backlog-key"),
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+
+    let run_id = run_id_for_client_key(&fixture, "agui-large-backlog-key").await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let backlog = (0..130)
+        .map(|index| pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "stepName": format!("backlog-{index}")
+            }),
+            engine_event_id: Some(format!("{run_id}:backlog:{index}")),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .collect();
+    fixture
+        .store
+        .append_batch(backlog)
+        .await
+        .expect("append a backlog larger than one SSE page");
+
+    let first_page = fixture
+        .store
+        .list_events_page(run_id, &scope, 0, 64)
+        .await
+        .expect("read first bounded event page");
+    assert_eq!(first_page.len(), 64);
+    assert_eq!(first_page.first().expect("first page start").sequence, 1);
+    assert_eq!(first_page.last().expect("first page end").sequence, 64);
+    let second_page = fixture
+        .store
+        .list_events_page(run_id, &scope, 64, 64)
+        .await
+        .expect("read second bounded event page");
+    assert_eq!(second_page.len(), 64);
+    assert_eq!(second_page.first().expect("second page start").sequence, 65);
+    assert_eq!(second_page.last().expect("second page end").sequence, 128);
+    assert!(fixture
+        .store
+        .list_events_page(run_id, &scope, 0, 65)
+        .await
+        .is_err());
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET created_at = TIMESTAMPTZ '1000-01-01 00:00:00+00'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("prioritize large-backlog AG-UI run");
+    let executions = Arc::new(AtomicUsize::new(0));
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        format!("agui-backlog-worker-{}", Uuid::new_v4()),
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: executions.clone(),
+    }));
+    assert!(worker.run_once().await.expect("complete backlog run"));
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+
+    let stream = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &format!("/api/runs/{run_id}/events"),
+        None,
+        &[(header::ACCEPT.as_str(), "text/event-stream")],
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let body = axum::body::to_bytes(stream.into_body(), usize::MAX)
+        .await
+        .expect("read paged AG-UI replay for slow consumer");
+    let completed = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load completed backlog run");
+    let ids = sse_event_ids(&body);
+    assert_eq!(
+        ids,
+        (1..=completed.last_event_sequence).collect::<Vec<_>>(),
+        "paged SSE must preserve every replay sequence exactly once"
     );
 
     cleanup_fixture(&fixture).await;

@@ -17,16 +17,15 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    run_store::RunStore,
+    run_store::{RunStore, MAX_RUN_EVENT_PAGE_SIZE},
     run_types::{
         CreateRun, RunEventDraft, RunEventRedaction, RunEventSource, RunRecord, StoredRunEvent,
     },
     runs::{map_store_error, run_actor, run_scope},
     state::AppState,
-    RunEventSink,
 };
 
-const JOURNAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const JOURNAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,8 +204,27 @@ struct JournalStreamState {
     stop_after_pending: bool,
 }
 
+impl JournalStreamState {
+    fn queue_page(&mut self, events: Vec<StoredRunEvent>) {
+        self.stop_after_pending = self.stop_after_pending || events.iter().any(is_terminal_event);
+        queue_bounded_page(&mut self.pending, events);
+    }
+}
+
 fn is_terminal_event(event: &StoredRunEvent) -> bool {
     matches!(event.kind.as_str(), "RUN_FINISHED" | "RUN_ERROR")
+}
+
+fn queue_bounded_page(pending: &mut VecDeque<StoredRunEvent>, events: Vec<StoredRunEvent>) {
+    assert!(
+        pending.is_empty(),
+        "a journal page must drain before the next page is fetched"
+    );
+    assert!(
+        events.len() <= MAX_RUN_EVENT_PAGE_SIZE,
+        "SSE journal queue must remain bounded to one page"
+    );
+    pending.extend(events);
 }
 
 pub(crate) async fn stream_persisted_run(
@@ -234,33 +252,11 @@ pub(crate) async fn stream_persisted_run(
             loop {
                 if let Some(event) = state.pending.pop_front() {
                     state.cursor = event.sequence;
-                    if is_terminal_event(&event) {
-                        state.pending.clear();
-                        state.stop_after_pending = true;
-                    }
                     return Some((persisted_sse_event(&event), state));
                 }
                 if state.stop_after_pending {
                     return None;
                 }
-
-                let events = match state
-                    .store
-                    .list_events(state.record.run_id, &state.record.scope(), state.cursor)
-                    .await
-                {
-                    Ok(events) => events,
-                    Err(error) => {
-                        tracing::error!(
-                            run_id = %state.record.run_id,
-                            %error,
-                            "failed to poll persisted AG-UI run events"
-                        );
-                        tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
-                        continue;
-                    }
-                };
-                state.pending.extend(events);
 
                 let current = match state
                     .store
@@ -279,20 +275,14 @@ pub(crate) async fn stream_persisted_run(
                     }
                 };
                 state.record = current;
-                if state.record.status.is_terminal() {
+
+                let terminal_event = if state.record.status.is_terminal() {
                     match state
                         .store
-                        .terminal_event_exists(state.record.run_id, &state.record.scope())
+                        .terminal_event_sequence(state.record.run_id, &state.record.scope())
                         .await
                     {
-                        Ok(true) => state.stop_after_pending = true,
-                        Ok(false) => {
-                            tracing::warn!(
-                                run_id = %state.record.run_id,
-                                status = state.record.status.as_str(),
-                                "terminal run is waiting for its terminal journal event"
-                            );
-                        }
+                        Ok(sequence) => sequence,
                         Err(error) => {
                             tracing::error!(
                                 run_id = %state.record.run_id,
@@ -303,12 +293,46 @@ pub(crate) async fn stream_persisted_run(
                             continue;
                         }
                     }
-                }
+                } else {
+                    None
+                };
 
-                if !state.pending.is_empty() || state.stop_after_pending {
+                let events = match state
+                    .store
+                    .list_events_page(
+                        state.record.run_id,
+                        &state.record.scope(),
+                        state.cursor,
+                        MAX_RUN_EVENT_PAGE_SIZE,
+                    )
+                    .await
+                {
+                    Ok(events) => events,
+                    Err(error) => {
+                        tracing::error!(
+                            run_id = %state.record.run_id,
+                            %error,
+                            "failed to poll persisted AG-UI run events"
+                        );
+                        tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                        continue;
+                    }
+                };
+                if events.is_empty() {
+                    if terminal_event.is_some() {
+                        return None;
+                    }
+                    if state.record.status.is_terminal() {
+                        tracing::warn!(
+                            run_id = %state.record.run_id,
+                            status = state.record.status.as_str(),
+                            "terminal run is waiting for its terminal journal event"
+                        );
+                    }
+                    tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
                     continue;
                 }
-                tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                state.queue_page(events);
             }
         },
     );
@@ -387,22 +411,7 @@ pub async fn run(
         .run_id
         .clone()
         .unwrap_or_else(|| format!("agui:{}", Uuid::new_v4()));
-    let actor = run_actor(&principal)?;
-    let record = state
-        .run_store
-        .create_or_recover(CreateRun {
-            scope: run_scope(&tenant_id, matter_id.clone(), &actor),
-            actor,
-            thread_id: input.thread_id.clone(),
-            client_run_key,
-            engine: "pacgate".to_string(),
-            model_id: None,
-            input: serde_json::json!({ "messages": input.messages }),
-            forwarded_props: input.forwarded_props,
-        })
-        .await
-        .map_err(map_store_error)?;
-
+    let protocol_version = input.protocol_version.clone();
     let matter_snapshot = serde_json::json!({
         "matterId": matter.id.to_string(),
         "name": matter.name,
@@ -415,57 +424,73 @@ pub async fn run(
         matter_snapshot["externalKey"].as_str(),
         matter_snapshot["matterId"].as_str().unwrap_or_default(),
     );
-    let scope = record.scope();
-    let run_id = record.run_id;
-    let mut run_started_payload = serde_json::json!({
-        "runId": run_id,
-        "threadId": record.thread_id.clone(),
-    });
-    if let Some(protocol_version) = input.protocol_version {
-        run_started_payload["protocolVersion"] = serde_json::json!(protocol_version);
-    }
-    let initial_events = vec![
-        RunEventDraft {
-            run_id,
-            scope: scope.clone(),
-            kind: "RUN_STARTED".to_string(),
-            payload: run_started_payload,
-            engine_event_id: Some(format!("{run_id}:run-started")),
-            operation_id: None,
-            event_source: RunEventSource::RunPlane,
-            redaction_class: RunEventRedaction::Safe,
-        },
-        RunEventDraft {
-            run_id,
-            scope: scope.clone(),
-            kind: "STATE_SNAPSHOT".to_string(),
-            payload: serde_json::json!({
-                "runId": run_id,
-                "snapshot": { "matter": matter_snapshot },
-            }),
-            engine_event_id: Some(format!("{run_id}:initial-state-snapshot")),
-            operation_id: None,
-            event_source: RunEventSource::RunPlane,
-            redaction_class: RunEventRedaction::Safe,
-        },
-        RunEventDraft {
-            run_id,
-            scope,
-            kind: "CUSTOM".to_string(),
-            payload: serde_json::json!({
-                "runId": run_id,
-                "name": "openui",
-                "value": { "source": openui_source },
-            }),
-            engine_event_id: Some(format!("{run_id}:initial-openui")),
-            operation_id: None,
-            event_source: RunEventSource::RunPlane,
-            redaction_class: RunEventRedaction::Safe,
-        },
-    ];
-    RunEventSink::new(run_id, state.run_store.clone())
-        .append_run_plane_batch(initial_events)
-        .await?;
+    let actor = run_actor(&principal)?;
+    let record = state
+        .run_store
+        .create_or_recover_with_initial_events(
+            CreateRun {
+                scope: run_scope(&tenant_id, matter_id.clone(), &actor),
+                actor,
+                thread_id: input.thread_id.clone(),
+                client_run_key,
+                engine: "pacgate".to_string(),
+                model_id: None,
+                input: serde_json::json!({ "messages": input.messages }),
+                forwarded_props: input.forwarded_props,
+            },
+            move |record| {
+                let run_id = record.run_id;
+                let scope = record.scope();
+                let mut run_started_payload = serde_json::json!({
+                    "runId": run_id,
+                    "threadId": record.thread_id.clone(),
+                });
+                if let Some(protocol_version) = protocol_version {
+                    run_started_payload["protocolVersion"] = serde_json::json!(protocol_version);
+                }
+                vec![
+                    RunEventDraft {
+                        run_id,
+                        scope: scope.clone(),
+                        kind: "RUN_STARTED".to_string(),
+                        payload: run_started_payload,
+                        engine_event_id: Some(format!("{run_id}:run-started")),
+                        operation_id: None,
+                        event_source: RunEventSource::RunPlane,
+                        redaction_class: RunEventRedaction::Safe,
+                    },
+                    RunEventDraft {
+                        run_id,
+                        scope: scope.clone(),
+                        kind: "STATE_SNAPSHOT".to_string(),
+                        payload: serde_json::json!({
+                            "runId": run_id,
+                            "snapshot": { "matter": matter_snapshot },
+                        }),
+                        engine_event_id: Some(format!("{run_id}:initial-state-snapshot")),
+                        operation_id: None,
+                        event_source: RunEventSource::RunPlane,
+                        redaction_class: RunEventRedaction::Safe,
+                    },
+                    RunEventDraft {
+                        run_id,
+                        scope,
+                        kind: "CUSTOM".to_string(),
+                        payload: serde_json::json!({
+                            "runId": run_id,
+                            "name": "openui",
+                            "value": { "source": openui_source },
+                        }),
+                        engine_event_id: Some(format!("{run_id}:initial-openui")),
+                        operation_id: None,
+                        event_source: RunEventSource::RunPlane,
+                        redaction_class: RunEventRedaction::Safe,
+                    },
+                ]
+            },
+        )
+        .await
+        .map_err(map_store_error)?;
 
     stream_persisted_run(state.run_store, record, 0, None).await
 }
@@ -567,6 +592,25 @@ mod tests {
             let worker_source = include_str!("main.rs");
             assert!(worker_source.contains("run_worker()"));
             assert!(include_str!("lib.rs").contains("/api/agui/run"));
+        }
+
+        #[test]
+        fn stream_queue_accepts_at_most_one_bounded_page() {
+            let mut pending = VecDeque::new();
+            let page = (1..=MAX_RUN_EVENT_PAGE_SIZE)
+                .map(|sequence| stored_event(sequence as i64, "STEP_STARTED"))
+                .collect();
+            queue_bounded_page(&mut pending, page);
+            assert_eq!(pending.len(), MAX_RUN_EVENT_PAGE_SIZE);
+
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let overflow = (1..=MAX_RUN_EVENT_PAGE_SIZE + 1)
+                    .map(|sequence| stored_event(sequence as i64, "STEP_STARTED"))
+                    .collect();
+                let mut empty = VecDeque::new();
+                queue_bounded_page(&mut empty, overflow);
+            }))
+            .is_err());
         }
     }
 
