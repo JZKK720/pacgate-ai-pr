@@ -1,6 +1,7 @@
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use pacgate_core::{MatterId, UserId};
@@ -13,7 +14,7 @@ use crate::{
     run_store::{RunStore, RunStoreError},
     run_types::{
         CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun, CreateRunInput,
-        CreateRunResponse, RunActor, RunRecord, RunScope, StoredRunEvent,
+        CreateRunResponse, RunActor, RunRecord, RunScope,
     },
     state::AppState,
 };
@@ -28,8 +29,13 @@ pub struct RunScopeQuery {
 pub struct RunEventsQuery {
     #[serde(default, alias = "matterId", alias = "matter_id")]
     pub matter_id: Option<String>,
-    #[serde(default, alias = "afterSequence", alias = "after_sequence")]
-    pub after_sequence: Option<i64>,
+    #[serde(
+        default,
+        rename = "after",
+        alias = "afterSequence",
+        alias = "after_sequence"
+    )]
+    pub after: Option<String>,
 }
 
 pub async fn create_run(
@@ -97,13 +103,24 @@ pub async fn list_run_events(
     principal: MatterPrincipal,
     Path(run_id): Path<String>,
     Query(query): Query<RunEventsQuery>,
-) -> Result<Json<Vec<StoredRunEvent>>, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let run_id = parse_run_id(&run_id)?;
-    let after_sequence = query.after_sequence.unwrap_or(0);
-    if after_sequence < 0 {
-        return Err(ApiError::bad_request(
-            "after_sequence must be zero or greater",
-        ));
+    let last_event_id = headers
+        .get("last-event-id")
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|_| ApiError::bad_request("Last-Event-ID must be an ASCII sequence"))
+        })
+        .transpose()?;
+    let after_sequence =
+        crate::agui::resolve_replay_cursor(last_event_id.as_deref(), query.after.as_deref())
+            .map_err(ApiError::bad_request)?;
+    let sse_replay = crate::agui::requests_sse(&headers);
+    if sse_replay && !crate::agui::enabled() {
+        return Err(ApiError::not_found("AG-UI endpoint is not enabled"));
     }
     let record = locate_scoped_run(
         &state.run_store,
@@ -112,13 +129,30 @@ pub async fn list_run_events(
         query.matter_id.as_deref(),
     )
     .await?;
+    if sse_replay {
+        let replay_id = headers
+            .get("x-pacgate-replay-id")
+            .map(|value| {
+                value.to_str().map(str::to_owned).map_err(|_| {
+                    ApiError::bad_request("X-Pacgate-Replay-Id must be an ASCII idempotency key")
+                })
+            })
+            .transpose()?;
+        return crate::agui::stream_persisted_run(
+            state.run_store.clone(),
+            record,
+            after_sequence,
+            replay_id,
+        )
+        .await;
+    }
     let scope = record.scope();
     let events = state
         .run_store
         .list_events(run_id, &scope, after_sequence)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(events))
+    Ok(Json(events).into_response())
 }
 
 pub async fn cancel_run(
@@ -203,7 +237,7 @@ pub async fn continue_run(
     Ok((StatusCode::CREATED, Json(continued.response())))
 }
 
-async fn locate_scoped_run(
+pub(crate) async fn locate_scoped_run(
     store: &RunStore,
     principal: &MatterPrincipal,
     run_id: Uuid,
@@ -243,7 +277,7 @@ async fn locate_scoped_run(
     Ok(record)
 }
 
-fn run_actor(principal: &MatterPrincipal) -> Result<RunActor, ApiError> {
+pub(crate) fn run_actor(principal: &MatterPrincipal) -> Result<RunActor, ApiError> {
     let actor_user_id: Option<UserId> = Some(principal.actor()?);
     let (principal_id, principal_kind) = match &principal.0 {
         Caller::User(claims) => (claims.sub.clone(), "user".to_string()),
@@ -258,7 +292,7 @@ fn run_actor(principal: &MatterPrincipal) -> Result<RunActor, ApiError> {
     })
 }
 
-fn run_scope(
+pub(crate) fn run_scope(
     tenant_id: &pacgate_core::TenantId,
     matter_id: MatterId,
     actor: &RunActor,
@@ -282,7 +316,7 @@ fn parse_matter_id(value: &str) -> Result<MatterId, ApiError> {
         .map_err(|e| ApiError::bad_request(format!("invalid matter_id: {e}")))
 }
 
-fn map_store_error(error: RunStoreError) -> ApiError {
+pub(crate) fn map_store_error(error: RunStoreError) -> ApiError {
     match error {
         RunStoreError::NotFound => ApiError::not_found("run not found"),
         RunStoreError::ClientRunKeyConflict => {

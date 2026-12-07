@@ -270,6 +270,33 @@ impl RunEventSink {
         }
         Ok(drafts)
     }
+
+    pub(crate) async fn append_run_plane_batch(
+        &self,
+        events: Vec<StoreRunEventDraft>,
+    ) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let scope = self
+            .store
+            .event_scope(self.run_id)
+            .await
+            .map_err(|_| durable_sink_error())?;
+        if events
+            .iter()
+            .any(|event| event.run_id != self.run_id || event.scope != scope)
+        {
+            return Err(PacgateError::ValidationError(
+                "durable run-plane event does not match the bound run scope".to_string(),
+            ));
+        }
+        self.store
+            .append_batch(events)
+            .await
+            .map_err(durable_sink_store_error)?;
+        Ok(())
+    }
 }
 
 fn common_payload(run_id: Uuid, event: &AgentEventEnvelope) -> Map<String, Value> {

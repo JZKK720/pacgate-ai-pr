@@ -1,28 +1,39 @@
-//! AG-UI 1.0 HTTP + Server-Sent Events compatibility route.
-//!
-//! This endpoint emits only standard AG-UI events over a plain text/event-stream.
-//! It does not implement stream resumption. A broken stream requires a new
-//! runId and the normal AG-UI interrupt/resume input shape.
+//! AG-UI 1.0 transport over the durable run journal.
 
 use axum::{
     extract::State,
-    http::header,
-    response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
+    http::{header, HeaderMap},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     Json,
 };
-use futures::StreamExt;
-use pacgate_agent::AgentEvent;
-use pacgate_core::{AgentMessage, MatterId, MessageId};
+use futures::stream;
+use pacgate_core::MatterId;
 use serde::{Deserialize, Serialize};
-use std::convert::Infallible;
+use std::{collections::VecDeque, convert::Infallible, sync::Arc, time::Duration};
+use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{
+    error::ApiError,
+    run_store::RunStore,
+    run_types::{
+        CreateRun, RunEventDraft, RunEventRedaction, RunEventSource, RunRecord, StoredRunEvent,
+    },
+    runs::{map_store_error, run_actor, run_scope},
+    state::AppState,
+    RunEventSink,
+};
+
+const JOURNAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunAgentInput {
     pub thread_id: String,
-    pub run_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
     #[serde(default)]
     pub protocol_version: Option<String>,
     #[serde(default)]
@@ -31,75 +42,39 @@ pub struct RunAgentInput {
     pub forwarded_props: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AgUiMessage {
     pub role: String,
     #[serde(default)]
     pub content: String,
 }
 
-#[derive(Debug, Serialize)]
-struct AgUiEvent {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(rename = "threadId", skip_serializing_if = "Option::is_none")]
-    thread_id: Option<String>,
-    #[serde(rename = "runId", skip_serializing_if = "Option::is_none")]
-    run_id: Option<String>,
-    #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
-    message_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    delta: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
-    #[serde(rename = "protocolVersion", skip_serializing_if = "Option::is_none")]
-    protocol_version: Option<String>,
-    #[serde(rename = "stepName", skip_serializing_if = "Option::is_none")]
-    step_name: Option<String>,
-    #[serde(rename = "toolCallId", skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>,
-    #[serde(rename = "toolCallName", skip_serializing_if = "Option::is_none")]
-    tool_call_name: Option<String>,
-    // AG-UI result payload. Only TOOL_CALL_RESULT sets this.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<serde_json::Value>,
-    // AG-UI CUSTOM payload: { name, value }.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<serde_json::Value>,
-    // STATE_SNAPSHOT payload. STATE_DELTA uses the shared `delta` field above,
-    // which carries a string for TEXT_MESSAGE_CONTENT and a JSON Patch array
-    // for STATE_DELTA - the field is typed as raw JSON so both fit.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    snapshot: Option<serde_json::Value>,
+fn persisted_sse_parts(
+    event: &StoredRunEvent,
+) -> Result<(String, String, serde_json::Value), Infallible> {
+    let mut envelope = match event.payload.clone() {
+        serde_json::Value::Object(value) => value,
+        value => {
+            let mut wrapped = serde_json::Map::new();
+            wrapped.insert("value".to_string(), value);
+            wrapped
+        }
+    };
+    envelope.insert(
+        "type".to_string(),
+        serde_json::Value::String(event.kind.clone()),
+    );
+    Ok((
+        event.sequence.to_string(),
+        event.kind.clone(),
+        serde_json::Value::Object(envelope),
+    ))
 }
 
-fn event(kind: &str) -> AgUiEvent {
-    AgUiEvent {
-        kind: kind.to_string(),
-        thread_id: None,
-        run_id: None,
-        message_id: None,
-        role: None,
-        delta: None,
-        message: None,
-        protocol_version: None,
-        step_name: None,
-        tool_call_id: None,
-        tool_call_name: None,
-        result: None,
-        name: None,
-        value: None,
-        snapshot: None,
-    }
-}
-
-fn sse_event(payload: &AgUiEvent) -> Result<Event, Infallible> {
-    let json = serde_json::to_string(payload).unwrap_or_else(|_| "{\"type\":\"RUN_ERROR\",\"message\":\"serialization failed\"}".to_string());
-    Ok(Event::default().data(json))
+fn persisted_sse_event(event: &StoredRunEvent) -> Result<Event, Infallible> {
+    let (id, kind, data) = persisted_sse_parts(event)?;
+    let json = serde_json::to_string(&data).expect("serde_json::Value always serializes");
+    Ok(Event::default().event(kind).id(id).data(json))
 }
 
 /// Escape a value for use inside a double-quoted OpenUI string literal.
@@ -127,7 +102,12 @@ fn openui_quote(value: &str) -> String {
 /// components that exist there are used, and only with values already loaded
 /// under the matter-scoped tenant check — nothing here is invented or fetched
 /// extra.
-fn build_openui_source(matter_name: &str, description: Option<&str>, external_key: Option<&str>, matter_id: &str) -> String {
+fn build_openui_source(
+    matter_name: &str,
+    description: Option<&str>,
+    external_key: Option<&str>,
+    matter_id: &str,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push("root = Card([hdr, body])".to_string());
     lines.push(format!(
@@ -160,7 +140,7 @@ fn build_openui_source(matter_name: &str, description: Option<&str>, external_ke
     lines.join("\n")
 }
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     matches!(
         std::env::var("PACGATE_AGUI_ENABLED")
             .unwrap_or_default()
@@ -169,6 +149,183 @@ fn enabled() -> bool {
             .as_str(),
         "1" | "true" | "yes"
     )
+}
+
+pub(crate) fn requests_sse(headers: &HeaderMap) -> bool {
+    headers.contains_key("last-event-id")
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .map(|accept| {
+                accept.split(',').any(|media_range| {
+                    media_range
+                        .split(';')
+                        .next()
+                        .map(str::trim)
+                        .is_some_and(|media_type| {
+                            media_type.eq_ignore_ascii_case("text/event-stream")
+                        })
+                })
+            })
+            .unwrap_or(false)
+}
+
+fn parse_replay_sequence(label: &str, value: &str) -> Result<i64, String> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("{label} must be a non-negative integer sequence"));
+    }
+    value
+        .parse::<i64>()
+        .map_err(|_| format!("{label} must be a non-negative integer sequence"))
+}
+
+pub(crate) fn resolve_replay_cursor(
+    last_event_id: Option<&str>,
+    after: Option<&str>,
+) -> Result<i64, String> {
+    let header = last_event_id
+        .map(|value| parse_replay_sequence("Last-Event-ID", value))
+        .transpose()?;
+    let query = after
+        .map(|value| parse_replay_sequence("after", value))
+        .transpose()?;
+    if let (Some(header), Some(query)) = (header, query) {
+        if header != query {
+            return Err("Last-Event-ID and after must identify the same sequence".to_string());
+        }
+    }
+    Ok(header.or(query).unwrap_or(0))
+}
+
+struct JournalStreamState {
+    store: Arc<RunStore>,
+    record: RunRecord,
+    cursor: i64,
+    pending: VecDeque<StoredRunEvent>,
+    stop_after_pending: bool,
+}
+
+fn is_terminal_event(event: &StoredRunEvent) -> bool {
+    matches!(event.kind.as_str(), "RUN_FINISHED" | "RUN_ERROR")
+}
+
+pub(crate) async fn stream_persisted_run(
+    store: Arc<RunStore>,
+    record: RunRecord,
+    after_sequence: i64,
+    replay_id: Option<String>,
+) -> Result<Response, ApiError> {
+    if let Some(replay_id) = replay_id.as_deref() {
+        store
+            .append_replay_audit(record.run_id, &record.scope(), replay_id)
+            .await
+            .map_err(map_store_error)?;
+    }
+
+    let stream = stream::unfold(
+        JournalStreamState {
+            store,
+            record,
+            cursor: after_sequence,
+            pending: VecDeque::new(),
+            stop_after_pending: false,
+        },
+        |mut state| async move {
+            loop {
+                if let Some(event) = state.pending.pop_front() {
+                    state.cursor = event.sequence;
+                    if is_terminal_event(&event) {
+                        state.pending.clear();
+                        state.stop_after_pending = true;
+                    }
+                    return Some((persisted_sse_event(&event), state));
+                }
+                if state.stop_after_pending {
+                    return None;
+                }
+
+                let events = match state
+                    .store
+                    .list_events(state.record.run_id, &state.record.scope(), state.cursor)
+                    .await
+                {
+                    Ok(events) => events,
+                    Err(error) => {
+                        tracing::error!(
+                            run_id = %state.record.run_id,
+                            %error,
+                            "failed to poll persisted AG-UI run events"
+                        );
+                        tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                        continue;
+                    }
+                };
+                state.pending.extend(events);
+
+                let current = match state
+                    .store
+                    .get_scoped(state.record.run_id, &state.record.scope())
+                    .await
+                {
+                    Ok(record) => record,
+                    Err(error) => {
+                        tracing::error!(
+                            run_id = %state.record.run_id,
+                            %error,
+                            "failed to poll persisted AG-UI run status"
+                        );
+                        tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                        continue;
+                    }
+                };
+                state.record = current;
+                if state.record.status.is_terminal() {
+                    match state
+                        .store
+                        .terminal_event_exists(state.record.run_id, &state.record.scope())
+                        .await
+                    {
+                        Ok(true) => state.stop_after_pending = true,
+                        Ok(false) => {
+                            tracing::warn!(
+                                run_id = %state.record.run_id,
+                                status = state.record.status.as_str(),
+                                "terminal run is waiting for its terminal journal event"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                run_id = %state.record.run_id,
+                                %error,
+                                "failed to verify terminal AG-UI journal event"
+                            );
+                            tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                            continue;
+                        }
+                    }
+                }
+
+                if !state.pending.is_empty() || state.stop_after_pending {
+                    continue;
+                }
+                tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+            }
+        },
+    );
+
+    let sse = Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(10))
+            .text("keep-alive"),
+    );
+    let mut response = sse.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", "no".parse().unwrap());
+    Ok(response)
 }
 
 pub async fn run(
@@ -182,25 +339,33 @@ pub async fn run(
     if input.thread_id.trim().is_empty() {
         return Err(ApiError::bad_request("threadId is required"));
     }
-    if input.run_id.trim().is_empty() {
-        return Err(ApiError::bad_request("runId is required"));
+    if input
+        .run_id
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "runId must not be empty when provided",
+        ));
     }
     if input.messages.is_empty() {
-        return Err(ApiError::bad_request("messages must contain at least one message"));
+        return Err(ApiError::bad_request(
+            "messages must contain at least one message",
+        ));
     }
 
     let tenant_id = principal.tenant()?;
 
-    let user_message = input
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role.eq_ignore_ascii_case("user"))
-        .map(|m| m.content.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request("messages must contain a user message"))?;
+    if !input.messages.iter().any(|message| {
+        message.role.eq_ignore_ascii_case("user") && !message.content.trim().is_empty()
+    }) {
+        return Err(ApiError::bad_request(
+            "messages must contain a user message",
+        ));
+    }
 
-    let forwarded_matter = input.forwarded_props
+    let forwarded_matter = input
+        .forwarded_props
         .get("matterId")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ApiError::bad_request("forwardedProps.matterId is required"))?;
@@ -218,183 +383,113 @@ pub async fn run(
         .await
         .map_err(|_| ApiError::not_found("matter not found"))?;
 
-    let persona_prompt = None;
-    let router = state
-        .router_for_tenant(&tenant_id)
-        .await
-        .map_err(ApiError::from)?;
-
-    let history: Vec<AgentMessage> = input
-        .messages
-        .iter()
-        .take(input.messages.len().saturating_sub(1))
-        .filter(|m| m.role.eq_ignore_ascii_case("user") || m.role.eq_ignore_ascii_case("assistant"))
-        .filter_map(|m| {
-            if m.role.eq_ignore_ascii_case("user") {
-                Some(AgentMessage::User {
-                    id: MessageId::new(),
-                    content: m.content.clone(),
-                    attachments: Vec::new(),
-                })
-            } else {
-                Some(AgentMessage::Assistant {
-                    id: MessageId::new(),
-                    content: Some(m.content.clone()),
-                    tool_calls: Vec::new(),
-                })
-            }
+    let client_run_key = input
+        .run_id
+        .clone()
+        .unwrap_or_else(|| format!("agui:{}", Uuid::new_v4()));
+    let actor = run_actor(&principal)?;
+    let record = state
+        .run_store
+        .create_or_recover(CreateRun {
+            scope: run_scope(&tenant_id, matter_id.clone(), &actor),
+            actor,
+            thread_id: input.thread_id.clone(),
+            client_run_key,
+            engine: "pacgate".to_string(),
+            model_id: None,
+            input: serde_json::json!({ "messages": input.messages }),
+            forwarded_props: input.forwarded_props,
         })
-        .collect();
+        .await
+        .map_err(map_store_error)?;
 
-    let thread_id = input.thread_id.clone();
-    let run_id = input.run_id.clone();
-    let protocol_version = input.protocol_version.clone();
-    let agent_loop = state.agent_loop.clone();
-    // Real matter metadata, captured now so the stream task does not need to
-    // borrow `state`. No invented values: every field below comes from the
-    // matter row we already fetched under the same tenant scope.
     let matter_snapshot = serde_json::json!({
         "matterId": matter.id.to_string(),
         "name": matter.name,
         "description": matter.description,
         "externalKey": matter.external_key,
     });
-
-    let event_stream = tokio_stream::wrappers::ReceiverStream::new({
-        let (tx, rx) = tokio::sync::mpsc::channel::<AgUiEvent>(16);
-        tokio::spawn(async move {
-            let mut started = event("RUN_STARTED");
-            started.thread_id = Some(thread_id.clone());
-            started.run_id = Some(run_id.clone());
-            started.protocol_version = protocol_version.clone();
-            let _ = tx.send(started).await;
-
-            // Real matter state, not a fixture. The frontend renders this as
-            // JSON Patch targets, so it must come from the same row the turn
-            // is scoped to.
-            let mut snapshot = event("STATE_SNAPSHOT");
-            snapshot.snapshot = Some(serde_json::json!({ "matter": matter_snapshot.clone() }));
-            let _ = tx.send(snapshot).await;
-
-            // The OpenUI panel renders this. Built from the same matter row,
-            // never from model output, so it cannot leak another tenant's data.
-            let openui_source = build_openui_source(
-                &matter_snapshot["name"].as_str().unwrap_or("Matter"),
-                matter_snapshot["description"].as_str(),
-                matter_snapshot["externalKey"].as_str(),
-                &matter_snapshot["matterId"].as_str().unwrap_or_default(),
-            );
-            let mut openui = event("CUSTOM");
-            openui.name = Some("openui".to_string());
-            openui.value = Some(serde_json::json!({ "source": openui_source }));
-            let _ = tx.send(openui).await;
-
-            // Forward tool boundaries as AG-UI TOOL_CALL_* frames. The agent
-            // loop reports name-only boundaries (no args/result payloads), so
-            // the ids here are per-run ordinals, not model-supplied call ids.
-            let tool_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let tool_tx = tx.clone();
-            let emit = move |evt: AgentEvent| {
-                let txv = tool_tx.clone();
-                match evt {
-                    AgentEvent::ToolStart { name } => {
-                        let seq = tool_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        let mut frame = event("TOOL_CALL_START");
-                        frame.tool_call_id = Some(format!("tool-{seq}"));
-                        frame.tool_call_name = Some(name);
-                        let _ = txv.try_send(frame);
-                    }
-                    AgentEvent::ToolEnd { name, is_error } => {
-                        // The agent loop reports tool boundaries without the id it
-                        // assigned; TOOL_CALL_END therefore reuses the latest
-                        // started id, which is correct because calls are dispatched
-                        // sequentially within a round.
-                        let seq = tool_seq.load(std::sync::atomic::Ordering::SeqCst);
-                        let mut frame = event("TOOL_CALL_END");
-                        frame.tool_call_id = Some(format!("tool-{seq}"));
-                        frame.tool_call_name = Some(name);
-                        frame.result = Some(serde_json::json!({ "ok": !is_error }));
-                        let _ = txv.try_send(frame);
-                    }
-                    AgentEvent::RoundStart { round } => {
-                        let mut frame = event("STEP_STARTED");
-                        frame.step_name = Some(format!("round-{round}"));
-                        let _ = txv.try_send(frame);
-                    }
-                    AgentEvent::Final { .. } => {}
-                }
-            };
-
-            let outcome = agent_loop
-                .run_with_router_and_progress(
-                    &router,
-                    history,
-                    &user_message,
-                    persona_prompt,
-                    Some(&matter_id),
-                    Some(&emit),
-                )
-                .await;
-
-            match outcome {
-                Ok(result) => {
-                    let message_id = result.message_id.to_string();
-                    let mut start = event("TEXT_MESSAGE_START");
-                    start.message_id = Some(message_id.clone());
-                    start.role = Some("assistant".to_string());
-                    let _ = tx.send(start).await;
-                    if let Some(text) = result.content {
-                        let mut content = event("TEXT_MESSAGE_CONTENT");
-                        content.message_id = Some(message_id.clone());
-                        content.delta = Some(serde_json::Value::String(text));
-                        let _ = tx.send(content).await;
-                    }
-                    let mut end = event("TEXT_MESSAGE_END");
-                    end.message_id = Some(message_id);
-                    let _ = tx.send(end).await;
-
-                    let mut finished = event("RUN_FINISHED");
-                    finished.thread_id = Some(thread_id);
-                    finished.run_id = Some(run_id);
-                    let _ = tx.send(finished).await;
-                }
-                Err(error) => {
-                    let mut failed = event("RUN_ERROR");
-                    failed.thread_id = Some(thread_id);
-                    failed.run_id = Some(run_id);
-                    failed.message = Some(error.to_string());
-                    let _ = tx.send(failed).await;
-                }
-            }
-        });
-        rx
-    });
-
-    let stream = event_stream.map(|payload| sse_event(&payload));
-    let sse = Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(std::time::Duration::from_secs(10))
-            .text("keep-alive"),
+    let openui_source = build_openui_source(
+        matter_snapshot["name"].as_str().unwrap_or("Matter"),
+        matter_snapshot["description"].as_str(),
+        matter_snapshot["externalKey"].as_str(),
+        matter_snapshot["matterId"].as_str().unwrap_or_default(),
     );
-    let mut response = sse.into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    response
-        .headers_mut()
-        .insert("x-accel-buffering", "no".parse().unwrap());
-    Ok(response)
+    let scope = record.scope();
+    let run_id = record.run_id;
+    let mut run_started_payload = serde_json::json!({
+        "runId": run_id,
+        "threadId": record.thread_id.clone(),
+    });
+    if let Some(protocol_version) = input.protocol_version {
+        run_started_payload["protocolVersion"] = serde_json::json!(protocol_version);
+    }
+    let initial_events = vec![
+        RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "RUN_STARTED".to_string(),
+            payload: run_started_payload,
+            engine_event_id: Some(format!("{run_id}:run-started")),
+            operation_id: None,
+            event_source: RunEventSource::RunPlane,
+            redaction_class: RunEventRedaction::Safe,
+        },
+        RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STATE_SNAPSHOT".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "snapshot": { "matter": matter_snapshot },
+            }),
+            engine_event_id: Some(format!("{run_id}:initial-state-snapshot")),
+            operation_id: None,
+            event_source: RunEventSource::RunPlane,
+            redaction_class: RunEventRedaction::Safe,
+        },
+        RunEventDraft {
+            run_id,
+            scope,
+            kind: "CUSTOM".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "name": "openui",
+                "value": { "source": openui_source },
+            }),
+            engine_event_id: Some(format!("{run_id}:initial-openui")),
+            operation_id: None,
+            event_source: RunEventSource::RunPlane,
+            redaction_class: RunEventRedaction::Safe,
+        },
+    ];
+    RunEventSink::new(run_id, state.run_store.clone())
+        .append_run_plane_batch(initial_events)
+        .await?;
+
+    stream_persisted_run(state.run_store, record, 0, None).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The HTTP+SSE binding the AG-UI 1.0 spec requires, pinned from the spec's
-    /// own example: one POST, one JSON event per `data:` payload, terminated by
-    /// `RUN_FINISHED`, and NO stream resumption. A future refactor that adds an
-    /// `id:` field or resumes a broken stream contradicts the binding rather than
-    /// extending it.
+    fn stored_event(sequence: i64, kind: &str) -> crate::StoredRunEvent {
+        crate::StoredRunEvent {
+            run_id: uuid::Uuid::new_v4(),
+            tenant_id: pacgate_core::TenantId(uuid::Uuid::new_v4()),
+            matter_id: MatterId(uuid::Uuid::new_v4()),
+            sequence,
+            kind: kind.to_string(),
+            payload: serde_json::json!({ "message": "persisted" }),
+            created_at: chrono::Utc::now(),
+            engine_event_id: Some(format!("event-{sequence}")),
+            operation_id: None,
+            event_source: crate::RunEventSource::Engine,
+            redaction_class: crate::RunEventRedaction::Safe,
+        }
+    }
+
     #[test]
     fn the_emitted_events_are_the_documented_ones() {
         for kind in [
@@ -411,7 +506,7 @@ mod tests {
             "STEP_STARTED",
             "CUSTOM",
         ] {
-            let payload = event(kind);
+            let (_, _, payload) = persisted_sse_parts(&stored_event(1, kind)).expect("serializes");
             let json = serde_json::to_string(&payload).expect("serializes");
             assert!(
                 json.contains(&format!("\"type\":\"{kind}\"")),
@@ -420,25 +515,59 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_stream_uses_the_run_endpoint_and_no_resumption() {
-        // The route itself is registered in lib.rs, so assert it THERE rather
-        // than in this module - a source-grep in the wrong file passes or fails
-        // for reasons unrelated to the property.
-        let router = include_str!("lib.rs");
-        assert!(
-            router.contains("/api/agui/run"),
-            "the route is POST /api/agui/run, the agent endpoint in the SSE binding"
-        );
-        let source = include_str!("agui.rs");
-        // `concat!` so this assertion's own text cannot satisfy the needle it
-        // searches for. A plain literal makes the test pass vacuously against
-        // itself, which is worse than no test.
-        assert!(
-            !source.contains(concat!("last_event", "_id"))
-                && !source.contains(concat!("Last-Event", "-ID")),
-            "the HTTP+SSE binding has no stream resumption; a broken stream is a new run"
-        );
+    mod agui_replay {
+        use super::*;
+
+        #[test]
+        fn sse_event_uses_persisted_sequence_as_id() {
+            let (id, event_kind, data) =
+                persisted_sse_parts(&stored_event(17, "TEXT_MESSAGE_CONTENT"))
+                    .expect("stored event serializes");
+
+            assert_eq!(id, "17");
+            assert_eq!(event_kind, "TEXT_MESSAGE_CONTENT");
+            assert_eq!(data["type"], "TEXT_MESSAGE_CONTENT");
+            assert_eq!(data["message"], "persisted");
+        }
+
+        #[test]
+        fn replay_starts_after_last_event_id() {
+            assert_eq!(
+                resolve_replay_cursor(Some("17"), Some("17")).expect("equal cursors"),
+                17
+            );
+            assert_eq!(
+                resolve_replay_cursor(Some("17"), None).expect("header cursor"),
+                17
+            );
+            assert_eq!(
+                resolve_replay_cursor(None, Some("8")).expect("query cursor"),
+                8
+            );
+            assert!(resolve_replay_cursor(Some("-1"), None).is_err());
+            assert!(resolve_replay_cursor(None, Some("not-a-sequence")).is_err());
+            assert!(resolve_replay_cursor(Some("17"), Some("18")).is_err());
+        }
+
+        #[test]
+        fn reconnect_does_not_restart_run() {
+            let source = include_str!("agui.rs");
+            assert!(
+                source.contains("create_or_recover"),
+                "admission must recover the durable run instead of executing a new agent call"
+            );
+            assert!(
+                !source.contains(concat!("run_with_router_and_", "progress")),
+                "SSE reconnects must not own or restart agent execution"
+            );
+        }
+
+        #[test]
+        fn disabled_agui_does_not_disable_worker() {
+            let worker_source = include_str!("main.rs");
+            assert!(worker_source.contains("run_worker()"));
+            assert!(include_str!("lib.rs").contains("/api/agui/run"));
+        }
     }
 
     #[test]
@@ -491,16 +620,22 @@ mod tests {
 
     #[test]
     fn cjk_event_payload_survives_serialization() {
-        let mut payload = event("TEXT_MESSAGE_CONTENT");
-        payload.message_id = Some("msg-1".to_string());
-        payload.delta = Some(serde_json::Value::String("甲方应于2026年11月30日前支付合同价款。".to_string()));
+        let mut stored = stored_event(1, "TEXT_MESSAGE_CONTENT");
+        stored.payload = serde_json::json!({
+            "messageId": "msg-1",
+            "delta": "甲方应于2026年11月30日前支付合同价款。",
+        });
+        let (_, _, payload) = persisted_sse_parts(&stored).expect("serializes");
         let json = serde_json::to_string(&payload).unwrap();
         assert!(json.contains("甲方应于2026年11月30日前支付合同价款"));
     }
 
     #[test]
     fn event_payload_has_no_stream_resume_field() {
-        let payload = event("RUN_FINISHED");
+        let (id, event_kind, payload) =
+            persisted_sse_parts(&stored_event(9, "RUN_FINISHED")).expect("serializes");
+        assert_eq!(id, "9");
+        assert_eq!(event_kind, "RUN_FINISHED");
         let json = serde_json::to_string(&payload).unwrap();
         assert!(!json.contains("\"id\""));
         assert!(!json.contains("lastEvent"));
@@ -531,8 +666,12 @@ mod tests {
     fn latest_user_message_is_not_duplicated_into_history() {
         let source = include_str!("agui.rs");
         assert!(
-            source.contains(".take(input.messages.len().saturating_sub(1))"),
-            "AG-UI history must exclude the latest user message, which is passed separately"
+            source.contains("serde_json::json!({ \"messages\": input.messages })"),
+            "AG-UI must persist the canonical message list for the worker to split"
+        );
+        assert!(
+            !source.contains(concat!("run_with_router_and_", "progress")),
+            "AG-UI admission must not execute a separate copy of the prompt"
         );
     }
 }

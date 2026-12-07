@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use std::{
+    ffi::OsString,
     io::{Read, Write},
     net::TcpListener,
     sync::{
@@ -964,7 +965,7 @@ async fn lifecycle_request(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> axum::response::Response {
-    lifecycle_request_with_token(fixture, &fixture.token, method, uri, body).await
+    lifecycle_request_with_headers(fixture, &fixture.token, method, uri, body, &[]).await
 }
 
 async fn lifecycle_request_with_token(
@@ -974,11 +975,25 @@ async fn lifecycle_request_with_token(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> axum::response::Response {
-    let builder = Request::builder()
+    lifecycle_request_with_headers(fixture, token, method, uri, body, &[]).await
+}
+
+async fn lifecycle_request_with_headers(
+    fixture: &RunPlaneFixture,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+    headers: &[(&str, &str)],
+) -> axum::response::Response {
+    let mut builder = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
     let request = builder
         .body(body.map_or_else(Body::empty, |value| {
             Body::from(serde_json::to_vec(&value).expect("request JSON"))
@@ -990,6 +1005,61 @@ async fn lifecycle_request_with_token(
         .oneshot(request)
         .await
         .expect("lifecycle route")
+}
+
+struct AguiEnabledGuard {
+    previous: Option<OsString>,
+}
+
+impl AguiEnabledGuard {
+    fn set(value: &str) -> Self {
+        let previous = std::env::var_os("PACGATE_AGUI_ENABLED");
+        std::env::set_var("PACGATE_AGUI_ENABLED", value);
+        Self { previous }
+    }
+}
+
+impl Drop for AguiEnabledGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            std::env::set_var("PACGATE_AGUI_ENABLED", previous);
+        } else {
+            std::env::remove_var("PACGATE_AGUI_ENABLED");
+        }
+    }
+}
+
+fn agui_body(matter_id: Uuid, thread_id: &str, run_id: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "threadId": thread_id,
+        "protocolVersion": "1.0",
+        "messages": [
+            { "role": "user", "content": "Persist this AG-UI turn." }
+        ],
+        "forwardedProps": { "matterId": matter_id }
+    });
+    if let Some(run_id) = run_id {
+        body["runId"] = serde_json::json!(run_id);
+    }
+    body
+}
+
+async fn run_id_for_client_key(fixture: &RunPlaneFixture, client_key: &str) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT id
+         FROM agent_runs
+         WHERE tenant_id = $1
+           AND client_run_key = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(client_key)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("find AG-UI run by compatibility client key")
+}
+
+fn sse_text(response_body: &[u8]) -> &str {
+    std::str::from_utf8(response_body).expect("SSE body is UTF-8")
 }
 
 async fn response_json(response: axum::response::Response) -> serde_json::Value {
@@ -1005,6 +1075,285 @@ async fn cleanup_fixture(fixture: &RunPlaneFixture) {
         .execute(fixture.store.pool())
         .await
         .expect("clean up lifecycle tenant");
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_preserves_json_compatibility_and_only_gates_sse() {
+    let _enabled = AguiEnabledGuard::set("0");
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-json-compat",
+            "json-compat-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("run ID");
+
+    let default_replay =
+        lifecycle_request(&fixture, "GET", &format!("/api/runs/{run_id}/events"), None).await;
+    assert_eq!(default_replay.status(), StatusCode::OK);
+    assert_eq!(
+        default_replay.headers()[header::CONTENT_TYPE],
+        "application/json"
+    );
+    let default_replay = response_json(default_replay).await;
+    assert_eq!(
+        default_replay
+            .as_array()
+            .expect("JSON replay remains an array")
+            .len(),
+        1
+    );
+
+    let explicit_json = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &format!("/api/runs/{run_id}/events?after=1"),
+        None,
+        &[(header::ACCEPT.as_str(), "application/json")],
+    )
+    .await;
+    assert_eq!(explicit_json.status(), StatusCode::OK);
+    assert!(response_json(explicit_json)
+        .await
+        .as_array()
+        .expect("explicit JSON replay is an array")
+        .is_empty());
+
+    let sse_gate = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &format!("/api/runs/{run_id}/events"),
+        None,
+        &[(header::ACCEPT.as_str(), "text/event-stream")],
+    )
+    .await;
+    assert_eq!(sse_gate.status(), StatusCode::NOT_FOUND);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_rejects_invalid_and_differing_sequence_cursors() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-cursor-validation",
+            "cursor-validation-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("run ID");
+
+    for (uri, headers, message) in [
+        (
+            format!("/api/runs/{run_id}/events"),
+            vec![("last-event-id", "not-a-sequence")],
+            "Last-Event-ID",
+        ),
+        (
+            format!("/api/runs/{run_id}/events?after=-1"),
+            vec![],
+            "after",
+        ),
+        (
+            format!("/api/runs/{run_id}/events?after=2"),
+            vec![("last-event-id", "1")],
+            "same sequence",
+        ),
+    ] {
+        let response =
+            lifecycle_request_with_headers(&fixture, &fixture.token, "GET", &uri, None, &headers)
+                .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = response_json(response).await;
+        assert!(error["error"]["message"]
+            .as_str()
+            .expect("cursor error message")
+            .contains(message));
+    }
+
+    let equal = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &format!("/api/runs/{run_id}/events?after=0"),
+        None,
+        &[("last-event-id", "0")],
+    )
+    .await;
+    assert_eq!(equal.status(), StatusCode::OK);
+    drop(equal);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_sse_uses_sequence_id_and_persisted_event_type() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-envelope",
+            "envelope-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "stepName": "round-1",
+            }),
+            engine_event_id: Some(format!("{run_id}:step:1")),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("append replayable step");
+    fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope,
+            kind: "RUN_FINISHED".to_string(),
+            payload: serde_json::json!({ "runId": run_id }),
+            engine_event_id: Some(format!("{run_id}:terminal:test")),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::RunPlane,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("append terminal replay marker");
+
+    let response = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &format!("/api/runs/{run_id}/events"),
+        None,
+        &[
+            (header::ACCEPT.as_str(), "text/event-stream"),
+            ("last-event-id", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read finite replay stream");
+    let text = sse_text(&body).replace(": ", ":");
+
+    assert!(text.contains("id:2\n"));
+    assert!(text.contains("event:STEP_STARTED\n"));
+    assert!(text.contains("\"type\":\"STEP_STARTED\""));
+    assert!(text.contains("\"stepName\":\"round-1\""));
+    assert!(text.contains("id:3\n"));
+    assert!(!text.contains("id:1\n"), "replay must begin after cursor 1");
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_audit_is_scoped_idempotent_and_bounded() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-replay-audit",
+            "replay-audit-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("run UUID");
+    let replay_id = "replay-session-1";
+    let uri = format!("/api/runs/{run_id}/events");
+
+    for _ in 0..2 {
+        let response = lifecycle_request_with_headers(
+            &fixture,
+            &fixture.token,
+            "GET",
+            &uri,
+            None,
+            &[("last-event-id", "0"), ("x-pacgate-replay-id", replay_id)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+    }
+
+    let events = fixture
+        .store
+        .list_events(run_id, &fixture.primary_scope(fixture.matter_a), 0)
+        .await
+        .expect("list replay audit events");
+    let audit_events: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "CUSTOM"
+                && event.payload["name"] == "audit_ref"
+                && event.payload["value"]["action"] == "replay"
+                && event.payload["value"]["replayId"] == replay_id
+        })
+        .collect();
+    assert_eq!(audit_events.len(), 1);
+    assert_eq!(audit_events[0].sequence, 2);
+
+    for invalid in ["bad replay id", &"x".repeat(129)] {
+        let response = lifecycle_request_with_headers(
+            &fixture,
+            &fixture.token,
+            "GET",
+            &uri,
+            None,
+            &[("last-event-id", "0"), ("x-pacgate-replay-id", invalid)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    cleanup_fixture(&fixture).await;
 }
 
 #[tokio::test]
@@ -2692,6 +3041,307 @@ impl pacgate_api::RunWorkerExecutor for PausedCompletingExecutor {
             Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_admission_is_idempotent_and_disconnected_run_keeps_running() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let client_key = "agui-disconnect-key";
+    let request = agui_body(fixture.matter_a, "thread-agui-disconnect", Some(client_key));
+
+    let first = lifecycle_request(&fixture, "POST", "/api/agui/run", Some(request.clone())).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()[header::CONTENT_TYPE], "text/event-stream");
+    drop(first);
+
+    let run_id = run_id_for_client_key(&fixture, client_key).await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let queued = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load disconnected queued run");
+    assert_eq!(queued.status, pacgate_api::RunStatus::Queued);
+
+    let initial = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list initial persisted events");
+    assert_eq!(
+        initial
+            .iter()
+            .filter(|event| event.kind == "RUN_STARTED")
+            .count(),
+        1
+    );
+    assert_eq!(
+        initial
+            .iter()
+            .filter(|event| event.kind == "STATE_SNAPSHOT")
+            .count(),
+        1
+    );
+    assert_eq!(
+        initial
+            .iter()
+            .filter(|event| { event.kind == "CUSTOM" && event.payload["name"] == "openui" })
+            .count(),
+        1
+    );
+
+    let retry = lifecycle_request(&fixture, "POST", "/api/agui/run", Some(request)).await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    drop(retry);
+
+    let run_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_runs
+         WHERE tenant_id = $1
+           AND client_run_key = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(client_key)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count idempotent AG-UI admissions");
+    assert_eq!(run_count, 1);
+    let after_retry = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list events after idempotent retry");
+    assert_eq!(
+        after_retry
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        initial
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>()
+    );
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET created_at = TIMESTAMPTZ '1000-01-01 00:00:00+00'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("prioritize disconnected AG-UI run");
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        format!("agui-disconnect-worker-{}", Uuid::new_v4()),
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(PausedCompletingExecutor {
+        entered: entered.clone(),
+        resume: resume.clone(),
+    }));
+    let execution = tokio::spawn(async move { worker.run_once().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("worker entered detached run");
+
+    let running = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load detached running run");
+    assert_eq!(running.status, pacgate_api::RunStatus::Running);
+    resume.notify_one();
+    assert!(
+        execution
+            .await
+            .expect("worker task")
+            .expect("worker execution"),
+        "detached run must still complete through the worker"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_reconnect_does_not_restart_persisted_run() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let client_key = "agui-reconnect-key";
+    let response = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/agui/run",
+        Some(agui_body(
+            fixture.matter_a,
+            "thread-agui-reconnect",
+            Some(client_key),
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+
+    let run_id = run_id_for_client_key(&fixture, client_key).await;
+    sqlx::query(
+        "UPDATE agent_runs
+         SET created_at = TIMESTAMPTZ '1000-01-01 00:00:00+00'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("prioritize reconnect test run");
+    let executions = Arc::new(AtomicUsize::new(0));
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        format!("agui-reconnect-worker-{}", Uuid::new_v4()),
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: executions.clone(),
+    }));
+    assert!(worker.run_once().await.expect("complete AG-UI run"));
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+
+    let uri = format!("/api/runs/{run_id}/events");
+    for expected_sequence in ["5", "5"] {
+        let reconnect = lifecycle_request_with_headers(
+            &fixture,
+            &fixture.token,
+            "GET",
+            &uri,
+            None,
+            &[
+                (header::ACCEPT.as_str(), "text/event-stream"),
+                ("last-event-id", "4"),
+            ],
+        )
+        .await;
+        assert_eq!(reconnect.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(reconnect.into_body(), usize::MAX)
+            .await
+            .expect("read reconnect replay");
+        let text = sse_text(&body).replace(": ", ":");
+        assert!(text.contains(&format!("id:{expected_sequence}\n")));
+        assert!(!text.contains("id:4\n"));
+    }
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        1,
+        "SSE reconnect must never dispatch a second durable execution"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn disabled_agui_does_not_disable_durable_worker_execution() {
+    let _enabled = AguiEnabledGuard::set("0");
+    let fixture = run_plane_fixture().await;
+
+    let blocked = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/agui/run",
+        Some(agui_body(
+            fixture.matter_a,
+            "thread-disabled-agui",
+            Some("disabled-agui-key"),
+        )),
+    )
+    .await;
+    assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
+
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-disabled-worker",
+            "disabled-worker-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("run UUID");
+    sqlx::query(
+        "UPDATE agent_runs
+         SET created_at = TIMESTAMPTZ '1000-01-01 00:00:00+00'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("prioritize gate-independent worker run");
+
+    let executions = Arc::new(AtomicUsize::new(0));
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        format!("disabled-agui-worker-{}", Uuid::new_v4()),
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: executions.clone(),
+    }));
+    assert!(worker
+        .run_once()
+        .await
+        .expect("worker under disabled AG-UI"));
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    let completed = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("load gate-independent completion");
+    assert_eq!(completed.status, pacgate_api::RunStatus::Completed);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_without_run_id_generates_server_idempotency_key() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let response = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/agui/run",
+        Some(agui_body(fixture.matter_a, "thread-generated-key", None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+
+    let (run_id, client_run_key): (Uuid, String) = sqlx::query_as(
+        "SELECT id, client_run_key
+         FROM agent_runs
+         WHERE tenant_id = $1
+           AND thread_id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind("thread-generated-key")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load server-keyed AG-UI run");
+    assert!(client_run_key.starts_with("agui:"));
+    let generated_key =
+        Uuid::parse_str(client_run_key.trim_start_matches("agui:")).expect("generated UUID key");
+    assert_ne!(
+        generated_key, run_id,
+        "the public run ID is server-assigned"
+    );
+
+    cleanup_fixture(&fixture).await;
 }
 
 struct FencedMutatingExecutor {

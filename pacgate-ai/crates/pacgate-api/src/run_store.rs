@@ -160,10 +160,7 @@ impl RunStore {
         &self.pool
     }
 
-    pub(crate) async fn event_scope(
-        &self,
-        run_id: Uuid,
-    ) -> Result<RunScope, RunStoreError> {
+    pub(crate) async fn event_scope(&self, run_id: Uuid) -> Result<RunScope, RunStoreError> {
         let row = sqlx::query(
             "SELECT tenant_id, matter_id, principal_kind, principal_id, actor_user_id
              FROM agent_runs
@@ -471,6 +468,67 @@ impl RunStore {
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter().map(row_to_event).collect()
+    }
+
+    pub async fn append_replay_audit(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+        replay_id: &str,
+    ) -> Result<StoredRunEvent, RunStoreError> {
+        validate_replay_id(replay_id)?;
+        self.append(RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "CUSTOM".to_string(),
+            payload: serde_json::json!({
+                "name": "audit_ref",
+                "value": {
+                    "action": "replay",
+                    "replayId": replay_id,
+                    "runId": run_id,
+                },
+            }),
+            engine_event_id: Some(format!("run:{run_id}:audit:replay:{replay_id}")),
+            operation_id: None,
+            event_source: RunEventSource::RunPlane,
+            redaction_class: RunEventRedaction::Safe,
+        })
+        .await
+    }
+
+    pub async fn terminal_event_exists(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+    ) -> Result<bool, RunStoreError> {
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM agent_run_events e
+                 JOIN agent_runs r
+                   ON r.id = e.run_id
+                  AND r.tenant_id = e.tenant_id
+                  AND r.matter_id = e.matter_id
+                 WHERE e.run_id = $1
+                   AND r.tenant_id = $2
+                   AND r.matter_id = $3
+                   AND r.principal_kind = $4
+                   AND r.principal_id = $5
+                   AND r.actor_user_id IS NOT DISTINCT FROM $6
+                   AND e.type IN ('RUN_FINISHED', 'RUN_ERROR')
+                   AND e.redaction_class <> 'internal'
+             )",
+        )
+        .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
     }
 
     /// List persisted tool starts needed for worker recovery, including rows
@@ -1893,6 +1951,19 @@ fn validate_safe_text(label: &str, value: &str, max_bytes: usize) -> Result<(), 
         return Err(RunStoreError::InvalidInput(format!(
             "{label} contains control characters"
         )));
+    }
+    Ok(())
+}
+
+fn validate_replay_id(value: &str) -> Result<(), RunStoreError> {
+    validate_safe_text("replay_id", value, 128)?;
+    if !value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':' | '/'))
+    {
+        return Err(RunStoreError::InvalidInput(
+            "replay_id contains characters that are not safe for an idempotency key".into(),
+        ));
     }
     Ok(())
 }
