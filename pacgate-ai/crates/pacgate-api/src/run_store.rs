@@ -31,7 +31,8 @@ const RUN_COLUMNS: &str = "
     engine_checkpoint_id, authority_source, status, engine_status, model_id,
     input_event_id, input_payload, dispatch_context, lease_owner,
     lease_expires_at, last_event_sequence, error_code, error_message,
-    created_at, started_at, finished_at, events_pruned_at, updated_at
+    created_at, started_at, finished_at, events_pruned_at,
+    events_pruned_through_sequence, updated_at
 ";
 
 const EVENT_COLUMNS: &str = "
@@ -241,7 +242,12 @@ impl RunStore {
         let mut transaction = self.pool.begin().await?;
         let row = sqlx::query(
             "WITH eligible_runs AS MATERIALIZED (
-                SELECT r.id, r.tenant_id, r.matter_id
+                SELECT
+                    r.id,
+                    r.tenant_id,
+                    r.matter_id,
+                    r.last_event_sequence,
+                    r.events_pruned_through_sequence
                 FROM agent_runs r
                 WHERE r.status IN (
                         'completed',
@@ -250,7 +256,7 @@ impl RunStore {
                         'interrupted_unknown'
                       )
                   AND r.finished_at < $1
-                  AND r.events_pruned_at IS NULL
+                  AND r.events_pruned_through_sequence < r.last_event_sequence
                 ORDER BY r.finished_at, r.id
                 LIMIT $2
                 FOR UPDATE SKIP LOCKED
@@ -261,6 +267,8 @@ impl RunStore {
                 WHERE e.run_id = r.id
                   AND e.tenant_id = r.tenant_id
                   AND e.matter_id = r.matter_id
+                  AND e.sequence > r.events_pruned_through_sequence
+                  AND e.sequence <= r.last_event_sequence
                 RETURNING e.run_id
              ),
              deleted_count AS MATERIALIZED (
@@ -269,13 +277,14 @@ impl RunStore {
              ),
              marked_runs AS (
                 UPDATE agent_runs r
-                SET events_pruned_at = NOW()
+                SET events_pruned_at = NOW(),
+                    events_pruned_through_sequence = e.last_event_sequence
                 FROM eligible_runs e
                 CROSS JOIN deleted_count d
                 WHERE r.id = e.id
                   AND r.tenant_id = e.tenant_id
                   AND r.matter_id = e.matter_id
-                  AND r.events_pruned_at IS NULL
+                  AND r.events_pruned_through_sequence < r.last_event_sequence
                 RETURNING r.id
              )
              SELECT
@@ -2277,6 +2286,9 @@ fn row_to_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, RunStoreError> {
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
         events_pruned_at: row
             .try_get("events_pruned_at")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        events_pruned_through_sequence: row
+            .try_get("events_pruned_through_sequence")
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
         updated_at: row
             .try_get("updated_at")

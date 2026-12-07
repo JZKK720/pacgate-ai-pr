@@ -7431,6 +7431,7 @@ async fn terminal_events_older_than_30_days_are_pruned() {
         .expect("terminal run authority remains queryable");
     assert_eq!(record.status, pacgate_api::RunStatus::Completed);
     assert_eq!(record.last_event_sequence, 2);
+    assert_eq!(record.events_pruned_through_sequence, 2);
     assert!(record.events_pruned_at.is_some());
 
     cleanup_fixture(&fixture).await;
@@ -7497,6 +7498,10 @@ async fn retention_preserves_status_and_artifact_references() {
     assert_eq!(after.status, before.status);
     assert_eq!(after.finished_at, before.finished_at);
     assert_eq!(after.last_event_sequence, before.last_event_sequence);
+    assert_eq!(
+        after.events_pruned_through_sequence,
+        after.last_event_sequence
+    );
     assert_eq!(after.input_event_id, before.input_event_id);
     assert_eq!(after.input_payload, before.input_payload);
     assert_eq!(after.dispatch_context, before.dispatch_context);
@@ -7611,6 +7616,12 @@ async fn retention_is_idempotent() {
         .expect("initial retention pass");
     assert_eq!(first.runs_examined, 1);
     assert_eq!(first.events_deleted, 3);
+    let pruned = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("load pruning watermark");
+    assert_eq!(pruned.events_pruned_through_sequence, 3);
     let second = fixture
         .store
         .prune_terminal_events(cutoff)
@@ -7702,7 +7713,7 @@ async fn retention_handles_mixed_old_new_and_active_runs() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
-async fn retention_marks_zero_event_terminal_run_once() {
+async fn retention_skips_zero_event_terminal_authority() {
     let fixture = run_plane_fixture().await;
     let run_id = insert_retention_run(
         &fixture,
@@ -7718,18 +7729,16 @@ async fn retention_marks_zero_event_terminal_run_once() {
         .store
         .prune_terminal_events(cutoff)
         .await
-        .expect("mark zero-event terminal authority");
-    assert_eq!(first.runs_examined, 1);
+        .expect("skip zero-event terminal authority");
+    assert_eq!(first.runs_examined, 0);
     assert_eq!(first.events_deleted, 0);
     let record = fixture
         .store
         .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
         .await
         .expect("load marked zero-event authority");
-    assert!(
-        record.events_pruned_at.is_some(),
-        "selected zero-event terminal rows must persist pruning authority"
-    );
+    assert!(record.events_pruned_at.is_none());
+    assert_eq!(record.events_pruned_through_sequence, 0);
 
     let second = fixture
         .store
@@ -7765,6 +7774,25 @@ async fn retention_migration_marker_and_partial_index_survive_rerun() {
     .expect("inspect retention marker column");
     assert_eq!(marker_type.as_deref(), Some("timestamp with time zone"));
 
+    let watermark: Option<(String, String)> = sqlx::query_as(
+        "SELECT data_type, is_nullable
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'agent_runs'
+           AND column_name = 'events_pruned_through_sequence'",
+    )
+    .fetch_optional(fixture.store.pool())
+    .await
+    .expect("inspect retention watermark column");
+    assert_eq!(
+        watermark.as_ref().map(|(kind, _)| kind.as_str()),
+        Some("bigint")
+    );
+    assert_eq!(
+        watermark.as_ref().map(|(_, nullable)| nullable.as_str()),
+        Some("NO")
+    );
+
     let index_definition: Option<String> = sqlx::query_scalar(
         "SELECT indexdef
          FROM pg_indexes
@@ -7781,8 +7809,8 @@ async fn retention_migration_marker_and_partial_index_survive_rerun() {
         "retention order index is missing: {index_definition}"
     );
     assert!(
-        index_definition.contains("events_pruned_at IS NULL"),
-        "retention authority marker is absent from the predicate: {index_definition}"
+        index_definition.contains("events_pruned_through_sequence < last_event_sequence"),
+        "retention watermark is absent from the predicate: {index_definition}"
     );
 
     let mut transaction = fixture
@@ -7810,7 +7838,7 @@ async fn retention_migration_marker_and_partial_index_survive_rerun() {
                  'interrupted_unknown'
                )
            AND finished_at < $1
-           AND events_pruned_at IS NULL
+               AND events_pruned_through_sequence < last_event_sequence
          ORDER BY finished_at, id
          LIMIT $2
          FOR UPDATE SKIP LOCKED",
@@ -7829,6 +7857,72 @@ async fn retention_migration_marker_and_partial_index_survive_rerun() {
         .rollback()
         .await
         .expect("roll back retention plan transaction");
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_prunes_replay_audit_added_after_first_pass() {
+    let fixture = run_plane_fixture().await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let run_id = insert_retention_run(
+        &fixture,
+        "post-prune-audit",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(45)),
+        &["RUN_STARTED", "RUN_FINISHED"],
+    )
+    .await;
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+
+    let first = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("initial terminal pruning");
+    assert_eq!(first.runs_examined, 1);
+    assert_eq!(first.events_deleted, 2);
+    let after_first = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load run after initial pruning");
+    assert_eq!(after_first.last_event_sequence, 2);
+    assert_eq!(after_first.events_pruned_through_sequence, 2);
+    assert!(after_first.events_pruned_at.is_some());
+
+    let audit = fixture
+        .store
+        .append_replay_audit(run_id, &scope, "post-prune-audit-replay")
+        .await
+        .expect("append replay audit after pruning");
+    assert_eq!(audit.sequence, 3);
+
+    let second = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("prune replay audit with advanced sequence");
+    assert_eq!(second.runs_examined, 1);
+    assert_eq!(second.events_deleted, 1);
+    assert_eq!(retention_event_count(&fixture, run_id).await, 0);
+    let after_second = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load run after replay audit pruning");
+    assert_eq!(after_second.last_event_sequence, 3);
+    assert_eq!(after_second.events_pruned_through_sequence, 3);
+    assert!(after_second.events_pruned_at.is_some());
+
+    let third = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("third pass has no new event sequence");
+    assert_eq!(third.runs_examined, 0);
+    assert_eq!(third.events_deleted, 0);
 
     cleanup_fixture(&fixture).await;
 }
@@ -7922,6 +8016,43 @@ async fn pruned_terminal_reconnect_finishes_after_replay_audit() {
     .await
     .expect("count retained reconnect audit");
     assert_eq!(replay_audit_count, 1);
+
+    let second_prune = fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("prune replay audit after reconnect");
+    assert_eq!(second_prune.runs_examined, 1);
+    assert_eq!(second_prune.events_deleted, 1);
+    let record = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("load authority after replay-audit pruning");
+    assert!(record.events_pruned_at.is_some());
+    assert_eq!(record.events_pruned_through_sequence, 3);
+
+    let after_second_prune = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &uri,
+        None,
+        &[
+            (header::ACCEPT.as_str(), "text/event-stream"),
+            ("last-event-id", "3"),
+        ],
+    )
+    .await;
+    assert_eq!(after_second_prune.status(), StatusCode::OK);
+    let after_second_prune_body = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        axum::body::to_bytes(after_second_prune.into_body(), usize::MAX),
+    )
+    .await
+    .expect("pruned authority must still end SSE after a second pass")
+    .expect("read SSE after second retention pass");
+    assert!(sse_event_ids(&after_second_prune_body).is_empty());
 
     cleanup_fixture(&fixture).await;
 }

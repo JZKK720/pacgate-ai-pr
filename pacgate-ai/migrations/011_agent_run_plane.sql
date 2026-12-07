@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     started_at           TIMESTAMPTZ,
     finished_at          TIMESTAMPTZ,
     events_pruned_at     TIMESTAMPTZ,
+    events_pruned_through_sequence BIGINT NOT NULL DEFAULT 0,
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
     CONSTRAINT agent_runs_status_check CHECK (
@@ -58,6 +59,10 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     CONSTRAINT agent_runs_last_event_sequence_check CHECK (
         last_event_sequence >= 0
     ),
+    CONSTRAINT agent_runs_events_pruned_through_sequence_check CHECK (
+        events_pruned_through_sequence >= 0
+        AND events_pruned_through_sequence <= last_event_sequence
+    ),
     CONSTRAINT agent_runs_matter_scope_fk
         FOREIGN KEY (matter_id, tenant_id)
         REFERENCES matters(id, tenant_id)
@@ -72,6 +77,15 @@ CREATE TABLE IF NOT EXISTS agent_runs (
 
 ALTER TABLE agent_runs
     ADD COLUMN IF NOT EXISTS events_pruned_at TIMESTAMPTZ;
+ALTER TABLE agent_runs
+    ADD COLUMN IF NOT EXISTS events_pruned_through_sequence BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE agent_runs
+    DROP CONSTRAINT IF EXISTS agent_runs_events_pruned_through_sequence_check;
+ALTER TABLE agent_runs
+    ADD CONSTRAINT agent_runs_events_pruned_through_sequence_check CHECK (
+        events_pruned_through_sequence >= 0
+        AND events_pruned_through_sequence <= last_event_sequence
+    );
 
 -- The actor FK is declared outside CREATE TABLE so this migration also upgrades
 -- a database that applied Task 1's original global-user FK. SET NULL is scoped
@@ -114,8 +128,9 @@ CREATE INDEX idx_agent_runs_scope_status
         created_at
     );
 
--- Terminal runs remain authoritative after their replay events age out. The
--- partial marker lets bounded retention select each authority row exactly once.
+-- The partial watermark predicate re-enables bounded retention when a later
+-- replay audit advances the immutable last-event sequence.
+DROP INDEX IF EXISTS idx_agent_runs_terminal_event_retention;
 CREATE INDEX IF NOT EXISTS idx_agent_runs_terminal_event_retention
     ON agent_runs (finished_at, id)
     WHERE status IN (
@@ -124,7 +139,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_runs_terminal_event_retention
         'cancelled',
         'interrupted_unknown'
     )
-      AND events_pruned_at IS NULL;
+      AND events_pruned_through_sequence < last_event_sequence;
 
 CREATE TABLE IF NOT EXISTS agent_run_events (
     run_id          UUID NOT NULL,
