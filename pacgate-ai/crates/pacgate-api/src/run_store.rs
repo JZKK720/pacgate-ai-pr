@@ -1,9 +1,18 @@
 use chrono::Utc;
-use std::{future::Future, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+    },
+    time::Duration,
+};
 
 use pacgate_core::{MatterId, TenantId, UserId};
 use serde_json::Value;
 use sqlx::{pool::PoolConnection, Connection, PgPool, Postgres, Row, Transaction};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::run_types::{
@@ -64,6 +73,8 @@ impl RunStoreError {
 #[derive(Clone)]
 pub struct RunStore {
     pool: PgPool,
+    event_notifiers: Arc<Mutex<HashMap<Uuid, Weak<Notify>>>>,
+    event_stream_db_reads: Arc<AtomicUsize>,
 }
 
 struct RunDispatchFence {
@@ -154,11 +165,69 @@ impl Drop for RunDispatchFence {
 
 impl RunStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            event_notifiers: Arc::new(Mutex::new(HashMap::new())),
+            event_stream_db_reads: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub fn subscribe_run_events(&self, run_id: Uuid) -> Arc<Notify> {
+        let mut notifiers = self
+            .event_notifiers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Weak values never retain disconnected streams, and each new
+        // subscription prunes stale run IDs from the registry.
+        notifiers.retain(|_, notifier| notifier.strong_count() > 0);
+        if let Some(notifier) = notifiers.get(&run_id).and_then(Weak::upgrade) {
+            return notifier;
+        }
+        let notifier = Arc::new(Notify::new());
+        notifiers.insert(run_id, Arc::downgrade(&notifier));
+        notifier
+    }
+
+    #[doc(hidden)]
+    pub fn event_stream_db_read_count(&self) -> usize {
+        self.event_stream_db_reads.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn active_run_event_notifier_count(&self) -> usize {
+        self.event_notifiers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|notifier| notifier.strong_count() > 0)
+            .count()
+    }
+
+    pub(crate) fn record_event_stream_db_read(&self) {
+        self.event_stream_db_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn notify_run_events(&self, run_id: Uuid) {
+        let notifier = {
+            let mut notifiers = self
+                .event_notifiers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match notifiers.get(&run_id).and_then(Weak::upgrade) {
+                Some(notifier) => Some(notifier),
+                None => {
+                    notifiers.remove(&run_id);
+                    None
+                }
+            }
+        };
+        if let Some(notifier) = notifier {
+            notifier.notify_waiters();
+        }
     }
 
     pub(crate) async fn event_scope(&self, run_id: Uuid) -> Result<RunScope, RunStoreError> {
@@ -325,6 +394,7 @@ impl RunStore {
         }
         let record = fetch_scoped_run(&mut transaction, run_id, &input.scope).await?;
         transaction.commit().await?;
+        self.notify_run_events(run_id);
         Ok(record)
     }
 
@@ -414,6 +484,7 @@ impl RunStore {
 
         let record = fetch_scoped_run(&mut transaction, run_id, &input.scope).await?;
         transaction.commit().await?;
+        self.notify_run_events(run_id);
         Ok(record)
     }
 
@@ -764,6 +835,7 @@ impl RunStore {
                 }
             }
             transaction.commit().await?;
+            self.notify_run_events(first.run_id);
             return Ok(stored);
         }
     }
@@ -778,6 +850,7 @@ impl RunStore {
             .first()
             .ok_or_else(|| RunStoreError::InvalidInput("event batch must not be empty".into()))?;
         validate_event_batch(&events)?;
+        let run_id = first.run_id;
         let connection = fence.connection.as_mut().ok_or_else(|| {
             RunStoreError::InvalidData("dispatch fence connection is unavailable".into())
         })?;
@@ -797,6 +870,7 @@ impl RunStore {
             }
         }
         transaction.commit().await?;
+        self.notify_run_events(run_id);
         Ok(stored)
     }
 
@@ -861,6 +935,7 @@ impl RunStore {
                 append_in_transaction(&mut transaction, terminal_event(&record)).await?;
             }
             transaction.commit().await?;
+            self.notify_run_events(input.run_id);
             return Ok(record);
         }
     }
@@ -896,6 +971,7 @@ impl RunStore {
         .await?;
         let record = fetch_scoped_run(&mut transaction, run_id, scope).await?;
         transaction.commit().await?;
+        self.notify_run_events(run_id);
         Ok(record)
     }
 
@@ -934,6 +1010,7 @@ impl RunStore {
         .await?;
         let record = fetch_scoped_run(&mut transaction, run_id, scope).await?;
         transaction.commit().await?;
+        self.notify_run_events(run_id);
         Ok(record)
     }
 
@@ -1043,6 +1120,7 @@ impl RunStore {
 
         let record = fetch_scoped_run(&mut transaction, run_id, scope).await?;
         transaction.commit().await?;
+        self.notify_run_events(run_id);
         Ok(record)
     }
 

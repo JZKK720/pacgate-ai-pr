@@ -17,6 +17,7 @@ use axum::{
     http::{header, Request, StatusCode},
     Router,
 };
+use futures::StreamExt;
 use sqlx::{Postgres, Transaction};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -1409,6 +1410,184 @@ async fn agui_replay_audit_is_scoped_idempotent_and_bounded() {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_notification_race_delivers_after_future_registration() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-notification-race",
+            "notification-race-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    let notifier = fixture.store.subscribe_run_events(run_id);
+    let mut notified = Box::pin(notifier.notified_owned());
+    assert!(
+        !notified.as_mut().enable(),
+        "notification must not already be ready"
+    );
+    let before_append = fixture
+        .store
+        .list_events(run_id, &scope, 1)
+        .await
+        .expect("read replay page after notification registration");
+    assert!(before_append.is_empty());
+    fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "stepName": "notification-race"
+            }),
+            engine_event_id: Some(format!("{run_id}:notification-race")),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("append after notification future registration");
+    tokio::time::timeout(std::time::Duration::from_secs(5), notified.as_mut())
+        .await
+        .expect("registered notification future woke after append");
+
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 1)
+        .await
+        .expect("read event after notification race");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].sequence, 2);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn agui_replay_idle_subscribers_stop_database_polling_and_wake_together() {
+    const SUBSCRIBERS: usize = 100;
+
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-idle-notifications",
+            "idle-notification-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("run UUID");
+    let uri = format!("/api/runs/{run_id}/events");
+
+    let mut streams = Vec::with_capacity(SUBSCRIBERS);
+    for _ in 0..SUBSCRIBERS {
+        let response = lifecycle_request_with_headers(
+            &fixture,
+            &fixture.token,
+            "GET",
+            &uri,
+            None,
+            &[(header::ACCEPT.as_str(), "text/event-stream")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let first = stream
+            .next()
+            .await
+            .expect("initial SSE frame")
+            .expect("initial SSE frame body");
+        assert!(
+            sse_text(&first).replace(": ", ":").contains("id:1"),
+            "the first frame must be the persisted create audit"
+        );
+        streams.push(stream);
+    }
+
+    let baseline_reads = fixture.store.event_stream_db_read_count();
+    let waiters = streams
+        .into_iter()
+        .map(|mut stream| {
+            tokio::spawn(async move {
+                stream
+                    .next()
+                    .await
+                    .expect("SSE notification frame")
+                    .expect("SSE notification frame body")
+            })
+        })
+        .collect::<Vec<_>>();
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if fixture.store.event_stream_db_read_count() >= baseline_reads + SUBSCRIBERS * 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all idle subscribers completed their first status/page read");
+    let idle_reads = fixture.store.event_stream_db_read_count();
+    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    assert_eq!(
+        fixture.store.event_stream_db_read_count(),
+        idle_reads,
+        "idle SSE subscribers must not repeatedly poll Postgres"
+    );
+
+    fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: fixture.primary_scope(fixture.matter_a),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "stepName": "notification-wakeup"
+            }),
+            engine_event_id: Some(format!("{run_id}:notification-wakeup")),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("append event for all idle subscribers");
+
+    for waiter in waiters {
+        let frame = waiter.await.expect("idle SSE waiter task");
+        assert!(
+            sse_text(&frame).replace(": ", ":").contains("id:2"),
+            "notification must wake the subscriber onto sequence 2"
+        );
+    }
+    assert_eq!(
+        fixture.store.active_run_event_notifier_count(),
+        0,
+        "dropped SSE futures must not retain per-run notifier handles"
+    );
 
     cleanup_fixture(&fixture).await;
 }
@@ -4777,17 +4956,17 @@ async fn shutdown_waits_for_inflight_claim_then_releases_resulting_lease() {
     .await;
     isolate_claimable_run(&fixture, run_id).await;
 
-    let mut claim_fence = fixture
-        .store
-        .pool()
-        .acquire()
-        .await
-        .expect("acquire claim fence connection");
-    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1::text, 0))")
-        .bind(run_id.to_string())
-        .execute(&mut *claim_fence)
-        .await
-        .expect("block the worker claim at its fence");
+    let mut saturated_connections = Vec::new();
+    for _ in 0..5 {
+        saturated_connections.push(
+            fixture
+                .store
+                .pool()
+                .acquire()
+                .await
+                .expect("saturate the bounded claim pool"),
+        );
+    }
 
     let worker = Arc::new(pacgate_api::RunWorker::new(
         fixture.state.clone(),
@@ -4809,12 +4988,7 @@ async fn shutdown_waits_for_inflight_claim_then_releases_resulting_lease() {
         "shutdown must not drop an admitted claim future"
     );
 
-    sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1::text, 0))")
-        .bind(run_id.to_string())
-        .execute(&mut *claim_fence)
-        .await
-        .expect("release the claim fence");
-    drop(claim_fence);
+    drop(saturated_connections);
     worker_task
         .await
         .expect("claim-settled shutdown task")

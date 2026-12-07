@@ -25,7 +25,8 @@ use crate::{
     state::AppState,
 };
 
-const JOURNAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const JOURNAL_ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const JOURNAL_NOTIFY_FALLBACK: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,6 +259,13 @@ pub(crate) async fn stream_persisted_run(
                     return None;
                 }
 
+                let notifier = state.store.subscribe_run_events(state.record.run_id);
+                let mut notified = Box::pin(notifier.notified_owned());
+                // `notify_waiters` has no stored permit, so register the future
+                // before either journal read closes the missed-wakeup window.
+                let _ = notified.as_mut().enable();
+
+                state.store.record_event_stream_db_read();
                 let current = match state
                     .store
                     .get_scoped(state.record.run_id, &state.record.scope())
@@ -270,13 +278,14 @@ pub(crate) async fn stream_persisted_run(
                             %error,
                             "failed to poll persisted AG-UI run status"
                         );
-                        tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                        tokio::time::sleep(JOURNAL_ERROR_RETRY_INTERVAL).await;
                         continue;
                     }
                 };
                 state.record = current;
 
                 let terminal_event = if state.record.status.is_terminal() {
+                    state.store.record_event_stream_db_read();
                     match state
                         .store
                         .terminal_event_sequence(state.record.run_id, &state.record.scope())
@@ -289,7 +298,7 @@ pub(crate) async fn stream_persisted_run(
                                 %error,
                                 "failed to verify terminal AG-UI journal event"
                             );
-                            tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                            tokio::time::sleep(JOURNAL_ERROR_RETRY_INTERVAL).await;
                             continue;
                         }
                     }
@@ -297,6 +306,7 @@ pub(crate) async fn stream_persisted_run(
                     None
                 };
 
+                state.store.record_event_stream_db_read();
                 let events = match state
                     .store
                     .list_events_page(
@@ -314,7 +324,7 @@ pub(crate) async fn stream_persisted_run(
                             %error,
                             "failed to poll persisted AG-UI run events"
                         );
-                        tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                        tokio::time::sleep(JOURNAL_ERROR_RETRY_INTERVAL).await;
                         continue;
                     }
                 };
@@ -329,7 +339,7 @@ pub(crate) async fn stream_persisted_run(
                             "terminal run is waiting for its terminal journal event"
                         );
                     }
-                    tokio::time::sleep(JOURNAL_POLL_INTERVAL).await;
+                    let _ = tokio::time::timeout(JOURNAL_NOTIFY_FALLBACK, notified.as_mut()).await;
                     continue;
                 }
                 state.queue_page(events);
