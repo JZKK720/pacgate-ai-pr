@@ -40,6 +40,18 @@ async fn migrated_pool() -> sqlx::PgPool {
     pool
 }
 
+async fn migrated_pool_with_connections(max_connections: u32) -> sqlx::PgPool {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max_connections)
+        .connect(&test_db_url())
+        .await
+        .expect("failed to connect to bounded test Postgres pool");
+    pacgate_tenant::run_migrations(&pool)
+        .await
+        .expect("failed to run tenant migrations on bounded pool");
+    pool
+}
+
 fn quoted_values(constraint: &str) -> Vec<&str> {
     let mut values = Vec::new();
     let mut rest = constraint;
@@ -2661,6 +2673,54 @@ impl pacgate_api::RunWorkerExecutor for PausedCompletingExecutor {
     }
 }
 
+struct FencedMutatingExecutor {
+    dispatcher: Arc<pacgate_agent::ToolDispatcher>,
+}
+
+#[async_trait::async_trait]
+impl pacgate_api::RunWorkerExecutor for FencedMutatingExecutor {
+    async fn execute(
+        &self,
+        _router: Arc<pacgate_llm::LlmRouter>,
+        _input: pacgate_api::PacgateRunInput,
+        context: pacgate_agent::AgentRunContext,
+        sink: Arc<dyn pacgate_agent::AgentEventSink>,
+        _cancellation: Arc<dyn pacgate_agent::RunCancellation>,
+    ) -> pacgate_api::RunExecutionOutcome {
+        let call = pacgate_core::ToolCall {
+            id: "heartbeat-failure-edit".to_string(),
+            tool_name: "edit_document".to_string(),
+            arguments: serde_json::json!({
+                "document_id": Uuid::new_v4(),
+                "find": "before",
+                "replace": "after"
+            }),
+        };
+        let dispatch_context = pacgate_agent::ToolDispatchContext {
+            run_id: context.run_id,
+            matter_id: context.matter_id.clone(),
+            operation_id: context.operation_id("round-fence", &call.tool_name, &call.arguments),
+        };
+        let dispatch_events = fenced_mutating_dispatch_events(&context, &call);
+        match sink
+            .dispatch_tool(&self.dispatcher, &call, &dispatch_context, dispatch_events)
+            .await
+        {
+            Ok(_) => {
+                let (result, event) = final_agent_event(
+                    &context,
+                    "external operation completed after heartbeat failure",
+                );
+                match sink.append(event).await {
+                    Ok(()) => pacgate_api::RunExecutionOutcome::Completed(result),
+                    Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
+                }
+            }
+            Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
+        }
+    }
+}
+
 struct BoundaryDispatchStore {
     dispatches: Arc<AtomicUsize>,
 }
@@ -3331,6 +3391,103 @@ async fn worker_heartbeat_continues_during_model_wait() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
+async fn heartbeat_failure_waits_for_blocked_mutating_executor() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "heartbeat-failure-during-mutation",
+        "pacgate",
+        worker_input("complete the fenced edit"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let edits = Arc::new(AtomicUsize::new(0));
+    let mutating_store = Arc::new(BlockingMutatingStore {
+        matter_id: scope.matter_id.clone(),
+        entered: entered.clone(),
+        resume: resume.clone(),
+        edits: edits.clone(),
+    });
+    let dispatcher = Arc::new(pacgate_agent::ToolDispatcher::new(
+        mutating_store.clone(),
+        mutating_store.clone(),
+        mutating_store,
+    ));
+    let worker = Arc::new(
+        pacgate_api::RunWorker::new(
+            fixture.state.clone(),
+            "heartbeat-failure-owner",
+            std::time::Duration::from_secs(1),
+        )
+        .with_executor(Arc::new(FencedMutatingExecutor { dispatcher })),
+    );
+    let worker_task = {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.run_once().await })
+    };
+    entered.notified().await;
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET lease_owner = 'replacement-after-heartbeat-loss',
+             lease_expires_at = NOW() + INTERVAL '1 minute'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("force the running worker heartbeat to fail");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert!(
+        !worker_task.is_finished(),
+        "a heartbeat error must not cancel or drop the mutating executor"
+    );
+    assert_eq!(
+        edits.load(Ordering::SeqCst),
+        0,
+        "the external operation must remain safely in flight"
+    );
+
+    resume.notify_one();
+    let error = worker_task
+        .await
+        .expect("heartbeat-shielded worker task")
+        .expect_err("stale owner must lose terminal ownership");
+    assert!(
+        error.to_string().contains("lease") || error.to_string().contains("owner"),
+        "stale ownership should be the post-dispatch outcome: {error}"
+    );
+    assert_eq!(
+        edits.load(Ordering::SeqCst),
+        1,
+        "the external operation must complete before the worker settles"
+    );
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list heartbeat-failure events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "TOOL_CALL_START")
+            .count(),
+        1
+    );
+    assert!(
+        events.iter().all(|event| event.kind != "TOOL_CALL_END"),
+        "the stale worker cannot journal END after heartbeat ownership loss"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
 async fn aborted_worker_owner_stops_heartbeat_and_lease_becomes_reclaimable() {
     let fixture = run_plane_fixture().await;
     let run_id = create_worker_run(
@@ -3778,6 +3935,215 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
             .expect("stale owned append task")
             .is_err(),
         "the original owner cannot journal after expiry or replacement"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn bounded_pool_contention_keeps_heartbeat_live_while_fence_waiters_retry() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "bounded-pool-fence-waiters",
+        "pacgate",
+        worker_input("hold the mutating fence"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let pool = migrated_pool_with_connections(2).await;
+    let store = Arc::new(pacgate_api::RunStore::new(pool));
+    let owner_id = "bounded-pool-owner";
+    let claimed = store
+        .claim_next(owner_id, std::time::Duration::from_secs(30))
+        .await
+        .expect("claim bounded pool run")
+        .expect("bounded pool run available");
+    assert_eq!(claimed.run_id, run_id);
+
+    let events = vec![
+        pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "TOOL_CALL_START".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "toolCallId": "bounded-pool-call",
+                "toolCallName": "edit_document",
+                "operationId": "bounded-pool-operation"
+            }),
+            engine_event_id: Some(format!("{run_id}:bounded-pool-call:start")),
+            operation_id: Some("bounded-pool-operation".to_string()),
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        },
+        pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "TOOL_CALL_ARGS".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "toolCallId": "bounded-pool-call",
+                "toolCallName": "edit_document",
+                "operationId": "bounded-pool-operation",
+                "delta": "{\"argumentDigest\":\"bounded-digest\",\"argumentsRedacted\":true}"
+            }),
+            engine_event_id: Some(format!("{run_id}:bounded-pool-call")),
+            operation_id: Some("bounded-pool-operation".to_string()),
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        },
+    ];
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let fence_task = {
+        let store = store.clone();
+        let entered = entered.clone();
+        let resume = resume.clone();
+        tokio::spawn(async move {
+            store
+                .append_batch_and_dispatch_owned(events, owner_id, || async move {
+                    entered.notify_one();
+                    resume.notified().await;
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    let actor = pacgate_api::RunActor {
+        principal_id: fixture.user_id.to_string(),
+        principal_kind: "user".to_string(),
+        actor_user_id: Some(pacgate_core::UserId(fixture.user_id)),
+        subject: fixture.user_id.to_string(),
+        role: "attorney".to_string(),
+    };
+    let mut cancel_tasks = Vec::new();
+    for _ in 0..3 {
+        let store = store.clone();
+        let scope = scope.clone();
+        let actor = actor.clone();
+        cancel_tasks.push(tokio::spawn(async move {
+            store
+                .request_cancel(pacgate_api::CancelRun {
+                    run_id,
+                    scope,
+                    actor,
+                })
+                .await
+        }));
+    }
+
+    let heartbeat = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        store.heartbeat(run_id, &scope, owner_id, std::time::Duration::from_secs(30)),
+    )
+    .await
+    .expect("heartbeat must obtain the only retry connection")
+    .expect("heartbeat query");
+    assert!(heartbeat, "owner heartbeat must renew during contention");
+    assert!(
+        cancel_tasks.iter().all(|task| !task.is_finished()),
+        "more cancel contenders than free pool capacity must remain waiting"
+    );
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET lease_expires_at = NOW() - INTERVAL '1 second'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire lease while the fence is held");
+
+    let mut claim_tasks = Vec::new();
+    for worker_number in 0..2 {
+        let store = store.clone();
+        let worker_id = format!("bounded-replacement-{worker_number}");
+        claim_tasks.push(tokio::spawn(async move {
+            store
+                .claim_next(&worker_id, std::time::Duration::from_secs(30))
+                .await
+        }));
+    }
+    let stale_append = {
+        let store = store.clone();
+        let scope = scope.clone();
+        tokio::spawn(async move {
+            store
+                .append_batch_owned(
+                    vec![pacgate_api::RunEventDraft {
+                        run_id,
+                        scope,
+                        kind: "TOOL_CALL_END".to_string(),
+                        payload: serde_json::json!({
+                            "runId": run_id,
+                            "toolCallId": "bounded-pool-call",
+                            "toolCallName": "edit_document",
+                            "operationId": "bounded-pool-operation",
+                            "result": { "ok": true, "resultDigest": "bounded-result" }
+                        }),
+                        engine_event_id: Some(format!("{run_id}:bounded-pool-call:end")),
+                        operation_id: Some("bounded-pool-operation".to_string()),
+                        event_source: pacgate_api::RunEventSource::Engine,
+                        redaction_class: pacgate_api::RunEventRedaction::Safe,
+                    }],
+                    owner_id,
+                )
+                .await
+        })
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        claim_tasks.iter().all(|task| !task.is_finished()) && !stale_append.is_finished(),
+        "claim and owned append retries must wait without holding pooled connections"
+    );
+    let second_heartbeat = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        store.heartbeat(run_id, &scope, owner_id, std::time::Duration::from_secs(30)),
+    )
+    .await
+    .expect("heartbeat must remain pool-available with more than two waiters")
+    .expect("second heartbeat query");
+    assert!(
+        second_heartbeat,
+        "the retrying owner heartbeat must still update the expired lease"
+    );
+    sqlx::query(
+        "UPDATE agent_runs
+         SET lease_expires_at = NOW() - INTERVAL '1 second'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("leave the lease expired after proving heartbeat pool access");
+
+    resume.notify_one();
+    fence_task
+        .await
+        .expect("bounded fence task")
+        .expect("bounded fence dispatch");
+    for task in cancel_tasks {
+        task.await
+            .expect("cancel contention task")
+            .expect("cancel after fence release");
+    }
+    for task in claim_tasks {
+        task.await
+            .expect("replacement claim contention task")
+            .expect("replacement claim operation");
+    }
+    assert!(
+        stale_append
+            .await
+            .expect("stale append contention task")
+            .is_err(),
+        "an expired/cancelled owner cannot append after the fence releases"
     );
 
     cleanup_fixture(&fixture).await;

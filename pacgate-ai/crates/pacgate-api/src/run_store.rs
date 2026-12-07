@@ -12,6 +12,8 @@ use crate::run_types::{
     RunStatus, RunTransitionError, StoredRunEvent,
 };
 
+const DISPATCH_FENCE_RETRY_DELAY: Duration = Duration::from_millis(10);
+
 const RUN_COLUMNS: &str = "
     id, tenant_id, matter_id, principal_kind, principal_id, actor_user_id,
     thread_id, parent_run_id, client_run_key, engine, engine_run_id,
@@ -565,25 +567,32 @@ impl RunStore {
             ));
         }
 
-        let mut transaction = self.pool.begin().await?;
-        if let Some(worker_id) = worker_id {
-            lock_dispatch_fence(&mut transaction, first.run_id).await?;
-            let current =
-                fetch_scoped_run_for_update(&mut transaction, first.run_id, &first.scope).await?;
-            ensure_owned_event_append(&current, worker_id)?;
-        }
-        let mut stored = Vec::with_capacity(events.len());
-        for event in events {
-            match append_in_transaction(&mut transaction, event).await {
-                Ok(event) => stored.push(event),
-                Err(error) => {
+        loop {
+            let mut transaction = self.pool.begin().await?;
+            if let Some(worker_id) = worker_id {
+                if !try_lock_dispatch_fence(&mut transaction, first.run_id).await? {
                     transaction.rollback().await?;
-                    return Err(error);
+                    tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+                    continue;
+                }
+                let current =
+                    fetch_scoped_run_for_update(&mut transaction, first.run_id, &first.scope)
+                        .await?;
+                ensure_owned_event_append(&current, worker_id)?;
+            }
+            let mut stored = Vec::with_capacity(events.len());
+            for event in events.clone() {
+                match append_in_transaction(&mut transaction, event).await {
+                    Ok(event) => stored.push(event),
+                    Err(error) => {
+                        transaction.rollback().await?;
+                        return Err(error);
+                    }
                 }
             }
+            transaction.commit().await?;
+            return Ok(stored);
         }
-        transaction.commit().await?;
-        Ok(stored)
     }
 
     async fn append_batch_owned_on_connection(
@@ -622,60 +631,68 @@ impl RunStore {
         &self,
         run_id: Uuid,
     ) -> Result<RunDispatchFence, RunStoreError> {
-        let connection = self.pool.acquire().await?;
-        let mut fence = RunDispatchFence {
-            connection: Some(connection),
-            run_id,
-        };
-        let connection = fence
-            .connection
-            .as_mut()
-            .expect("new dispatch fence connection");
-        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1::text, 0))")
-            .bind(run_id.to_string())
-            .execute(&mut **connection)
-            .await?;
-        Ok(fence)
+        loop {
+            let mut connection = self.pool.acquire().await?;
+            let acquired: bool =
+                sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1::text, 0))")
+                    .bind(run_id.to_string())
+                    .fetch_one(&mut *connection)
+                    .await?;
+            if acquired {
+                return Ok(RunDispatchFence {
+                    connection: Some(connection),
+                    run_id,
+                });
+            }
+            drop(connection);
+            tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+        }
     }
 
     pub async fn request_cancel(&self, input: CancelRun) -> Result<RunRecord, RunStoreError> {
         validate_scope_actor(&input.scope, &input.actor)?;
-        let mut transaction = self.pool.begin().await?;
-        lock_dispatch_fence(&mut transaction, input.run_id).await?;
-        let current =
-            fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
+        loop {
+            let mut transaction = self.pool.begin().await?;
+            if !try_lock_dispatch_fence(&mut transaction, input.run_id).await? {
+                transaction.rollback().await?;
+                tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+                continue;
+            }
+            let current =
+                fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
 
-        let queued_cancelled = current.status == RunStatus::Queued;
-        if !current.status.is_terminal() && current.status != RunStatus::Cancelling {
-            let target = if current.status == RunStatus::Running {
-                RunStatus::Cancelling
-            } else {
-                RunStatus::Cancelled
-            };
-            transition_status_in_transaction(&mut transaction, &current, target, None, None)
-                .await?;
+            let queued_cancelled = current.status == RunStatus::Queued;
+            if !current.status.is_terminal() && current.status != RunStatus::Cancelling {
+                let target = if current.status == RunStatus::Running {
+                    RunStatus::Cancelling
+                } else {
+                    RunStatus::Cancelled
+                };
+                transition_status_in_transaction(&mut transaction, &current, target, None, None)
+                    .await?;
+            }
+
+            append_in_transaction(
+                &mut transaction,
+                audit_event(
+                    input.run_id,
+                    &input.scope,
+                    "cancel",
+                    &input.actor.subject,
+                    &input.actor.role,
+                    None,
+                    None,
+                ),
+            )
+            .await?;
+
+            let record = fetch_scoped_run(&mut transaction, input.run_id, &input.scope).await?;
+            if queued_cancelled && record.status == RunStatus::Cancelled {
+                append_in_transaction(&mut transaction, terminal_event(&record)).await?;
+            }
+            transaction.commit().await?;
+            return Ok(record);
         }
-
-        append_in_transaction(
-            &mut transaction,
-            audit_event(
-                input.run_id,
-                &input.scope,
-                "cancel",
-                &input.actor.subject,
-                &input.actor.role,
-                None,
-                None,
-            ),
-        )
-        .await?;
-
-        let record = fetch_scoped_run(&mut transaction, input.run_id, &input.scope).await?;
-        if queued_cancelled && record.status == RunStatus::Cancelled {
-            append_in_transaction(&mut transaction, terminal_event(&record)).await?;
-        }
-        transaction.commit().await?;
-        Ok(record)
     }
 
     pub async fn transition_status(
@@ -686,8 +703,14 @@ impl RunStore {
         error_code: Option<&str>,
         raw_error_message: Option<&str>,
     ) -> Result<RunRecord, RunStoreError> {
-        let mut transaction = self.pool.begin().await?;
-        lock_dispatch_fence(&mut transaction, run_id).await?;
+        let mut transaction = loop {
+            let mut transaction = self.pool.begin().await?;
+            if try_lock_dispatch_fence(&mut transaction, run_id).await? {
+                break transaction;
+            }
+            transaction.rollback().await?;
+            tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+        };
         let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
         if current.status == to {
             transaction.commit().await?;
@@ -715,8 +738,14 @@ impl RunStore {
         error_code: Option<&str>,
         raw_error_message: Option<&str>,
     ) -> Result<RunRecord, RunStoreError> {
-        let mut transaction = self.pool.begin().await?;
-        lock_dispatch_fence(&mut transaction, run_id).await?;
+        let mut transaction = loop {
+            let mut transaction = self.pool.begin().await?;
+            if try_lock_dispatch_fence(&mut transaction, run_id).await? {
+                break transaction;
+            }
+            transaction.rollback().await?;
+            tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+        };
         let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
         if current.lease_owner.as_deref() != Some(lease_owner) {
             return Err(RunStoreError::LeaseLost);
@@ -759,8 +788,14 @@ impl RunStore {
             ));
         }
 
-        let mut transaction = self.pool.begin().await?;
-        lock_dispatch_fence(&mut transaction, run_id).await?;
+        let mut transaction = loop {
+            let mut transaction = self.pool.begin().await?;
+            if try_lock_dispatch_fence(&mut transaction, run_id).await? {
+                break transaction;
+            }
+            transaction.rollback().await?;
+            tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+        };
         let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
         ensure_owned_lease(&current, lease_owner)?;
 
@@ -852,9 +887,10 @@ impl RunStore {
     ) -> Result<Option<RunRecord>, RunStoreError> {
         validate_safe_text("worker_id", worker_id, 256)?;
         let lease_seconds = duration_seconds(lease_ttl)?;
-        let mut transaction = self.pool.begin().await?;
-        let candidate: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id
+        loop {
+            let mut transaction = self.pool.begin().await?;
+            let candidate: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id
              FROM agent_runs
              WHERE LOWER(BTRIM(engine)) = 'pacgate'
                AND (
@@ -866,17 +902,21 @@ impl RunStore {
                 )
              ORDER BY created_at, id
              LIMIT 1",
-        )
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let Some(run_id) = candidate else {
-            transaction.commit().await?;
-            return Ok(None);
-        };
-        lock_dispatch_fence(&mut transaction, run_id).await?;
+            )
+            .fetch_optional(&mut *transaction)
+            .await?;
+            let Some(run_id) = candidate else {
+                transaction.commit().await?;
+                return Ok(None);
+            };
+            if !try_lock_dispatch_fence(&mut transaction, run_id).await? {
+                transaction.rollback().await?;
+                tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+                continue;
+            }
 
-        let query = format!(
-            "SELECT {RUN_COLUMNS}
+            let query = format!(
+                "SELECT {RUN_COLUMNS}
              FROM agent_runs
              WHERE id = $1
                AND LOWER(BTRIM(engine)) = 'pacgate'
@@ -889,27 +929,27 @@ impl RunStore {
                 )
              FOR UPDATE SKIP LOCKED
              LIMIT 1"
-        );
-        let Some(row) = sqlx::query(&query)
-            .bind(run_id)
-            .fetch_optional(&mut *transaction)
-            .await?
-        else {
-            transaction.commit().await?;
-            return Ok(None);
-        };
-        let current = row_to_run(row)?;
-        let next_status = if current.status == RunStatus::Queued {
-            RunStatus::Running
-        } else {
-            current.status
-        };
-        if current.status != next_status {
-            transition_run_status(current.status, next_status)?;
-        }
+            );
+            let Some(row) = sqlx::query(&query)
+                .bind(run_id)
+                .fetch_optional(&mut *transaction)
+                .await?
+            else {
+                transaction.commit().await?;
+                return Ok(None);
+            };
+            let current = row_to_run(row)?;
+            let next_status = if current.status == RunStatus::Queued {
+                RunStatus::Running
+            } else {
+                current.status
+            };
+            if current.status != next_status {
+                transition_run_status(current.status, next_status)?;
+            }
 
-        sqlx::query(
-            "UPDATE agent_runs
+            sqlx::query(
+                "UPDATE agent_runs
              SET status = $2,
                  lease_owner = $3,
                  lease_expires_at = NOW() + ($4 * INTERVAL '1 second'),
@@ -921,22 +961,24 @@ impl RunStore {
                AND principal_kind = $7
                AND principal_id = $8
                AND actor_user_id IS NOT DISTINCT FROM $9",
-        )
-        .bind(current.run_id)
-        .bind(next_status.as_str())
-        .bind(worker_id)
-        .bind(lease_seconds)
-        .bind(current.tenant_id.0)
-        .bind(current.matter_id.0)
-        .bind(&current.principal_kind)
-        .bind(&current.principal_id)
-        .bind(current.actor_user_id.as_ref().map(|id| id.0))
-        .execute(&mut *transaction)
-        .await?;
+            )
+            .bind(current.run_id)
+            .bind(next_status.as_str())
+            .bind(worker_id)
+            .bind(lease_seconds)
+            .bind(current.tenant_id.0)
+            .bind(current.matter_id.0)
+            .bind(&current.principal_kind)
+            .bind(&current.principal_id)
+            .bind(current.actor_user_id.as_ref().map(|id| id.0))
+            .execute(&mut *transaction)
+            .await?;
 
-        let record = fetch_scoped_run(&mut transaction, current.run_id, &current.scope()).await?;
-        transaction.commit().await?;
-        Ok(Some(record))
+            let record =
+                fetch_scoped_run(&mut transaction, current.run_id, &current.scope()).await?;
+            transaction.commit().await?;
+            return Ok(Some(record));
+        }
     }
 
     pub async fn heartbeat(
@@ -981,8 +1023,14 @@ impl RunStore {
         scope: &RunScope,
         worker_id: &str,
     ) -> Result<bool, RunStoreError> {
-        let mut transaction = self.pool.begin().await?;
-        lock_dispatch_fence(&mut transaction, run_id).await?;
+        let mut transaction = loop {
+            let mut transaction = self.pool.begin().await?;
+            if try_lock_dispatch_fence(&mut transaction, run_id).await? {
+                break transaction;
+            }
+            transaction.rollback().await?;
+            tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+        };
         let result = sqlx::query(
             "UPDATE agent_runs
              SET lease_owner = NULL,
@@ -1481,15 +1529,14 @@ fn validate_event_batch(events: &[RunEventDraft]) -> Result<(), RunStoreError> {
     Ok(())
 }
 
-async fn lock_dispatch_fence(
+async fn try_lock_dispatch_fence(
     transaction: &mut Transaction<'_, Postgres>,
     run_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(run_id.to_string())
-        .execute(&mut **transaction)
-        .await?;
-    Ok(())
+        .fetch_one(&mut **transaction)
+        .await
 }
 
 fn ensure_owned_lease(current: &RunRecord, worker_id: &str) -> Result<(), RunStoreError> {

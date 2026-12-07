@@ -674,20 +674,31 @@ impl RunWorker {
                 .await
         });
 
-        tokio::select! {
-            result = &mut execution => result.map_err(|error| {
-                anyhow::anyhow!("Pacgate run executor task failed: {error}")
-            }),
-            result = &mut heartbeat => match result {
-                Ok(Ok(())) => Err(anyhow::anyhow!(
-                    "Pacgate run heartbeat stopped unexpectedly"
-                )),
-                Ok(Err(error)) => Err(error),
-                Err(error) => Err(anyhow::anyhow!(
-                    "Pacgate run heartbeat task failed: {error}"
-                )),
+        let heartbeat_failure = tokio::select! {
+            result = &mut execution => {
+                return result.map_err(|error| {
+                    anyhow::anyhow!("Pacgate run executor task failed: {error}")
+                });
             }
-        }
+            result = &mut heartbeat => match result {
+                Ok(Ok(())) => anyhow::anyhow!(
+                    "Pacgate run heartbeat stopped unexpectedly"
+                ),
+                Ok(Err(error)) => error,
+                Err(error) => anyhow::anyhow!(
+                    "Pacgate run heartbeat task failed: {error}"
+                ),
+            }
+        };
+        tracing::error!(
+            run_id = %run.run_id,
+            worker_id = %self.worker_id,
+            %heartbeat_failure,
+            "heartbeat failed while Pacgate execution remains in flight; awaiting external result"
+        );
+        execution
+            .await
+            .map_err(|error| anyhow::anyhow!("Pacgate run executor task failed: {error}"))
     }
 
     async fn finalize_cancellation(&self, run: &RunRecord) -> anyhow::Result<()> {
