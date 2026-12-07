@@ -1,4 +1,4 @@
-# Pacgate-ai Client Bundle v0.3.16
+# Pacgate-ai Client Bundle v0.3.17
 
 ## Quick start
 
@@ -25,7 +25,9 @@ For an existing Pacgate bundle, do not re-clone or overwrite `.env`:
 
 This first in-place update records the profile. Later updates can use
 `.\install.ps1 -Update` and the saved profile is preserved. Already-installed
-Ollama models are not downloaded again.
+Ollama models are not downloaded again. A running QM stack also has its live
+Ollama provider reconciled from the tracked roster: Inkling remains the org
+master, and Inkling, MiniMax, and DeepSeek all stay selectable.
 
 Full step-by-step (tenant seeding, model overrides, qm, acceptance):
 see `deploy/AIPC-DEPLOYMENT-HANDBOOK.md`.
