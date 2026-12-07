@@ -514,6 +514,141 @@ impl RunStore {
         Ok(record)
     }
 
+    /// Atomically persist a worker-owned terminal status and terminal event.
+    ///
+    /// Completed runs require a committed final message boundary. The status,
+    /// normalized public error fields, terminal event, and lease release share
+    /// one transaction so a fenced-off worker cannot publish success or failure
+    /// after another owner has taken the run.
+    pub async fn finalize_owned(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+        lease_owner: &str,
+        to: RunStatus,
+        error_code: Option<&str>,
+        raw_error_message: Option<&str>,
+    ) -> Result<RunRecord, RunStoreError> {
+        if !to.is_terminal() {
+            return Err(RunStoreError::InvalidInput(
+                "finalize_owned requires a terminal status".into(),
+            ));
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
+        if current.lease_owner.as_deref() != Some(lease_owner) {
+            return Err(RunStoreError::LeaseLost);
+        }
+
+        // A cancellation arriving after the worker's last poll but before the
+        // terminal row lock is still a safe-boundary cancellation. Do not let
+        // a completed/failed attempt overwrite that durable request.
+        let terminal_status = if current.status == RunStatus::Cancelling
+            && matches!(to, RunStatus::Completed | RunStatus::Failed)
+        {
+            RunStatus::Cancelled
+        } else {
+            to
+        };
+
+        if terminal_status == RunStatus::Completed {
+            let has_final_text: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1
+                      FROM agent_run_events
+                     WHERE run_id = $1
+                       AND tenant_id = $2
+                       AND matter_id = $3
+                       AND type = 'TEXT_MESSAGE_END'
+                       AND redaction_class <> 'internal'
+                )",
+            )
+            .bind(run_id)
+            .bind(scope.tenant_id.0)
+            .bind(scope.matter_id.0)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !has_final_text {
+                return Err(RunStoreError::InvalidData(
+                    "a completed run has no committed final text event".into(),
+                ));
+            }
+        }
+
+        transition_status_in_transaction(
+            &mut transaction,
+            &current,
+            terminal_status,
+            error_code,
+            raw_error_message,
+        )
+        .await?;
+        let terminal = fetch_scoped_run(&mut transaction, run_id, scope).await?;
+        let payload = serde_json::json!({
+            "runId": terminal.run_id,
+            "threadId": terminal.thread_id,
+            "status": terminal.status.as_str(),
+            "code": terminal.error_code,
+            "message": terminal.error_message,
+        });
+        append_in_transaction(
+            &mut transaction,
+            RunEventDraft {
+                run_id,
+                scope: scope.clone(),
+                kind: if terminal_status == RunStatus::Completed {
+                    "RUN_FINISHED".to_string()
+                } else {
+                    "RUN_ERROR".to_string()
+                },
+                payload,
+                engine_event_id: Some(format!(
+                    "run:{run_id}:terminal:{}",
+                    terminal.status.as_str()
+                )),
+                operation_id: None,
+                event_source: RunEventSource::RunPlane,
+                redaction_class: RunEventRedaction::Safe,
+            },
+        )
+        .await?;
+
+        let released = sqlx::query(
+            "UPDATE agent_runs
+             SET lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = NOW()
+             WHERE id = $1
+               AND tenant_id = $2
+               AND matter_id = $3
+               AND principal_kind = $4
+               AND principal_id = $5
+               AND actor_user_id IS NOT DISTINCT FROM $6
+               AND lease_owner = $7",
+        )
+        .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
+        .bind(lease_owner)
+        .execute(&mut *transaction)
+        .await?;
+        if released.rows_affected() != 1 {
+            return Err(RunStoreError::LeaseLost);
+        }
+
+        let record = fetch_scoped_run(&mut transaction, run_id, scope).await?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    /// Claim one run owned by the Pacgate execution adapter.
+    ///
+    /// Other engines remain queued so their adapters can apply native leases
+    /// and recovery rules without this worker transiently taking their rows.
     pub async fn claim_next(
         &self,
         worker_id: &str,
@@ -525,10 +660,13 @@ impl RunStore {
         let query = format!(
             "SELECT {RUN_COLUMNS}
              FROM agent_runs
-             WHERE status = 'queued'
-                OR (
-                    status IN ('running', 'cancelling')
-                    AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+             WHERE LOWER(BTRIM(engine)) = 'pacgate'
+               AND (
+                    status = 'queued'
+                    OR (
+                        status IN ('running', 'cancelling')
+                        AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+                    )
                 )
              ORDER BY created_at, id
              FOR UPDATE SKIP LOCKED

@@ -1,6 +1,11 @@
 #![cfg(test)]
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+use tokio::sync::Notify;
 
 use axum::{
     body::Body,
@@ -635,6 +640,7 @@ async fn deleting_referenced_document_cascades_artifact_reference() {
 
 struct RunPlaneFixture {
     app: Router,
+    state: pacgate_api::AppState,
     store: Arc<pacgate_api::RunStore>,
     token: String,
     second_human_token: String,
@@ -888,7 +894,8 @@ async fn run_plane_fixture() -> RunPlaneFixture {
     };
 
     RunPlaneFixture {
-        app: pacgate_api::build_router(state),
+        app: pacgate_api::build_router(state.clone()),
+        state,
         store,
         token,
         second_human_token,
@@ -2157,6 +2164,72 @@ async fn run_lease_heartbeat_and_release_are_owner_fenced() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
+async fn expired_run_is_claimed_by_only_one_worker() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-expired-owner",
+            "expired-owner-client-key",
+        )),
+    )
+    .await;
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET status = 'running',
+             created_at = TIMESTAMPTZ '2000-01-01 00:00:00+00',
+             started_at = NOW(),
+             lease_owner = 'expired-worker',
+             lease_expires_at = NOW() - INTERVAL '1 second'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire prior worker lease");
+
+    let worker_a = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "worker-a",
+        std::time::Duration::from_secs(30),
+    );
+    let worker_b = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "worker-b",
+        std::time::Duration::from_secs(30),
+    );
+    isolate_claimable_run(&fixture, run_id).await;
+    let (claimed_a, claimed_b) = tokio::join!(worker_a.claim_next(), worker_b.claim_next());
+    let claimed = [
+        claimed_a.expect("worker-a claim"),
+        claimed_b.expect("worker-b claim"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    let owners = claimed
+        .into_iter()
+        .filter(|record| record.run_id == run_id)
+        .collect::<Vec<_>>();
+
+    assert_eq!(owners.len(), 1, "SKIP LOCKED must assign one owner only");
+    assert_eq!(owners[0].run_id, run_id);
+    assert!(matches!(
+        owners[0].lease_owner.as_deref(),
+        Some("worker-a") | Some("worker-b")
+    ));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
 async fn run_artifact_reference_is_idempotent_inside_scope() {
     let fixture = run_plane_fixture().await;
     let created = lifecycle_request(
@@ -2205,6 +2278,819 @@ async fn run_artifact_reference_is_idempotent_inside_scope() {
     .await
     .expect("count artifacts");
     assert_eq!(count, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+fn worker_input(prompt: &str) -> serde_json::Value {
+    serde_json::json!({ "prompt": prompt })
+}
+
+#[test]
+fn canonical_pacgate_run_input_keeps_prior_messages_but_not_last_user_duplicate() {
+    let input = pacgate_api::PacgateRunInput::from_json(serde_json::json!({
+        "messages": [
+            { "role": "system", "content": "matter persona" },
+            { "role": "user", "content": "earlier request" },
+            { "role": "assistant", "content": "earlier answer" },
+            { "role": "user", "content": "current request" }
+        ],
+        "personaPrompt": "trusted persona"
+    }))
+    .expect("canonical message input");
+
+    assert_eq!(input.user_message, "current request");
+    assert_eq!(input.persona_prompt.as_deref(), Some("trusted persona"));
+    assert_eq!(input.history.len(), 3);
+    assert!(matches!(
+        &input.history[0],
+        pacgate_core::AgentMessage::System { content } if content == "matter persona"
+    ));
+    assert!(matches!(
+        &input.history[2],
+        pacgate_core::AgentMessage::Assistant { .. }
+    ));
+}
+
+async fn create_worker_run(
+    fixture: &RunPlaneFixture,
+    key: &str,
+    engine: &str,
+    input: serde_json::Value,
+) -> Uuid {
+    let mut body = lifecycle_body(fixture.matter_a, &format!("thread-{key}"), key);
+    body["engine"] = serde_json::json!(engine);
+    body["input"] = input;
+    let created = lifecycle_request(fixture, "POST", "/api/runs", Some(body)).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    sqlx::query(
+        "UPDATE agent_runs
+         SET created_at = TIMESTAMPTZ '2000-01-01 00:00:00+00'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("make worker test run deterministic before unrelated claimable rows");
+    run_id
+}
+
+async fn isolate_claimable_run(fixture: &RunPlaneFixture, run_id: Uuid) {
+    let drainer = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        format!("run-plane-drainer-{}", Uuid::new_v4()),
+        std::time::Duration::from_secs(300),
+    );
+    for _ in 0..100 {
+        let claimed = drainer
+            .claim_next()
+            .await
+            .expect("drain an earlier claimable test row");
+        let Some(claimed) = claimed else {
+            panic!("target run never became the next claimable row");
+        };
+        if claimed.run_id == run_id {
+            assert!(
+                fixture
+                    .store
+                    .release_lease(run_id, &claimed.scope(), drainer.worker_id())
+                    .await
+                    .expect("release isolated target"),
+                "the drainer must own the isolated target"
+            );
+            return;
+        }
+    }
+    panic!("too many unrelated claimable test rows before target");
+}
+
+async fn expire_worker_run(fixture: &RunPlaneFixture, run_id: Uuid) {
+    sqlx::query(
+        "UPDATE agent_runs
+         SET status = 'running',
+             started_at = COALESCE(started_at, NOW()),
+             lease_owner = 'crashed-worker',
+             lease_expires_at = NOW() - INTERVAL '1 second'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire worker lease");
+}
+
+fn final_agent_event(
+    context: &pacgate_agent::AgentRunContext,
+    text: &str,
+) -> (
+    pacgate_agent::AgentTurnResult,
+    pacgate_agent::AgentEventEnvelope,
+) {
+    let result = pacgate_agent::AgentTurnResult {
+        message_id: pacgate_core::MessageId::new(),
+        content: Some(text.to_string()),
+        citations: Vec::new(),
+        tool_calls_made: Vec::new(),
+        max_rounds_reached: false,
+    };
+    let event = pacgate_agent::AgentEventEnvelope {
+        engine_event_id: format!("{}:final", context.run_id),
+        matter_id: context.matter_id.clone(),
+        round_id: "round-0".to_string(),
+        tool_call_id: None,
+        tool_name: None,
+        operation_id: None,
+        argument_digest: None,
+        result_digest: None,
+        kind: pacgate_agent::AgentEventKind::Final {
+            result: result.clone(),
+        },
+    };
+    (result, event)
+}
+
+fn mutating_tool_event(
+    context: &pacgate_agent::AgentRunContext,
+    kind: pacgate_agent::AgentEventKind,
+) -> pacgate_agent::AgentEventEnvelope {
+    let suffix = match &kind {
+        pacgate_agent::AgentEventKind::ToolStart => "start",
+        pacgate_agent::AgentEventKind::ToolEnd { .. } => "end",
+        _ => unreachable!("only a mutating boundary is expected"),
+    };
+    pacgate_agent::AgentEventEnvelope {
+        engine_event_id: format!("{}:mutating-call:{suffix}", context.run_id),
+        matter_id: context.matter_id.clone(),
+        round_id: "round-0".to_string(),
+        tool_call_id: Some("mutating-call".to_string()),
+        tool_name: Some("edit_document".to_string()),
+        operation_id: Some("mutating-operation".to_string()),
+        argument_digest: Some("argument-digest".to_string()),
+        result_digest: matches!(&kind, pacgate_agent::AgentEventKind::ToolEnd { .. })
+            .then(|| "result-digest".to_string()),
+        kind,
+    }
+}
+
+struct CompletingExecutor {
+    executions: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pacgate_api::RunWorkerExecutor for CompletingExecutor {
+    async fn execute(
+        &self,
+        _router: &Arc<pacgate_llm::LlmRouter>,
+        _input: &pacgate_api::PacgateRunInput,
+        context: &pacgate_agent::AgentRunContext,
+        sink: &dyn pacgate_agent::AgentEventSink,
+        _cancellation: &dyn pacgate_agent::RunCancellation,
+    ) -> pacgate_api::RunExecutionOutcome {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        let (result, event) = final_agent_event(context, "durable worker answer");
+        match sink.append(event).await {
+            Ok(()) => pacgate_api::RunExecutionOutcome::Completed(result),
+            Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
+        }
+    }
+}
+
+struct CrashAfterMutatingStartExecutor {
+    executions: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pacgate_api::RunWorkerExecutor for CrashAfterMutatingStartExecutor {
+    async fn execute(
+        &self,
+        _router: &Arc<pacgate_llm::LlmRouter>,
+        _input: &pacgate_api::PacgateRunInput,
+        context: &pacgate_agent::AgentRunContext,
+        sink: &dyn pacgate_agent::AgentEventSink,
+        _cancellation: &dyn pacgate_agent::RunCancellation,
+    ) -> pacgate_api::RunExecutionOutcome {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        match sink
+            .append(mutating_tool_event(
+                context,
+                pacgate_agent::AgentEventKind::ToolStart,
+            ))
+            .await
+        {
+            Ok(()) => pacgate_api::RunExecutionOutcome::Abandoned,
+            Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
+        }
+    }
+}
+
+struct CancelBeforeToolExecutor {
+    entered: Arc<Notify>,
+    resume: Arc<Notify>,
+    dispatches: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pacgate_api::RunWorkerExecutor for CancelBeforeToolExecutor {
+    async fn execute(
+        &self,
+        _router: &Arc<pacgate_llm::LlmRouter>,
+        _input: &pacgate_api::PacgateRunInput,
+        _context: &pacgate_agent::AgentRunContext,
+        _sink: &dyn pacgate_agent::AgentEventSink,
+        cancellation: &dyn pacgate_agent::RunCancellation,
+    ) -> pacgate_api::RunExecutionOutcome {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        match cancellation.stop_requested().await {
+            Ok(true) => {
+                pacgate_api::RunExecutionOutcome::Failed(pacgate_core::PacgateError::Internal(
+                    anyhow::anyhow!("cancelled before the next tool dispatch"),
+                ))
+            }
+            Ok(false) => {
+                self.dispatches.fetch_add(1, Ordering::SeqCst);
+                pacgate_api::RunExecutionOutcome::Failed(pacgate_core::PacgateError::Internal(
+                    anyhow::anyhow!("test cancellation was not observed"),
+                ))
+            }
+            Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
+        }
+    }
+}
+
+struct FailingExecutor;
+
+#[async_trait::async_trait]
+impl pacgate_api::RunWorkerExecutor for FailingExecutor {
+    async fn execute(
+        &self,
+        _router: &Arc<pacgate_llm::LlmRouter>,
+        _input: &pacgate_api::PacgateRunInput,
+        _context: &pacgate_agent::AgentRunContext,
+        _sink: &dyn pacgate_agent::AgentEventSink,
+        _cancellation: &dyn pacgate_agent::RunCancellation,
+    ) -> pacgate_api::RunExecutionOutcome {
+        pacgate_api::RunExecutionOutcome::Failed(pacgate_core::PacgateError::LlmError(
+            "Bearer secret-provider-token".to_string(),
+        ))
+    }
+}
+
+struct PausedCompletingExecutor {
+    entered: Arc<Notify>,
+    resume: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl pacgate_api::RunWorkerExecutor for PausedCompletingExecutor {
+    async fn execute(
+        &self,
+        _router: &Arc<pacgate_llm::LlmRouter>,
+        _input: &pacgate_api::PacgateRunInput,
+        context: &pacgate_agent::AgentRunContext,
+        sink: &dyn pacgate_agent::AgentEventSink,
+        _cancellation: &dyn pacgate_agent::RunCancellation,
+    ) -> pacgate_api::RunExecutionOutcome {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        let (result, event) = final_agent_event(context, "completed after a long model wait");
+        match sink.append(event).await {
+            Ok(()) => pacgate_api::RunExecutionOutcome::Completed(result),
+            Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn unsupported_engine_is_left_for_its_adapter() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "unsupported-engine",
+        "deerflow",
+        worker_input("adapter-owned input"),
+    )
+    .await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "pacgate-engine-worker",
+        std::time::Duration::from_secs(30),
+    );
+
+    let _ = worker
+        .claim_next()
+        .await
+        .expect("claim available Pacgate work");
+    let unchanged = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load unsupported engine run");
+    assert_eq!(unchanged.status, pacgate_api::RunStatus::Queued);
+    assert_eq!(unchanged.lease_owner, None);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn mutating_call_without_end_event_becomes_interrupted_unknown() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "mutating-start-recovery",
+        "pacgate",
+        worker_input("edit the document"),
+    )
+    .await;
+    let first_dispatches = Arc::new(AtomicUsize::new(0));
+    isolate_claimable_run(&fixture, run_id).await;
+    let first_worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "crash-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CrashAfterMutatingStartExecutor {
+        executions: first_dispatches.clone(),
+    }));
+    assert!(first_worker.run_once().await.expect("run to crash point"));
+    assert_eq!(first_dispatches.load(Ordering::SeqCst), 1);
+
+    let replay_dispatches = Arc::new(AtomicUsize::new(0));
+    let recovery_worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "recovery-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: replay_dispatches.clone(),
+    }));
+    assert!(recovery_worker.run_once().await.expect("recover run"));
+    assert_eq!(
+        replay_dispatches.load(Ordering::SeqCst),
+        0,
+        "a persisted mutating START forbids recovery dispatch"
+    );
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let record = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load interrupted run");
+    assert_eq!(record.status, pacgate_api::RunStatus::InterruptedUnknown);
+    assert_eq!(record.error_code.as_deref(), Some("interrupted_unknown"));
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list interrupted events");
+    let terminal = events
+        .iter()
+        .find(|event| event.kind == "RUN_ERROR")
+        .expect("interrupted run must have a terminal error");
+    assert_eq!(terminal.payload["status"], "interrupted_unknown");
+    assert_eq!(
+        terminal.payload["code"].as_str(),
+        record.error_code.as_deref()
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn committed_mutating_call_is_not_replayed() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "mutating-committed-recovery",
+        "pacgate",
+        worker_input("edit the document once"),
+    )
+    .await;
+    let first_worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "crash-before-replay-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CrashAfterMutatingStartExecutor {
+        executions: Arc::new(AtomicUsize::new(0)),
+    }));
+    isolate_claimable_run(&fixture, run_id).await;
+    assert!(first_worker
+        .run_once()
+        .await
+        .expect("persist mutating start"));
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let record = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load crashed run");
+    let sink = pacgate_api::RunEventSink {
+        run_id,
+        store: fixture.store.clone(),
+    };
+    pacgate_agent::AgentEventSink::append(
+        &sink,
+        mutating_tool_event(
+            &pacgate_agent::AgentRunContext {
+                run_id,
+                matter_id: record.matter_id.clone(),
+            },
+            pacgate_agent::AgentEventKind::ToolEnd { is_error: false },
+        ),
+    )
+    .await
+    .expect("commit mutating end after the start boundary");
+
+    let replay_dispatches = Arc::new(AtomicUsize::new(0));
+    let recovery_worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "no-replay-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: replay_dispatches.clone(),
+    }));
+    assert!(recovery_worker
+        .run_once()
+        .await
+        .expect("recover committed run"));
+    assert_eq!(
+        replay_dispatches.load(Ordering::SeqCst),
+        0,
+        "a committed mutating operation is classified by its START and never replayed"
+    );
+
+    let interrupted = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load committed interrupted run");
+    assert_eq!(
+        interrupted.status,
+        pacgate_api::RunStatus::InterruptedUnknown
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn recovered_read_only_model_run_can_execute() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "read-only-recovery",
+        "pacgate",
+        worker_input("list the documents"),
+    )
+    .await;
+    expire_worker_run(&fixture, run_id).await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({
+                "runId": run_id,
+                "stepName": "round-0"
+            }),
+            engine_event_id: Some(format!("{run_id}:round-0:start")),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("persist prior read-only model progress");
+
+    let executions = Arc::new(AtomicUsize::new(0));
+    isolate_claimable_run(&fixture, run_id).await;
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "read-only-recovery-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: executions.clone(),
+    }));
+    assert!(worker.run_once().await.expect("recover read-only run"));
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    let completed = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load recovered run");
+    assert_eq!(completed.status, pacgate_api::RunStatus::Completed);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn worker_heartbeat_continues_during_model_wait() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "heartbeat-during-model",
+        "pacgate",
+        worker_input("wait for the model"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let worker = Arc::new(
+        pacgate_api::RunWorker::new(
+            fixture.state.clone(),
+            "heartbeat-worker",
+            std::time::Duration::from_secs(1),
+        )
+        .with_executor(Arc::new(PausedCompletingExecutor {
+            entered: entered.clone(),
+            resume: resume.clone(),
+        })),
+    );
+    let worker_task = {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.run_once().await })
+    };
+    entered.notified().await;
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let initial = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load initial lease")
+        .lease_expires_at
+        .expect("initial lease expiry");
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    let renewed = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load renewed lease");
+    assert_eq!(renewed.lease_owner.as_deref(), Some("heartbeat-worker"));
+    assert!(
+        renewed.lease_expires_at.expect("renewed lease expiry") > initial,
+        "the background heartbeat must extend the lease during an executor wait"
+    );
+
+    resume.notify_one();
+    assert!(worker_task
+        .await
+        .expect("heartbeat worker task")
+        .expect("heartbeat worker run"));
+    let completed = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load heartbeat-completed run");
+    assert_eq!(completed.status, pacgate_api::RunStatus::Completed);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn cancel_requested_before_next_round_marks_cancelled() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "boundary-cancel",
+        "pacgate",
+        worker_input("do the next safe step"),
+    )
+    .await;
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let worker = Arc::new(
+        pacgate_api::RunWorker::new(
+            fixture.state.clone(),
+            "cancellation-worker",
+            std::time::Duration::from_secs(30),
+        )
+        .with_executor(Arc::new(CancelBeforeToolExecutor {
+            entered: entered.clone(),
+            resume: resume.clone(),
+            dispatches: dispatches.clone(),
+        })),
+    );
+    isolate_claimable_run(&fixture, run_id).await;
+    let worker_task = {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.run_once().await })
+    };
+    entered.notified().await;
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    fixture
+        .store
+        .request_cancel(pacgate_api::CancelRun {
+            run_id,
+            scope: scope.clone(),
+            actor: pacgate_api::RunActor {
+                principal_id: fixture.user_id.to_string(),
+                principal_kind: "user".to_string(),
+                actor_user_id: Some(pacgate_core::UserId(fixture.user_id)),
+                subject: fixture.user_id.to_string(),
+                role: "attorney".to_string(),
+            },
+        })
+        .await
+        .expect("request cancellation at the next round");
+    resume.notify_one();
+    assert!(
+        worker_task
+            .await
+            .expect("worker task")
+            .expect("worker executes"),
+        "the test worker must claim the oldest run"
+    );
+    assert_eq!(
+        dispatches.load(Ordering::SeqCst),
+        0,
+        "cancellation must stop before the next tool is dispatched"
+    );
+    let cancelled = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load cancelled run");
+    assert_eq!(cancelled.status, pacgate_api::RunStatus::Cancelled);
+    assert_eq!(cancelled.error_code.as_deref(), Some("cancelled"));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn lease_owner_fence_cannot_write_terminal_state() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "terminal-owner-fence",
+        "pacgate",
+        worker_input("write terminal state"),
+    )
+    .await;
+    expire_worker_run(&fixture, run_id).await;
+    let owner = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "current-worker",
+        std::time::Duration::from_secs(30),
+    );
+    isolate_claimable_run(&fixture, run_id).await;
+    let claimed = owner
+        .claim_next()
+        .await
+        .expect("claim owner-fence run")
+        .expect("an expired run must be claimed");
+    assert_eq!(claimed.run_id, run_id);
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let context = pacgate_agent::AgentRunContext {
+        run_id,
+        matter_id: claimed.matter_id.clone(),
+    };
+    let sink = pacgate_api::RunEventSink {
+        run_id,
+        store: fixture.store.clone(),
+    };
+    let (_, final_event) = final_agent_event(&context, "final text before terminal state");
+    pacgate_agent::AgentEventSink::append(&sink, final_event)
+        .await
+        .expect("persist final text evidence");
+
+    let fenced = fixture
+        .store
+        .finalize_owned(
+            run_id,
+            &scope,
+            "stale-worker",
+            pacgate_api::RunStatus::Completed,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(fenced, Err(pacgate_api::RunStoreError::LeaseLost)));
+    let unchanged = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load fenced run");
+    assert_eq!(unchanged.status, pacgate_api::RunStatus::Running);
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list fenced events");
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != "RUN_FINISHED" && event.kind != "RUN_ERROR"),
+        "a non-owner cannot publish a terminal event"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn terminal_events_use_persisted_status_and_message() {
+    let fixture = run_plane_fixture().await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    let completed_id = create_worker_run(
+        &fixture,
+        "terminal-finished-event",
+        "pacgate",
+        worker_input("complete this run"),
+    )
+    .await;
+    let completed_worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "completed-terminal-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: Arc::new(AtomicUsize::new(0)),
+    }));
+    isolate_claimable_run(&fixture, completed_id).await;
+    assert!(completed_worker
+        .run_once()
+        .await
+        .expect("complete durable run"));
+    let completed = fixture
+        .store
+        .get_scoped(completed_id, &scope)
+        .await
+        .expect("load completed record");
+    let completed_events = fixture
+        .store
+        .list_events(completed_id, &scope, 0)
+        .await
+        .expect("list completed events");
+    let finished = completed_events
+        .iter()
+        .find(|event| event.kind == "RUN_FINISHED")
+        .expect("completed terminal event");
+    assert_eq!(finished.payload["status"], completed.status.as_str());
+    assert_eq!(completed.error_code, None);
+    assert_eq!(completed.error_message, None);
+    assert!(finished.payload["code"].is_null());
+    assert!(finished.payload["message"].is_null());
+
+    let failed_id = create_worker_run(
+        &fixture,
+        "terminal-error-event",
+        "pacgate",
+        worker_input("fail this run"),
+    )
+    .await;
+    let failed_worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "failed-terminal-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(FailingExecutor));
+    isolate_claimable_run(&fixture, failed_id).await;
+    assert!(failed_worker.run_once().await.expect("fail durable run"));
+    let failed = fixture
+        .store
+        .get_scoped(failed_id, &scope)
+        .await
+        .expect("load failed record");
+    assert_eq!(failed.status, pacgate_api::RunStatus::Failed);
+    assert_eq!(failed.error_code.as_deref(), Some("model_error"));
+    let failed_events = fixture
+        .store
+        .list_events(failed_id, &scope, 0)
+        .await
+        .expect("list failed events");
+    let error = failed_events
+        .iter()
+        .find(|event| event.kind == "RUN_ERROR")
+        .expect("failed terminal event");
+    assert_eq!(error.payload["status"], failed.status.as_str());
+    assert_eq!(error.payload["code"].as_str(), failed.error_code.as_deref());
+    assert_eq!(
+        error.payload["message"].as_str(),
+        failed.error_message.as_deref()
+    );
+    assert!(!serde_json::to_string(&error.payload)
+        .expect("terminal payload JSON")
+        .contains("secret-provider-token"));
 
     cleanup_fixture(&fixture).await;
 }

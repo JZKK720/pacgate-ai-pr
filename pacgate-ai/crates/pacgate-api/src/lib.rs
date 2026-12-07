@@ -13,6 +13,7 @@ mod principal;
 pub mod run_events;
 pub mod run_store;
 pub mod run_types;
+pub mod run_worker;
 mod runs;
 mod sanitize;
 mod search;
@@ -26,6 +27,10 @@ pub use error::ApiError;
 pub use memory_scope::{check_memory_scope, MemoryScopeViolation, MEMORY_MAX_BYTES};
 pub use run_store::{RunStore, RunStoreError};
 pub use run_events::RunEventSink;
+pub use run_worker::{
+    PacgateRunInput, RunExecutionOutcome, RunStoreCancellation, RunWorker, RunWorkerExecutor,
+    DEFAULT_RUN_WORKER_LEASE_TTL, DEFAULT_RUN_WORKER_POLL_MS,
+};
 pub use run_types::{
     transition_run_status, CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun,
     CreateRunArtifact, CreateRunInput, CreateRunResponse, RunActor, RunArtifactReference,

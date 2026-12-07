@@ -313,6 +313,15 @@ async fn main() -> anyhow::Result<()> {
         )),
     };
 
+    // Durable execution is process-owned: HTTP disconnect and PACGATE_AGUI_ENABLED
+    // only affect transport. PACGATE_RUN_WORKER_POLL_MS controls idle polling
+    // (default 250 ms); the worker itself executes one leased Pacgate run at a
+    // time and heartbeats throughout model and tool waits.
+    let run_worker = state.run_worker();
+    tokio::spawn(async move {
+        run_worker.run().await;
+    });
+
     // Build and start the Axum server
     let app = build_router(state);
     let addr = "0.0.0.0:8080";

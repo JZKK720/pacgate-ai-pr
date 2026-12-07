@@ -9,6 +9,7 @@ use pacgate_search::SearchRouter;
 use pacgate_tenant::{MatterStore, TenantStore};
 
 use crate::run_store::RunStore;
+use crate::RunWorker;
 
 /// How many sanitize jobs may hold a detector set at once.
 ///
@@ -48,6 +49,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Construct the process-owned worker from this exact dependency graph.
+    ///
+    /// The worker is started by `main`, not by a route, so durable execution does
+    /// not depend on AG-UI enablement or an HTTP/SSE receiver remaining alive.
+    pub fn run_worker(&self) -> RunWorker {
+        RunWorker::from_env(self.clone())
+    }
+
     /// Resolve the LLM router for a tenant. If the tenant's
     /// `config_json.model_overrides` is non-empty, build a router from those
     /// overrides; otherwise fall back to the shared default router.
