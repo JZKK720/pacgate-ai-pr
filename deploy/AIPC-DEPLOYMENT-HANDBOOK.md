@@ -1,7 +1,7 @@
 # Pacgate AI - Two-AIPC Deployment Handbook
 
 > Clone the repo on each machine, run the same install steps, and both machines become fully operational with deer-flow research and qm collaboration.
-> Targets release 0.3.16 - handbook updated 2026-12-07
+> Targets release 0.3.17 - handbook updated 2026-12-07
 > Chinese version: [AIPC-DEPLOYMENT-HANDBOOK-ZH.md](AIPC-DEPLOYMENT-HANDBOOK-ZH.md)
 > Prerequisites: Docker Desktop, Ollama, Node.js 24+. `install.ps1` reconciles the compact `ollama-models.txt` plus the Aipc32 extra list and skips tags already present in `ollama list`. PowerShell 7 (`pwsh`) is optional - the installer runs on the built-in Windows PowerShell 5.1 as well. (Before 2026-10-11 that claim was false, in two ways: PS 5.1 turns *any* native command that writes to stderr into a terminating error when a redirection is attached, and `docker compose up -d` writes progress to stderr on every run, so the installer aborted before bootstrapping the tenant and admin; and the admin-registration call used the PowerShell 7-only `-SkipHttpErrorCheck` parameter, which 5.1 rejects before sending the request. `install.ps1`, `setup-qm.ps1` and `smoke-deer-flow-outputs.ps1` now route every stderr-writing call through `Invoke-WithNativeStderr` and make API calls through `Invoke-ApiRequest`. See `deploy/defects/DEFECT-ps51-native-stderr.md`.)
 
@@ -116,11 +116,11 @@ The runtime is published on GHCR and needs no rebuild on the AIPC.
 
 | Image | Status |
 |---|---|
-| `ghcr.io/jzkk720/pacgate-api:0.3.16` | The 0.2.36 sanitizer release, unchanged. Fixes the verifier that let a document pass while still holding 身份证号, 统一社会信用代码, 律师执业证号, 银行账号, 港澳通行证, 车牌, 微信号 and 纳税人识别号 (see below). Also adds the matter-workspace rollup and two remediation endpoints: `POST /api/documents/:id/sanitize-rescan` and `PATCH /api/documents/:id/sanitize-reset`. |
-| `ghcr.io/jzkk720/pacgate-mcp:0.3.16` | **The redline-reachability release.** `pacgate_redline_compare` now works on documents that were never sanitized and on documents whose redacted text is all the API will serve: it sanitizes on demand and falls back to a text diff (`[-deleted-]` / `{+inserted+}`) when a `.docx` cannot be downloaded, naming the mode it used. Every failure shape carries a `repair_hint`. Previously the tool was unreachable for any `sanitized` document, because `/download` refuses binaries. Note `server.py` is bind-mounted into the container, so `git pull` plus a `pacgate-mcp` restart delivers tool changes without a new image. |
-| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.16` | Picks up the CJK granularity fix in the `pacgate-docx` crate. Revisions on Chinese text are now word-granular (`从` `三` `个` `月` `改` `为` `12` `个` `月`) instead of deleting and re-inserting a whole sentence - the old writer split on whitespace, which Chinese does not have. |
-| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.16` | Ships fenced OpenUI cards with button actions wired to the owning DeerFlow thread. The separate AG-UI console remains removed. |
-| `ghcr.io/jzkk720/ocr-service:0.3.16` | PaddleOCR extraction; first-class since 0.1.16. Its PP-OCRv4 weights are **baked into the image** from 0.1.28, so extraction needs no external model host and works offline. |
+| `ghcr.io/jzkk720/pacgate-api:0.3.17` | The 0.2.36 sanitizer release, unchanged. Fixes the verifier that let a document pass while still holding 身份证号, 统一社会信用代码, 律师执业证号, 银行账号, 港澳通行证, 车牌, 微信号 and 纳税人识别号 (see below). Also adds the matter-workspace rollup and two remediation endpoints: `POST /api/documents/:id/sanitize-rescan` and `PATCH /api/documents/:id/sanitize-reset`. |
+| `ghcr.io/jzkk720/pacgate-mcp:0.3.17` | **The redline-reachability release.** `pacgate_redline_compare` now works on documents that were never sanitized and on documents whose redacted text is all the API will serve: it sanitizes on demand and falls back to a text diff (`[-deleted-]` / `{+inserted+}`) when a `.docx` cannot be downloaded, naming the mode it used. Every failure shape carries a `repair_hint`. Previously the tool was unreachable for any `sanitized` document, because `/download` refuses binaries. Note `server.py` is bind-mounted into the container, so `git pull` plus a `pacgate-mcp` restart delivers tool changes without a new image. |
+| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.17` | Picks up the CJK granularity fix in the `pacgate-docx` crate. Revisions on Chinese text are now word-granular (`从` `三` `个` `月` `改` `为` `12` `个` `月`) instead of deleting and re-inserting a whole sentence - the old writer split on whitespace, which Chinese does not have. |
+| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.17` | Ships fenced OpenUI cards with button actions wired to the owning DeerFlow thread. The separate AG-UI console remains removed. |
+| `ghcr.io/jzkk720/ocr-service:0.3.17` | PaddleOCR extraction; first-class since 0.1.16. Its PP-OCRv4 weights are **baked into the image** from 0.1.28, so extraction needs no external model host and works offline. |
 | `ghcr.io/volcengine/openviking@sha256:46f9e34c…` | Pinned by digest in `compose.prod.yaml`. Upstream public image. |
 
 > **0.2.14 is a correctness fix, not a feature release.** A client scan of a real
@@ -144,7 +144,7 @@ The runtime is published on GHCR and needs no rebuild on the AIPC.
 > live namespace is `jzkk720` and publishing moved there in plan 016. The old
 > `pacgate-ai/...-frontend-pacgate:0.1.0` row was also labelled "Published" while
 > returning **404** - it never resolved. All five `jzkk720/*` images at the current
-> pins (0.3.16, table above) return HTTP 200 anonymously.
+> pins (0.3.17, table above) return HTTP 200 anonymously.
 
 **Historical release table (retained for provenance, superseded):**
 
@@ -377,7 +377,7 @@ curl http://localhost:8089/pacgate/health
 
 Expected: all eight containers running (pacgate-db, pacgate-api, deer-flow,
 deer-flow-frontend, pacgate-mcp, ocr-service, openviking, nginx); `/version` returns
-`{"version":"0.3.16","revision":"<git sha>"}` and `/pacgate/health` returns `ok`.
+`{"version":"0.3.17","revision":"<git sha>"}` and `/pacgate/health` returns `ok`.
 
 > **Do not probe `/health` at the nginx root.** nginx routes `/` to the deer-flow frontend
 > by design, so `curl http://localhost:8089/health` returns the frontend's 404 page - that
@@ -857,6 +857,7 @@ following, so a separate `git pull` is no longer needed:
 | 4 | Pulls the full public GHCR compose stack |
 | 5 | Recreates/restarts affected main-stack services |
 | 6 | Refreshes tracked QM definitions while preserving its `.env` secrets |
+| 7 | Re-registers QM's live Ollama provider and restores Inkling as the org master |
 
 **It refuses, rather than guessing, when the machine has local work:**
 
@@ -871,7 +872,7 @@ Use `-SkipRepoPull` if you deliberately want an image-only update:
 .\install.ps1 -Update -SkipRepoPull
 ```
 
-#### qm is reported, not auto-updated
+#### qm sandbox is reported, not auto-rebuilt
 
 If qm is running on the machine, `-Update` also checks whether its sandbox image
 still matches its source:
