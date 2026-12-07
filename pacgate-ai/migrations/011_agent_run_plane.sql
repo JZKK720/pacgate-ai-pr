@@ -1,0 +1,140 @@
+-- Pacgate durable AG-UI run, event, and artifact-reference plane.
+--
+-- The run plane is core state. It deliberately has no dependency on pgvector or
+-- the RAG schema, so a run can be persisted even when document search is
+-- unavailable.
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_matters_scope_identity
+    ON matters (id, tenant_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_scope_identity
+    ON documents (id, tenant_id, matter_id);
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+    id                   UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id            UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    matter_id            UUID NOT NULL,
+    principal_kind       TEXT NOT NULL,
+    principal_id         TEXT NOT NULL,
+    actor_user_id        UUID REFERENCES users(id) ON DELETE SET NULL,
+    thread_id            TEXT NOT NULL,
+    parent_run_id        UUID,
+    client_run_key       TEXT,
+    engine               TEXT NOT NULL,
+    engine_run_id        TEXT,
+    engine_checkpoint_id TEXT,
+    authority_source     TEXT NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'queued',
+    engine_status        TEXT,
+    model_id             TEXT,
+    input_event_id       TEXT,
+    input_payload        JSONB NOT NULL DEFAULT '{}'::JSONB,
+    dispatch_context     JSONB NOT NULL DEFAULT '{}'::JSONB,
+    lease_owner          TEXT,
+    lease_expires_at     TIMESTAMPTZ,
+    last_event_sequence  BIGINT NOT NULL DEFAULT 0,
+    error_code           TEXT,
+    error_message        TEXT,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at           TIMESTAMPTZ,
+    finished_at          TIMESTAMPTZ,
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT agent_runs_status_check CHECK (
+        status IN (
+            'queued',
+            'running',
+            'cancelling',
+            'completed',
+            'failed',
+            'cancelled',
+            'interrupted_unknown'
+        )
+    ),
+    CONSTRAINT agent_runs_last_event_sequence_check CHECK (
+        last_event_sequence >= 0
+    ),
+    CONSTRAINT agent_runs_matter_scope_fk
+        FOREIGN KEY (matter_id, tenant_id)
+        REFERENCES matters(id, tenant_id)
+        ON DELETE CASCADE,
+    CONSTRAINT agent_runs_parent_fk
+        FOREIGN KEY (parent_run_id)
+        REFERENCES agent_runs(id)
+        ON DELETE SET NULL,
+    CONSTRAINT agent_runs_scope_unique
+        UNIQUE (id, tenant_id, matter_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_client_run_key_unique
+    ON agent_runs (tenant_id, matter_id, principal_id, client_run_key)
+    WHERE client_run_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_agent_runs_scope_status
+    ON agent_runs (tenant_id, matter_id, principal_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS agent_run_events (
+    run_id          UUID NOT NULL,
+    tenant_id       UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    matter_id       UUID NOT NULL,
+    sequence        BIGINT NOT NULL,
+    type            TEXT NOT NULL,
+    payload         JSONB NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    engine_event_id TEXT,
+    operation_id    TEXT,
+    event_source    TEXT NOT NULL,
+    redaction_class TEXT NOT NULL,
+
+    PRIMARY KEY (run_id, sequence),
+    CONSTRAINT agent_run_events_sequence_check CHECK (sequence > 0),
+    CONSTRAINT agent_run_events_run_scope_fk
+        FOREIGN KEY (run_id, tenant_id, matter_id)
+        REFERENCES agent_runs(id, tenant_id, matter_id)
+        ON DELETE CASCADE,
+    CONSTRAINT agent_run_events_matter_scope_fk
+        FOREIGN KEY (matter_id, tenant_id)
+        REFERENCES matters(id, tenant_id)
+        ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS agent_run_events_engine_event_unique
+    ON agent_run_events (run_id, engine_event_id)
+    WHERE engine_event_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_agent_run_events_scope_replay
+    ON agent_run_events (tenant_id, matter_id, run_id, sequence);
+
+CREATE TABLE IF NOT EXISTS agent_run_artifacts (
+    run_id        UUID NOT NULL,
+    tenant_id     UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    matter_id     UUID NOT NULL,
+    source_ref_id TEXT,
+    document_id   UUID,
+    artifact_uri  TEXT,
+    purpose       TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    lineage       JSONB NOT NULL DEFAULT '{}'::JSONB,
+
+    CONSTRAINT agent_run_artifacts_reference_check CHECK (
+        document_id IS NOT NULL OR artifact_uri IS NOT NULL
+    ),
+    CONSTRAINT agent_run_artifacts_run_scope_fk
+        FOREIGN KEY (run_id, tenant_id, matter_id)
+        REFERENCES agent_runs(id, tenant_id, matter_id)
+        ON DELETE CASCADE,
+    CONSTRAINT agent_run_artifacts_matter_scope_fk
+        FOREIGN KEY (matter_id, tenant_id)
+        REFERENCES matters(id, tenant_id)
+        ON DELETE CASCADE,
+    CONSTRAINT agent_run_artifacts_document_scope_fk
+        FOREIGN KEY (document_id, tenant_id, matter_id)
+        REFERENCES documents(id, tenant_id, matter_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS agent_run_artifacts_source_ref_unique
+    ON agent_run_artifacts (run_id, source_ref_id)
+    WHERE source_ref_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_agent_run_artifacts_run
+    ON agent_run_artifacts (tenant_id, matter_id, run_id);

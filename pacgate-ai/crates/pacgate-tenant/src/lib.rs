@@ -143,6 +143,12 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), TenantError> {
             .await
             .map_err(|e| TenantError::Migration(e.to_string()))?;
 
+        let agent_run_plane = include_str!("../../../migrations/011_agent_run_plane.sql");
+        sqlx::raw_sql(agent_run_plane)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| TenantError::Migration(e.to_string()))?;
+
         Ok::<(), TenantError>(())
     }
     .await;
