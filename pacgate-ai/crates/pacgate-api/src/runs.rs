@@ -1,4 +1,5 @@
 use axum::{
+    extract::rejection::JsonRejection,
     extract::{Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::Next,
@@ -9,7 +10,7 @@ use pacgate_core::{MatterId, UserId};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
+use std::{fmt::Write, net::IpAddr};
 use uuid::Uuid;
 
 use crate::{
@@ -46,10 +47,16 @@ pub struct RunEventsQuery {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OpenUrlActionInput {
     pub action_id: String,
+    #[serde(default = "default_open_url_action_type")]
+    pub action_type: String,
     pub url: String,
+}
+
+fn default_open_url_action_type() -> String {
+    "open_url".to_string()
 }
 
 #[derive(Debug, Serialize)]
@@ -276,8 +283,14 @@ pub async fn open_url_action(
     principal: MatterPrincipal,
     Path(run_id): Path<String>,
     Query(query): Query<RunScopeQuery>,
-    Json(input): Json<OpenUrlActionInput>,
+    input: Result<Json<OpenUrlActionInput>, JsonRejection>,
 ) -> Result<(StatusCode, Json<OpenUrlActionResponse>), ApiError> {
+    let Json(input) = input.map_err(|rejection| {
+        ApiError::bad_request(format!(
+            "invalid open-url action request: {}",
+            rejection.body_text()
+        ))
+    })?;
     let run_id = parse_run_id(&run_id)?;
     let record = locate_scoped_run(
         &state.run_store,
@@ -288,7 +301,14 @@ pub async fn open_url_action(
     .await?;
     let validated = validate_open_url(&input.url)?;
     let actor = run_actor(&principal)?;
-    let draft = open_url_action_draft(run_id, record.scope(), &actor, &input.action_id, &validated);
+    let draft = open_url_action_draft(
+        run_id,
+        record.scope(),
+        &actor,
+        &input.action_id,
+        &input.action_type,
+        &validated,
+    );
     let receipt = state
         .run_store
         .append_client_action_idempotent(draft)
@@ -446,6 +466,7 @@ fn validate_open_url(raw: &str) -> Result<ValidatedOpenUrl, ApiError> {
     if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ApiError::bad_request("url host or credentials are invalid"));
     }
+    validate_url_host(&parsed)?;
 
     let mut digest = String::with_capacity(7 + 64);
     digest.push_str("sha256:");
@@ -458,6 +479,43 @@ fn validate_open_url(raw: &str) -> Result<ValidatedOpenUrl, ApiError> {
         path: parsed.path().to_string(),
         url_digest: digest,
     })
+}
+
+fn validate_url_host(url: &Url) -> Result<(), ApiError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| ApiError::bad_request("url host is required"))?;
+    let possible_ip = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    if possible_ip.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if host.contains(':') || host.contains('[') || host.contains(']') {
+        return Err(ApiError::bad_request("url IP host is malformed"));
+    }
+    if host.len() > 253 {
+        return Err(ApiError::bad_request("url host is too long"));
+    }
+    for label in host.split('.') {
+        if label.is_empty() {
+            return Err(ApiError::bad_request("url host labels must not be empty"));
+        }
+        if label.len() > 63 {
+            return Err(ApiError::bad_request("url host label is too long"));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        {
+            return Err(ApiError::bad_request("url host label is malformed"));
+        }
+    }
+    Ok(())
 }
 
 fn contains_unsafe_percent_encoding(value: &str) -> bool {
@@ -581,11 +639,15 @@ mod tests {
             test_scope(matter_id),
             &test_actor(),
             "open-action-1",
+            "open_url",
             &validated,
         );
 
         assert_eq!(draft.kind, "CUSTOM");
-        assert_eq!(draft.engine_event_id.as_deref(), Some("open-action-1"));
+        assert_eq!(
+            draft.engine_event_id.as_deref(),
+            Some("client:action:open-action-1")
+        );
         assert_eq!(draft.event_source, crate::RunEventSource::Client);
         assert_eq!(
             draft.payload,
@@ -638,6 +700,50 @@ mod tests {
     }
 
     #[test]
+    fn open_url_host_validation_has_exact_acceptance_boundaries() {
+        let label_at_limit =
+            "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example/path";
+        let hostname_at_limit = "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/path";
+        for accepted in [
+            "http://localhost/path",
+            "https://example.test/path",
+            "https://api-01.example.test:8443/path",
+            "http://127.0.0.1:8080/path",
+            "https://[2001:db8::1]/path",
+            "https://xn--bcher-kva.example/path",
+            label_at_limit,
+            hostname_at_limit,
+        ] {
+            validate_open_url(accepted).unwrap_or_else(|error| {
+                panic!("expected {accepted:?} to be accepted, got {error:?}")
+            });
+        }
+
+        let label_too_long =
+            "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example/path";
+        let hostname_too_long = "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/path";
+        for rejected in [
+            "http://.",
+            "http://../",
+            "http://.example.test/",
+            "http://example..test/",
+            "http://example.test./",
+            "http://bad_host.example/",
+            "http://-example.test/",
+            "http://example-.test/",
+            "http://example.123_/path",
+            label_too_long,
+            hostname_too_long,
+            "http://[2001:db8:::1]/path",
+        ] {
+            assert!(
+                validate_open_url(rejected).is_err(),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn open_url_action_id_is_idempotent() {
         let validated = validate_open_url("https://example.test/matter/123?ticket=1")
             .expect("safe absolute URL");
@@ -645,9 +751,22 @@ mod tests {
         let scope = test_scope(MatterId(Uuid::new_v4()));
         let actor = test_actor();
 
-        let first =
-            open_url_action_draft(run_id, scope.clone(), &actor, "stable-action", &validated);
-        let retry = open_url_action_draft(run_id, scope, &actor, "stable-action", &validated);
+        let first = open_url_action_draft(
+            run_id,
+            scope.clone(),
+            &actor,
+            "stable-action",
+            "open_url",
+            &validated,
+        );
+        let retry = open_url_action_draft(
+            run_id,
+            scope,
+            &actor,
+            "stable-action",
+            "open_url",
+            &validated,
+        );
 
         assert_eq!(first.engine_event_id, retry.engine_event_id);
         assert_eq!(first.payload, retry.payload);

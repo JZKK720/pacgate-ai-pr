@@ -135,8 +135,9 @@ CREATE TABLE IF NOT EXISTS agent_run_events (
         ON DELETE CASCADE
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS agent_run_events_engine_event_unique
-    ON agent_run_events (run_id, engine_event_id)
+DROP INDEX IF EXISTS agent_run_events_engine_event_unique;
+CREATE UNIQUE INDEX agent_run_events_engine_event_unique
+    ON agent_run_events (run_id, event_source, engine_event_id)
     WHERE engine_event_id IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_agent_run_events_scope_replay

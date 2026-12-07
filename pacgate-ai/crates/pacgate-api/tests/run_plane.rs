@@ -345,6 +345,43 @@ async fn event_sequence_and_engine_event_are_unique() {
 
     assert!(engine_event_id_unique_per_run);
 
+    sqlx::query(
+        "INSERT INTO agent_run_events (
+            run_id,
+            tenant_id,
+            matter_id,
+            sequence,
+            type,
+            payload,
+            engine_event_id,
+            event_source,
+            redaction_class
+        ) VALUES (
+            $1, $2, $3, 2, 'CUSTOM', '{}'::jsonb,
+            'engine-event-1', 'client', 'safe'
+        )",
+    )
+    .bind(run_id)
+    .bind(tenant_id)
+    .bind(matter_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("engine event IDs must be unique within, not across, event sources");
+
+    let engine_event_index: String = sqlx::query_scalar(
+        "SELECT indexdef
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND indexname = 'agent_run_events_engine_event_unique'",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .expect("engine event index definition");
+    assert!(
+        engine_event_index.contains("(run_id, event_source, engine_event_id)"),
+        "engine event uniqueness must include event_source: {engine_event_index}"
+    );
+
     sqlx::query("SAVEPOINT mismatched_tenant")
         .execute(&mut *transaction)
         .await
@@ -1155,7 +1192,7 @@ async fn open_url_records_only_safe_origin_path_and_digest() {
         .expect("list open-url audit event");
     let event = events
         .iter()
-        .find(|event| event.engine_event_id.as_deref() == Some("open-action-1"))
+        .find(|event| event.engine_event_id.as_deref() == Some("client:action:open-action-1"))
         .expect("open-url event");
     assert_eq!(event.kind, "CUSTOM");
     assert_eq!(event.event_source, pacgate_api::RunEventSource::Client);
@@ -1300,7 +1337,9 @@ async fn open_url_action_id_is_idempotent() {
     let event_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
          FROM agent_run_events
-         WHERE run_id = $1 AND engine_event_id = $2",
+         WHERE run_id = $1
+           AND event_source = 'client'
+           AND payload ->> 'actionId' = $2",
     )
     .bind(run_id)
     .bind("same-open-url-action")
@@ -1308,6 +1347,274 @@ async fn open_url_action_id_is_idempotent() {
     .await
     .expect("count idempotent action rows");
     assert_eq!(event_count, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn open_url_action_type_boundary_is_strict() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-open-url-action-type",
+            "open-url-action-type-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let uri = format!("/api/runs/{run_id}/actions/open-url");
+
+    let omitted = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "actionId": "omitted-action-type",
+            "url": "https://example.test/omitted"
+        })),
+    )
+    .await;
+    assert_eq!(omitted.status(), StatusCode::CREATED);
+
+    let explicit = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "actionId": "explicit-action-type",
+            "actionType": "open_url",
+            "url": "https://example.test/explicit"
+        })),
+    )
+    .await;
+    assert_eq!(explicit.status(), StatusCode::CREATED);
+
+    let unsupported = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "actionId": "unsupported-action-type",
+            "actionType": "open_panel",
+            "url": "https://example.test/unsupported"
+        })),
+    )
+    .await;
+    assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+
+    let unknown_field = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "actionId": "unknown-field-action",
+            "actionType": "open_url",
+            "url": "https://example.test/unknown",
+            "model": "must-not-pass"
+        })),
+    )
+    .await;
+    assert_eq!(unknown_field.status(), StatusCode::BAD_REQUEST);
+
+    let events = fixture
+        .store
+        .list_events(run_id, &fixture.primary_scope(fixture.matter_a), 0)
+        .await
+        .expect("list action type boundary events");
+    let actions: Vec<_> = events
+        .iter()
+        .filter(|event| event.payload["name"] == "openui_action")
+        .collect();
+    assert_eq!(actions.len(), 2);
+    assert!(actions
+        .iter()
+        .all(|event| event.payload["actionType"] == "open_url"));
+    assert!(actions.iter().any(|event| {
+        event.payload["actionId"] == "omitted-action-type"
+            && event.payload["actionType"] == "open_url"
+    }));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn same_engine_event_id_is_scoped_by_event_source() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-source-scoped-event",
+            "source-scoped-event-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let engine_event_id = "shared-source-local-event";
+
+    let first_engine = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({ "stepName": "engine-source" }),
+            engine_event_id: Some(engine_event_id.to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("append engine-sourced event");
+    let engine_retry = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({ "stepName": "same-source-retry" }),
+            engine_event_id: Some(engine_event_id.to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("same-source retry keeps Task 5 idempotency");
+    assert_eq!(engine_retry.sequence, first_engine.sequence);
+    assert_eq!(engine_retry.payload, first_engine.payload);
+    fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STATE_SNAPSHOT".to_string(),
+            payload: serde_json::json!({ "stepName": "run-plane-source" }),
+            engine_event_id: Some(engine_event_id.to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::RunPlane,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("same ID in another source must append independently");
+
+    let matching: Vec<_> = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list source-scoped retries")
+        .into_iter()
+        .filter(|event| event.engine_event_id.as_deref() == Some(engine_event_id))
+        .collect();
+    assert_eq!(matching.len(), 2);
+    assert!(matching
+        .iter()
+        .any(|event| event.event_source == pacgate_api::RunEventSource::Engine));
+    assert!(matching
+        .iter()
+        .any(|event| event.event_source == pacgate_api::RunEventSource::RunPlane));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn client_terminal_like_action_id_does_not_suppress_run_finished() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-terminal-like-action",
+            "terminal-like-action-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let terminal_like_action_id = format!("run:{run_id}:terminal:completed");
+    let action = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/open-url"),
+        Some(serde_json::json!({
+            "actionId": terminal_like_action_id,
+            "url": "https://example.test/review-before-completion"
+        })),
+    )
+    .await;
+    assert_eq!(action.status(), StatusCode::CREATED);
+
+    isolate_claimable_run(&fixture, run_id).await;
+    let worker_id = "terminal-like-action-worker";
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let claimed = fixture
+        .store
+        .claim_next(worker_id, std::time::Duration::from_secs(30))
+        .await
+        .expect("claim terminal-like run")
+        .expect("terminal-like run available");
+    assert_eq!(claimed.run_id, run_id);
+    fixture
+        .store
+        .append_owned(
+            pacgate_api::RunEventDraft {
+                run_id,
+                scope: scope.clone(),
+                kind: "TEXT_MESSAGE_END".to_string(),
+                payload: serde_json::json!({
+                    "runId": run_id,
+                    "messageId": Uuid::new_v4()
+                }),
+                engine_event_id: Some(format!("{run_id}:final:text:end")),
+                operation_id: None,
+                event_source: pacgate_api::RunEventSource::Engine,
+                redaction_class: pacgate_api::RunEventRedaction::Safe,
+            },
+            worker_id,
+        )
+        .await
+        .expect("persist final text boundary");
+    fixture
+        .store
+        .finalize_owned(
+            run_id,
+            &scope,
+            worker_id,
+            pacgate_api::RunStatus::Completed,
+            None,
+            None,
+        )
+        .await
+        .expect("complete run after terminal-like client action");
+
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list completed run events");
+    assert!(
+        events.iter().any(|event| event.kind == "RUN_FINISHED"),
+        "terminal event must not be suppressed"
+    );
 
     cleanup_fixture(&fixture).await;
 }
@@ -1369,7 +1676,9 @@ async fn cross_matter_action_returns_not_found() {
     let event_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
          FROM agent_run_events
-         WHERE run_id = $1 AND engine_event_id = $2",
+         WHERE run_id = $1
+           AND event_source = 'client'
+           AND payload ->> 'actionId' = $2",
     )
     .bind(Uuid::parse_str(run_id).expect("run UUID"))
     .bind("scope-hidden-action")
@@ -1430,10 +1739,25 @@ async fn open_url_action_id_reused_for_other_target_returns_conflict() {
     assert!(!conflict_body.contains(first_url));
     assert!(!conflict_body.contains(second_url));
 
+    let action_type_conflict = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/open-url"),
+        Some(serde_json::json!({
+            "actionId": "conflicting-open-action",
+            "actionType": "open_panel",
+            "url": first_url
+        })),
+    )
+    .await;
+    assert_eq!(action_type_conflict.status(), StatusCode::CONFLICT);
+
     let stored: serde_json::Value = sqlx::query_scalar(
         "SELECT payload
          FROM agent_run_events
-         WHERE run_id = $1 AND engine_event_id = $2",
+         WHERE run_id = $1
+           AND event_source = 'client'
+           AND payload ->> 'actionId' = $2",
     )
     .bind(Uuid::parse_str(run_id).expect("run UUID"))
     .bind("conflicting-open-action")
@@ -1484,7 +1808,9 @@ async fn concurrent_open_url_action_retries_share_one_audit_reference() {
     let event_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
          FROM agent_run_events
-         WHERE run_id = $1 AND engine_event_id = $2",
+         WHERE run_id = $1
+           AND event_source = 'client'
+           AND payload ->> 'actionId' = $2",
     )
     .bind(Uuid::parse_str(run_id).expect("run UUID"))
     .bind("concurrent-same-open-action")
@@ -1545,7 +1871,9 @@ async fn postgres_concurrent_open_url_action_conflict_is_atomic() {
     let event_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
          FROM agent_run_events
-         WHERE run_id = $1 AND engine_event_id = $2",
+         WHERE run_id = $1
+           AND event_source = 'client'
+           AND payload ->> 'actionId' = $2",
     )
     .bind(run_id)
     .bind("atomic-conflict-action")
@@ -1583,11 +1911,7 @@ async fn run_surfaces_send_private_no_store_headers_on_success_and_errors() {
     for (method, uri, body) in [
         ("GET", format!("/api/runs/{run_id}"), None),
         ("GET", format!("/api/runs/{run_id}/events"), None),
-        (
-            "GET",
-            format!("/api/runs/{run_id}/actions/open-url"),
-            None,
-        ),
+        ("GET", format!("/api/runs/{run_id}/actions/open-url"), None),
         (
             "POST",
             format!("/api/runs/{run_id}/actions/open-url"),
@@ -1710,7 +2034,9 @@ async fn open_url_action_write_failure_returns_service_unavailable() {
     let event_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
          FROM agent_run_events
-         WHERE run_id = $1 AND engine_event_id = $2",
+         WHERE run_id = $1
+           AND event_source = 'client'
+           AND payload ->> 'actionId' = $2",
     )
     .bind(run_id)
     .bind("write-failure-action")

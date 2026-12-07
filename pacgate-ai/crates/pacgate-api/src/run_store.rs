@@ -756,7 +756,7 @@ impl RunStore {
         draft: RunEventDraft,
     ) -> Result<RunClientActionReceipt, RunStoreError> {
         validate_client_action_draft_base(&draft)?;
-        let action_id = draft
+        let engine_event_id = draft
             .engine_event_id
             .as_deref()
             .expect("client action draft was validated");
@@ -778,7 +778,8 @@ impl RunStore {
                AND r.principal_kind = $4
                AND r.principal_id = $5
                AND r.actor_user_id IS NOT DISTINCT FROM $6
-               AND e.engine_event_id = $7",
+               AND e.event_source = $7
+               AND e.engine_event_id = $8",
         )
         .bind(draft.run_id)
         .bind(draft.scope.tenant_id.0)
@@ -786,7 +787,8 @@ impl RunStore {
         .bind(&draft.scope.principal_kind)
         .bind(&draft.scope.principal_id)
         .bind(draft.scope.actor_user_id.as_ref().map(|id| id.0))
-        .bind(action_id)
+        .bind(draft.event_source.as_str())
+        .bind(engine_event_id)
         .fetch_optional(&mut *transaction)
         .await?
         .map(row_to_event)
@@ -1786,7 +1788,8 @@ async fn append_in_transaction(
                AND r.principal_kind = $4
                AND r.principal_id = $5
                AND r.actor_user_id IS NOT DISTINCT FROM $6
-               AND e.engine_event_id = $7"
+               AND e.event_source = $7
+               AND e.engine_event_id = $8"
         );
         if let Some(existing) = sqlx::query(&query)
             .bind(draft.run_id)
@@ -1795,6 +1798,7 @@ async fn append_in_transaction(
             .bind(&draft.scope.principal_kind)
             .bind(&draft.scope.principal_id)
             .bind(draft.scope.actor_user_id.as_ref().map(|id| id.0))
+            .bind(draft.event_source.as_str())
             .bind(engine_event_id)
             .fetch_optional(&mut **transaction)
             .await?
@@ -1876,11 +1880,36 @@ fn validate_event_batch(events: &[RunEventDraft]) -> Result<(), RunStoreError> {
 fn validate_client_action_draft_base(event: &RunEventDraft) -> Result<(), RunStoreError> {
     validate_scope(&event.scope)?;
     validate_safe_text("event kind", &event.kind, 128)?;
-    let action_id = event
+    if event.kind != "CUSTOM"
+        || event.event_source != RunEventSource::Client
+        || event.redaction_class != RunEventRedaction::Safe
+    {
+        return Err(RunStoreError::InvalidInput(
+            "client action metadata is invalid".into(),
+        ));
+    }
+    let payload = event.payload.as_object().ok_or_else(|| {
+        RunStoreError::InvalidInput("client action payload must be an object".into())
+    })?;
+    let action_id = payload
+        .get("actionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RunStoreError::InvalidInput("actionId must be a string".into()))?;
+    validate_safe_text(
+        "actionId",
+        action_id,
+        512usize.saturating_sub(crate::run_events::CLIENT_ACTION_ENGINE_EVENT_PREFIX.len()),
+    )?;
+    let engine_event_id = event
         .engine_event_id
         .as_deref()
         .ok_or_else(|| RunStoreError::InvalidInput("actionId is required".into()))?;
-    validate_safe_text("actionId", action_id, 512)?;
+    if engine_event_id != crate::run_events::client_action_engine_event_id(action_id) {
+        return Err(RunStoreError::InvalidInput(
+            "client action event identity is outside its reserved namespace".into(),
+        ));
+    }
+    validate_safe_text("engine_event_id", engine_event_id, 512)?;
     if event.operation_id.is_some() {
         return Err(RunStoreError::InvalidInput(
             "client actions cannot provide an audit reference".into(),
@@ -1929,7 +1958,8 @@ fn validate_open_url_action_draft(event: &RunEventDraft) -> Result<(), RunStoreE
         ));
     }
     let action_id = required_string("actionId")?;
-    if Some(action_id) != event.engine_event_id.as_deref() {
+    let namespaced_action_id = crate::run_events::client_action_engine_event_id(action_id);
+    if event.engine_event_id.as_deref() != Some(namespaced_action_id.as_str()) {
         return Err(RunStoreError::InvalidInput(
             "actionId must match the client event identity".into(),
         ));
@@ -1970,6 +2000,7 @@ fn validate_open_url_action_draft(event: &RunEventDraft) -> Result<(), RunStoreE
 fn client_action_events_match(existing: &StoredRunEvent, draft: &RunEventDraft) -> bool {
     existing.kind == draft.kind
         && existing.payload == draft.payload
+        && existing.engine_event_id == draft.engine_event_id
         && existing.event_source == draft.event_source
         && existing.redaction_class == draft.redaction_class
 }

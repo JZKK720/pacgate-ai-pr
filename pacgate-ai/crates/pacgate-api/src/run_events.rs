@@ -17,6 +17,8 @@ use crate::{
     runs::ValidatedOpenUrl,
 };
 
+pub(crate) const CLIENT_ACTION_ENGINE_EVENT_PREFIX: &str = "client:action:";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunEventDraft {
     pub run_id: Uuid,
@@ -172,6 +174,7 @@ pub(crate) fn open_url_action_draft(
     scope: RunScope,
     actor: &RunActor,
     action_id: &str,
+    action_type: &str,
     validated: &ValidatedOpenUrl,
 ) -> StoreRunEventDraft {
     StoreRunEventDraft {
@@ -182,16 +185,20 @@ pub(crate) fn open_url_action_draft(
             "name": "openui_action",
             "actionId": action_id,
             "actor": actor.subject,
-            "actionType": "open_url",
+            "actionType": action_type,
             "origin": validated.origin,
             "path": validated.path,
             "urlDigest": validated.url_digest,
         }),
-        engine_event_id: Some(action_id.to_string()),
+        engine_event_id: Some(client_action_engine_event_id(action_id)),
         operation_id: None,
         event_source: RunEventSource::Client,
         redaction_class: RunEventRedaction::Safe,
     }
+}
+
+pub(crate) fn client_action_engine_event_id(action_id: &str) -> String {
+    format!("{CLIENT_ACTION_ENGINE_EVENT_PREFIX}{action_id}")
 }
 
 #[derive(Clone)]
