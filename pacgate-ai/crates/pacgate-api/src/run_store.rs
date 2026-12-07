@@ -1,0 +1,1201 @@
+use std::time::Duration;
+
+use pacgate_core::{MatterId, TenantId, UserId};
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::run_types::{
+    transition_run_status, CancelRun, ContinueRun, CreateRun, CreateRunArtifact,
+    RunArtifactReference, RunEventDraft, RunEventRedaction, RunEventSource, RunRecord, RunScope,
+    RunStatus, RunTransitionError, StoredRunEvent,
+};
+
+const RUN_COLUMNS: &str = "
+    id, tenant_id, matter_id, principal_kind, principal_id, actor_user_id,
+    thread_id, parent_run_id, client_run_key, engine, engine_run_id,
+    engine_checkpoint_id, authority_source, status, engine_status, model_id,
+    input_event_id, input_payload, dispatch_context, lease_owner,
+    lease_expires_at, last_event_sequence, error_code, error_message,
+    created_at, started_at, finished_at, updated_at
+";
+
+const EVENT_COLUMNS: &str = "
+    run_id, tenant_id, matter_id, sequence, type, payload, created_at,
+    engine_event_id, operation_id, event_source, redaction_class
+";
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunStoreError {
+    #[error("run not found")]
+    NotFound,
+    #[error("client run key conflicts with an existing run")]
+    ClientRunKeyConflict,
+    #[error("invalid run input: {0}")]
+    InvalidInput(String),
+    #[error("run state transition failed: {0}")]
+    Transition(#[from] RunTransitionError),
+    #[error("run lease is no longer owned by this worker")]
+    LeaseLost,
+    #[error("invalid stored run data: {0}")]
+    InvalidData(String),
+    #[error("run store database error: {0}")]
+    Database(#[from] sqlx::Error),
+}
+
+impl RunStoreError {
+    pub const fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound)
+    }
+
+    pub const fn is_conflict(&self) -> bool {
+        matches!(self, Self::ClientRunKeyConflict)
+    }
+}
+
+#[derive(Clone)]
+pub struct RunStore {
+    pool: PgPool,
+}
+
+impl RunStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub async fn create_or_recover(&self, input: CreateRun) -> Result<RunRecord, RunStoreError> {
+        validate_safe_text("thread_id", &input.thread_id, 512)?;
+        validate_safe_text("client_run_key", &input.client_run_key, 512)?;
+        validate_safe_text("engine", &input.engine, 64)?;
+        validate_actor(&input.actor)?;
+
+        let mut transaction = self.pool.begin().await?;
+        lock_client_run_key(&mut transaction, &input.client_run_key).await?;
+
+        if let Some(existing) =
+            find_run_by_client_key(&mut transaction, &input.client_run_key).await?
+        {
+            if same_client_scope(&existing, &input.scope, input.actor.principal_id.as_str()) {
+                transaction.commit().await?;
+                return Ok(existing);
+            }
+            return Err(RunStoreError::ClientRunKeyConflict);
+        }
+
+        let run_id = Uuid::new_v4();
+        let authority_source = authority_for_engine(&input.engine);
+        let dispatch_context = serde_json::json!({
+            "tenantId": input.scope.tenant_id.as_str(),
+            "matterId": input.scope.matter_id.as_str(),
+            "principalId": input.actor.principal_id,
+            "forwardedProps": input.forwarded_props,
+        });
+        let actor_user_id = input.actor.actor_user_id.as_ref().map(|id| id.0);
+
+        sqlx::query(
+            "INSERT INTO agent_runs (
+                id, tenant_id, matter_id, principal_kind, principal_id,
+                actor_user_id, thread_id, client_run_key, engine,
+                authority_source, status, model_id, input_event_id,
+                input_payload, dispatch_context
+             ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, 'queued', $11, $12,
+                $13, $14
+             )",
+        )
+        .bind(run_id)
+        .bind(input.scope.tenant_id.0)
+        .bind(input.scope.matter_id.0)
+        .bind(&input.actor.principal_kind)
+        .bind(&input.actor.principal_id)
+        .bind(actor_user_id)
+        .bind(&input.thread_id)
+        .bind(&input.client_run_key)
+        .bind(&input.engine)
+        .bind(authority_source)
+        .bind(&input.model_id)
+        .bind(&input.client_run_key)
+        .bind(&input.input)
+        .bind(dispatch_context)
+        .execute(&mut *transaction)
+        .await?;
+
+        append_in_transaction(
+            &mut transaction,
+            audit_event(
+                run_id,
+                "create",
+                &input.actor.subject,
+                &input.actor.role,
+                None,
+                None,
+            ),
+        )
+        .await?;
+
+        let record = fetch_run_by_id(&mut transaction, run_id).await?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn continue_run(&self, input: ContinueRun) -> Result<RunRecord, RunStoreError> {
+        validate_safe_text("thread_id", &input.thread_id, 512)?;
+        validate_safe_text("action_id", &input.action_id, 512)?;
+        validate_safe_text("client_run_key", &input.client_run_key, 512)?;
+        validate_actor(&input.actor)?;
+
+        let mut transaction = self.pool.begin().await?;
+        let parent =
+            fetch_scoped_run_for_update(&mut transaction, input.parent_run_id, &input.scope)
+                .await?;
+
+        lock_client_run_key(&mut transaction, &input.client_run_key).await?;
+        if let Some(existing) =
+            find_run_by_client_key(&mut transaction, &input.client_run_key).await?
+        {
+            if same_client_scope(&existing, &input.scope, input.actor.principal_id.as_str()) {
+                transaction.commit().await?;
+                return Ok(existing);
+            }
+            return Err(RunStoreError::ClientRunKeyConflict);
+        }
+
+        let run_id = Uuid::new_v4();
+        let actor_user_id = input.actor.actor_user_id.as_ref().map(|id| id.0);
+        let input_payload = serde_json::json!({
+            "actionId": input.action_id,
+            "actionPayload": input.action_payload,
+        });
+        let dispatch_context = serde_json::json!({
+            "tenantId": input.scope.tenant_id.as_str(),
+            "matterId": input.scope.matter_id.as_str(),
+            "principalId": input.actor.principal_id,
+            "parentRunId": parent.run_id,
+        });
+
+        sqlx::query(
+            "INSERT INTO agent_runs (
+                id, tenant_id, matter_id, principal_kind, principal_id,
+                actor_user_id, thread_id, parent_run_id, client_run_key,
+                engine, authority_source, status, model_id, input_event_id,
+                input_payload, dispatch_context
+             ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11, 'queued', $12, $13,
+                $14, $15
+             )",
+        )
+        .bind(run_id)
+        .bind(input.scope.tenant_id.0)
+        .bind(input.scope.matter_id.0)
+        .bind(&input.actor.principal_kind)
+        .bind(&input.actor.principal_id)
+        .bind(actor_user_id)
+        .bind(&input.thread_id)
+        .bind(parent.run_id)
+        .bind(&input.client_run_key)
+        .bind(&parent.engine)
+        .bind(&parent.authority_source)
+        .bind(&parent.model_id)
+        .bind(&input.client_run_key)
+        .bind(input_payload)
+        .bind(dispatch_context)
+        .execute(&mut *transaction)
+        .await?;
+
+        append_in_transaction(
+            &mut transaction,
+            audit_event(
+                run_id,
+                "continue",
+                &input.actor.subject,
+                &input.actor.role,
+                Some(parent.run_id),
+                Some(&input.action_id),
+            ),
+        )
+        .await?;
+
+        let record = fetch_run_by_id(&mut transaction, run_id).await?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn get_scoped(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+    ) -> Result<RunRecord, RunStoreError> {
+        let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1 AND tenant_id = $2 AND matter_id = $3");
+        sqlx::query(&query)
+            .bind(run_id)
+            .bind(scope.tenant_id.0)
+            .bind(scope.matter_id.0)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row_to_run)
+            .transpose()?
+            .ok_or(RunStoreError::NotFound)
+    }
+
+    /// Locate a run within a tenant without returning any cross-tenant row.
+    ///
+    /// Handlers use this only to learn the immutable matter ID before applying a
+    /// `MatterPrincipal` check, then repeat the operation through a
+    /// matter-scoped method. Storage itself accepts no Axum principal type.
+    pub async fn get_tenant_scoped(
+        &self,
+        run_id: Uuid,
+        tenant_id: &TenantId,
+    ) -> Result<RunRecord, RunStoreError> {
+        let query =
+            format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1 AND tenant_id = $2");
+        sqlx::query(&query)
+            .bind(run_id)
+            .bind(tenant_id.0)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row_to_run)
+            .transpose()?
+            .ok_or(RunStoreError::NotFound)
+    }
+
+    pub async fn get(&self, run_id: Uuid) -> Result<RunRecord, RunStoreError> {
+        let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1");
+        sqlx::query(&query)
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row_to_run)
+            .transpose()?
+            .ok_or(RunStoreError::NotFound)
+    }
+
+    pub async fn list_events(
+        &self,
+        run_id: Uuid,
+        after_sequence: i64,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        if after_sequence < 0 {
+            return Err(RunStoreError::InvalidInput(
+                "after_sequence must not be negative".into(),
+            ));
+        }
+        let query = format!(
+            "SELECT {EVENT_COLUMNS}
+             FROM agent_run_events
+             WHERE run_id = $1
+               AND sequence > $2
+               AND redaction_class <> 'internal'
+             ORDER BY sequence"
+        );
+        let rows = sqlx::query(&query)
+            .bind(run_id)
+            .bind(after_sequence)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(row_to_event).collect()
+    }
+
+    pub async fn list_events_scoped(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+        after_sequence: i64,
+    ) -> Result<Vec<StoredRunEvent>, RunStoreError> {
+        if after_sequence < 0 {
+            return Err(RunStoreError::InvalidInput(
+                "after_sequence must not be negative".into(),
+            ));
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM agent_runs
+                WHERE id = $1 AND tenant_id = $2 AND matter_id = $3
+            )",
+        )
+        .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .fetch_one(&self.pool)
+        .await?;
+        if !exists {
+            return Err(RunStoreError::NotFound);
+        }
+
+        let query = format!(
+            "SELECT {EVENT_COLUMNS}
+             FROM agent_run_events
+             WHERE run_id = $1
+               AND tenant_id = $2
+               AND matter_id = $3
+               AND sequence > $4
+               AND redaction_class <> 'internal'
+             ORDER BY sequence"
+        );
+        let rows = sqlx::query(&query)
+            .bind(run_id)
+            .bind(scope.tenant_id.0)
+            .bind(scope.matter_id.0)
+            .bind(after_sequence)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(row_to_event).collect()
+    }
+
+    pub async fn append(&self, event: RunEventDraft) -> Result<StoredRunEvent, RunStoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let stored = append_in_transaction(&mut transaction, event).await?;
+        transaction.commit().await?;
+        Ok(stored)
+    }
+
+    pub async fn request_cancel(&self, input: CancelRun) -> Result<RunRecord, RunStoreError> {
+        validate_actor(&input.actor)?;
+        let mut transaction = self.pool.begin().await?;
+        let current =
+            fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
+
+        if !current.status.is_terminal() && current.status != RunStatus::Cancelling {
+            let target = if current.status == RunStatus::Running {
+                RunStatus::Cancelling
+            } else {
+                RunStatus::Cancelled
+            };
+            transition_status_in_transaction(&mut transaction, &current, target, None, None)
+                .await?;
+        }
+
+        append_in_transaction(
+            &mut transaction,
+            audit_event(
+                input.run_id,
+                "cancel",
+                &input.actor.subject,
+                &input.actor.role,
+                None,
+                None,
+            ),
+        )
+        .await?;
+
+        let record = fetch_run_by_id(&mut transaction, input.run_id).await?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn transition_status(
+        &self,
+        run_id: Uuid,
+        to: RunStatus,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<RunRecord, RunStoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let current = fetch_run_for_update(&mut transaction, run_id).await?;
+        if current.status == to {
+            transaction.commit().await?;
+            return Ok(current);
+        }
+        transition_status_in_transaction(&mut transaction, &current, to, error_code, error_message)
+            .await?;
+        let record = fetch_run_by_id(&mut transaction, run_id).await?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn transition_status_owned(
+        &self,
+        run_id: Uuid,
+        lease_owner: &str,
+        to: RunStatus,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<RunRecord, RunStoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let current = fetch_run_for_update(&mut transaction, run_id).await?;
+        if current.lease_owner.as_deref() != Some(lease_owner) {
+            return Err(RunStoreError::LeaseLost);
+        }
+        if current.status == to {
+            transaction.commit().await?;
+            return Ok(current);
+        }
+        transition_status_in_transaction(&mut transaction, &current, to, error_code, error_message)
+            .await?;
+        let record = fetch_run_by_id(&mut transaction, run_id).await?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn claim_next(
+        &self,
+        worker_id: &str,
+        lease_ttl: Duration,
+    ) -> Result<Option<RunRecord>, RunStoreError> {
+        validate_safe_text("worker_id", worker_id, 256)?;
+        let lease_seconds = duration_seconds(lease_ttl)?;
+        let mut transaction = self.pool.begin().await?;
+        let query = format!(
+            "SELECT {RUN_COLUMNS}
+             FROM agent_runs
+             WHERE status = 'queued'
+                OR (
+                    status IN ('running', 'cancelling')
+                    AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+                )
+             ORDER BY created_at, id
+             FOR UPDATE SKIP LOCKED
+             LIMIT 1"
+        );
+        let Some(row) = sqlx::query(&query)
+            .fetch_optional(&mut *transaction)
+            .await?
+        else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+        let current = row_to_run(row)?;
+        let next_status = if current.status == RunStatus::Queued {
+            RunStatus::Running
+        } else {
+            current.status
+        };
+        if current.status != next_status {
+            transition_run_status(current.status, next_status)?;
+        }
+
+        sqlx::query(
+            "UPDATE agent_runs
+             SET status = $2,
+                 lease_owner = $3,
+                 lease_expires_at = NOW() + ($4 * INTERVAL '1 second'),
+                 started_at = COALESCE(started_at, NOW()),
+                 updated_at = NOW()
+             WHERE id = $1",
+        )
+        .bind(current.run_id)
+        .bind(next_status.as_str())
+        .bind(worker_id)
+        .bind(lease_seconds)
+        .execute(&mut *transaction)
+        .await?;
+
+        let record = fetch_run_by_id(&mut transaction, current.run_id).await?;
+        transaction.commit().await?;
+        Ok(Some(record))
+    }
+
+    pub async fn heartbeat(
+        &self,
+        run_id: Uuid,
+        worker_id: &str,
+        lease_ttl: Duration,
+    ) -> Result<bool, RunStoreError> {
+        let lease_seconds = duration_seconds(lease_ttl)?;
+        let mut transaction = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE agent_runs
+             SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
+                 updated_at = NOW()
+             WHERE id = $1
+               AND lease_owner = $2
+               AND status IN ('running', 'cancelling')",
+        )
+        .bind(run_id)
+        .bind(worker_id)
+        .bind(lease_seconds)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn release_lease(
+        &self,
+        run_id: Uuid,
+        worker_id: &str,
+    ) -> Result<bool, RunStoreError> {
+        let mut transaction = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE agent_runs
+             SET lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = NOW()
+             WHERE id = $1 AND lease_owner = $2",
+        )
+        .bind(run_id)
+        .bind(worker_id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn stop_requested(&self, run_id: Uuid) -> Result<bool, RunStoreError> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM agent_runs WHERE id = $1")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(status) = status else {
+            return Err(RunStoreError::NotFound);
+        };
+        Ok(RunStatus::parse(&status)?.is_cancellation_requested())
+    }
+
+    pub async fn committed_operation_result(
+        &self,
+        run_id: Uuid,
+        operation_id: &str,
+    ) -> Result<Option<Value>, RunStoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT payload
+             FROM agent_run_events
+             WHERE run_id = $1
+               AND operation_id = $2
+               AND type = 'TOOL_CALL_END'
+               AND redaction_class <> 'internal'
+             ORDER BY sequence DESC
+             LIMIT 1",
+        )
+        .bind(run_id)
+        .bind(operation_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn record_artifact(
+        &self,
+        input: CreateRunArtifact,
+    ) -> Result<RunArtifactReference, RunStoreError> {
+        if input.document_id.is_none() && input.artifact_uri.is_none() {
+            return Err(RunStoreError::InvalidInput(
+                "an artifact reference requires document_id or artifact_uri".into(),
+            ));
+        }
+        validate_safe_text("purpose", &input.purpose, 128)?;
+        validate_safe_text("state", &input.state, 128)?;
+        if let Some(source_ref_id) = &input.source_ref_id {
+            validate_safe_text("source_ref_id", source_ref_id, 512)?;
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
+
+        let inserted = if input.source_ref_id.is_some() {
+            sqlx::query(
+                "INSERT INTO agent_run_artifacts (
+                    run_id, tenant_id, matter_id, source_ref_id, document_id,
+                    artifact_uri, purpose, state, lineage
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (run_id, source_ref_id)
+                 WHERE source_ref_id IS NOT NULL
+                 DO NOTHING
+                 RETURNING run_id, tenant_id, matter_id, source_ref_id,
+                           document_id, artifact_uri, purpose, state, lineage",
+            )
+            .bind(input.run_id)
+            .bind(input.scope.tenant_id.0)
+            .bind(input.scope.matter_id.0)
+            .bind(&input.source_ref_id)
+            .bind(input.document_id)
+            .bind(&input.artifact_uri)
+            .bind(&input.purpose)
+            .bind(&input.state)
+            .bind(&input.lineage)
+            .fetch_optional(&mut *transaction)
+            .await?
+        } else {
+            Some(
+                sqlx::query(
+                    "INSERT INTO agent_run_artifacts (
+                        run_id, tenant_id, matter_id, source_ref_id, document_id,
+                        artifact_uri, purpose, state, lineage
+                     ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)
+                     RETURNING run_id, tenant_id, matter_id, source_ref_id,
+                               document_id, artifact_uri, purpose, state, lineage",
+                )
+                .bind(input.run_id)
+                .bind(input.scope.tenant_id.0)
+                .bind(input.scope.matter_id.0)
+                .bind(input.document_id)
+                .bind(&input.artifact_uri)
+                .bind(&input.purpose)
+                .bind(&input.state)
+                .bind(&input.lineage)
+                .fetch_one(&mut *transaction)
+                .await?,
+            )
+        };
+
+        let row = if let Some(row) = inserted {
+            row
+        } else {
+            sqlx::query(
+                "SELECT run_id, tenant_id, matter_id, source_ref_id,
+                        document_id, artifact_uri, purpose, state, lineage
+                 FROM agent_run_artifacts
+                 WHERE run_id = $1 AND source_ref_id = $2
+                 LIMIT 1",
+            )
+            .bind(input.run_id)
+            .bind(&input.source_ref_id)
+            .fetch_one(&mut *transaction)
+            .await?
+        };
+        let artifact = row_to_artifact(row)?;
+        transaction.commit().await?;
+        Ok(artifact)
+    }
+}
+
+async fn lock_client_run_key(
+    transaction: &mut Transaction<'_, Postgres>,
+    client_run_key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(client_run_key)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+async fn find_run_by_client_key(
+    transaction: &mut Transaction<'_, Postgres>,
+    client_run_key: &str,
+) -> Result<Option<RunRecord>, RunStoreError> {
+    let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE client_run_key = $1 LIMIT 2");
+    let rows = sqlx::query(&query)
+        .bind(client_run_key)
+        .fetch_all(&mut **transaction)
+        .await?;
+    if rows.len() > 1 {
+        return Err(RunStoreError::InvalidData(
+            "client_run_key was assigned to multiple run scopes".into(),
+        ));
+    }
+    rows.into_iter().next().map(row_to_run).transpose()
+}
+
+fn same_client_scope(run: &RunRecord, scope: &RunScope, principal_id: &str) -> bool {
+    run.tenant_id == scope.tenant_id
+        && run.matter_id == scope.matter_id
+        && run.principal_id == principal_id
+}
+
+async fn fetch_run_for_update(
+    transaction: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+) -> Result<RunRecord, RunStoreError> {
+    let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1 FOR UPDATE");
+    sqlx::query(&query)
+        .bind(run_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .map(row_to_run)
+        .transpose()?
+        .ok_or(RunStoreError::NotFound)
+}
+
+async fn fetch_scoped_run_for_update(
+    transaction: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+    scope: &RunScope,
+) -> Result<RunRecord, RunStoreError> {
+    let query = format!(
+        "SELECT {RUN_COLUMNS}
+         FROM agent_runs
+         WHERE id = $1 AND tenant_id = $2 AND matter_id = $3
+         FOR UPDATE"
+    );
+    sqlx::query(&query)
+        .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .map(row_to_run)
+        .transpose()?
+        .ok_or(RunStoreError::NotFound)
+}
+
+async fn fetch_run_by_id(
+    transaction: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+) -> Result<RunRecord, RunStoreError> {
+    let query = format!("SELECT {RUN_COLUMNS} FROM agent_runs WHERE id = $1");
+    sqlx::query(&query)
+        .bind(run_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .map(row_to_run)
+        .transpose()?
+        .ok_or(RunStoreError::NotFound)
+}
+
+async fn transition_status_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    current: &RunRecord,
+    to: RunStatus,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+) -> Result<(), RunStoreError> {
+    transition_run_status(current.status, to)?;
+    let safe_error_message = error_message.map(sanitize_operator_message).transpose()?;
+    if error_message.is_some() && safe_error_message.is_none() {
+        return Err(RunStoreError::InvalidInput(
+            "error_message must contain operator-safe text".into(),
+        ));
+    }
+    if let Some(code) = error_code {
+        validate_safe_text("error_code", code, 128)?;
+    }
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET status = $2,
+             error_code = $3,
+             error_message = $4,
+             started_at = CASE
+                 WHEN $2 = 'running' THEN COALESCE(started_at, NOW())
+                 ELSE started_at
+             END,
+             finished_at = CASE
+                 WHEN $2 IN ('completed', 'failed', 'cancelled', 'interrupted_unknown')
+                 THEN NOW()
+                 ELSE finished_at
+             END,
+             updated_at = NOW()
+         WHERE id = $1
+           AND status = $5",
+    )
+    .bind(current.run_id)
+    .bind(to.as_str())
+    .bind(error_code)
+    .bind(safe_error_message.as_deref())
+    .bind(current.status.as_str())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+async fn append_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    draft: RunEventDraft,
+) -> Result<StoredRunEvent, RunStoreError> {
+    validate_safe_text("event kind", &draft.kind, 128)?;
+    if let Some(engine_event_id) = &draft.engine_event_id {
+        validate_safe_text("engine_event_id", engine_event_id, 512)?;
+    }
+    if let Some(operation_id) = &draft.operation_id {
+        validate_safe_text("operation_id", operation_id, 512)?;
+    }
+
+    let run = fetch_run_for_update(transaction, draft.run_id).await?;
+
+    if let Some(engine_event_id) = draft.engine_event_id.as_deref() {
+        let query = format!(
+            "SELECT {EVENT_COLUMNS}
+             FROM agent_run_events
+             WHERE run_id = $1 AND engine_event_id = $2"
+        );
+        if let Some(existing) = sqlx::query(&query)
+            .bind(draft.run_id)
+            .bind(engine_event_id)
+            .fetch_optional(&mut **transaction)
+            .await?
+        {
+            return row_to_event(existing);
+        }
+    }
+
+    let next_sequence = run
+        .last_event_sequence
+        .checked_add(1)
+        .ok_or_else(|| RunStoreError::InvalidData("event sequence overflow".into()))?;
+    let advanced = sqlx::query(
+        "UPDATE agent_runs
+         SET last_event_sequence = last_event_sequence + 1,
+             updated_at = NOW()
+         WHERE id = $1 AND last_event_sequence = $2",
+    )
+    .bind(draft.run_id)
+    .bind(run.last_event_sequence)
+    .execute(&mut **transaction)
+    .await?;
+    if advanced.rows_affected() != 1 {
+        return Err(RunStoreError::InvalidData(
+            "run event sequence changed while locked".into(),
+        ));
+    }
+
+    let insert_sql = if draft.engine_event_id.is_some() {
+        format!(
+            "INSERT INTO agent_run_events (
+                run_id, tenant_id, matter_id, sequence, type, payload,
+                engine_event_id, operation_id, event_source, redaction_class
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (run_id, engine_event_id)
+             WHERE engine_event_id IS NOT NULL
+             DO NOTHING
+             RETURNING {EVENT_COLUMNS}"
+        )
+    } else {
+        format!(
+            "INSERT INTO agent_run_events (
+                run_id, tenant_id, matter_id, sequence, type, payload,
+                engine_event_id, operation_id, event_source, redaction_class
+             ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $8, $9, $10)
+             RETURNING {EVENT_COLUMNS}"
+        )
+    };
+
+    let inserted = sqlx::query(&insert_sql)
+        .bind(draft.run_id)
+        .bind(run.tenant_id.0)
+        .bind(run.matter_id.0)
+        .bind(next_sequence)
+        .bind(&draft.kind)
+        .bind(&draft.payload)
+        .bind(&draft.engine_event_id)
+        .bind(&draft.operation_id)
+        .bind(draft.event_source.as_str())
+        .bind(draft.redaction_class.as_str())
+        .fetch_optional(&mut **transaction)
+        .await?;
+
+    if let Some(row) = inserted {
+        return row_to_event(row);
+    }
+
+    let Some(engine_event_id) = draft.engine_event_id.as_deref() else {
+        return Err(RunStoreError::InvalidData(
+            "event insertion conflicted without an engine event ID".into(),
+        ));
+    };
+    let query = format!(
+        "SELECT {EVENT_COLUMNS}
+         FROM agent_run_events
+         WHERE run_id = $1 AND engine_event_id = $2"
+    );
+    sqlx::query(&query)
+        .bind(draft.run_id)
+        .bind(engine_event_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .map(row_to_event)
+        .transpose()?
+        .ok_or_else(|| {
+            RunStoreError::InvalidData("event conflict did not expose a stored event".into())
+        })
+}
+
+fn audit_event(
+    run_id: Uuid,
+    action: &str,
+    actor_subject: &str,
+    actor_role: &str,
+    parent_run_id: Option<Uuid>,
+    action_id: Option<&str>,
+) -> RunEventDraft {
+    let mut value = serde_json::json!({
+        "action": action,
+        "actorSubject": actor_subject,
+        "actorRole": actor_role,
+        "runId": run_id,
+    });
+    if let Some(parent_run_id) = parent_run_id {
+        value["parentRunId"] = serde_json::json!(parent_run_id);
+    }
+    if let Some(action_id) = action_id {
+        value["actionId"] = serde_json::json!(action_id);
+    }
+
+    RunEventDraft {
+        run_id,
+        kind: "CUSTOM".to_string(),
+        payload: serde_json::json!({
+            "name": "audit_ref",
+            "value": value,
+        }),
+        engine_event_id: Some(format!("run:{run_id}:audit:{action}")),
+        operation_id: None,
+        event_source: RunEventSource::RunPlane,
+        redaction_class: RunEventRedaction::Safe,
+    }
+}
+
+fn row_to_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, RunStoreError> {
+    let status: String = row
+        .try_get("status")
+        .map_err(|e| RunStoreError::InvalidData(e.to_string()))?;
+    Ok(RunRecord {
+        run_id: row
+            .try_get::<Uuid, _>("id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        tenant_id: TenantId(
+            row.try_get("tenant_id")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        ),
+        matter_id: MatterId(
+            row.try_get("matter_id")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        ),
+        principal_kind: row
+            .try_get("principal_kind")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        principal_id: row
+            .try_get("principal_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        actor_user_id: row
+            .try_get::<Option<Uuid>, _>("actor_user_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?
+            .map(UserId),
+        thread_id: row
+            .try_get("thread_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        parent_run_id: row
+            .try_get("parent_run_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        client_run_key: row
+            .try_get("client_run_key")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        engine: row
+            .try_get("engine")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        engine_run_id: row
+            .try_get("engine_run_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        engine_checkpoint_id: row
+            .try_get("engine_checkpoint_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        authority_source: row
+            .try_get("authority_source")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        status: RunStatus::parse(&status)?,
+        engine_status: row
+            .try_get("engine_status")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        model_id: row
+            .try_get("model_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        input_event_id: row
+            .try_get("input_event_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        input_payload: row
+            .try_get("input_payload")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        dispatch_context: row
+            .try_get("dispatch_context")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        lease_owner: row
+            .try_get("lease_owner")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        lease_expires_at: row
+            .try_get("lease_expires_at")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        last_event_sequence: row
+            .try_get("last_event_sequence")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        error_code: row
+            .try_get("error_code")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        error_message: row
+            .try_get("error_message")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        started_at: row
+            .try_get("started_at")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        finished_at: row
+            .try_get("finished_at")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+    })
+}
+
+fn row_to_event(row: sqlx::postgres::PgRow) -> Result<StoredRunEvent, RunStoreError> {
+    let event_source: String = row
+        .try_get("event_source")
+        .map_err(|e| RunStoreError::InvalidData(e.to_string()))?;
+    let redaction_class: String = row
+        .try_get("redaction_class")
+        .map_err(|e| RunStoreError::InvalidData(e.to_string()))?;
+    Ok(StoredRunEvent {
+        run_id: row
+            .try_get("run_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        tenant_id: TenantId(
+            row.try_get("tenant_id")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        ),
+        matter_id: MatterId(
+            row.try_get("matter_id")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        ),
+        sequence: row
+            .try_get("sequence")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        kind: row
+            .try_get("type")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        payload: row
+            .try_get("payload")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        engine_event_id: row
+            .try_get("engine_event_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        operation_id: row
+            .try_get("operation_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        event_source: match event_source.as_str() {
+            "engine" => RunEventSource::Engine,
+            "run_plane" => RunEventSource::RunPlane,
+            "client" => RunEventSource::Client,
+            other => {
+                return Err(RunStoreError::InvalidData(format!(
+                    "unknown event source: {other}"
+                )))
+            }
+        },
+        redaction_class: match redaction_class.as_str() {
+            "safe" => RunEventRedaction::Safe,
+            "sanitized" => RunEventRedaction::Sanitized,
+            "internal" => RunEventRedaction::Internal,
+            other => {
+                return Err(RunStoreError::InvalidData(format!(
+                    "unknown redaction class: {other}"
+                )))
+            }
+        },
+    })
+}
+
+fn row_to_artifact(row: sqlx::postgres::PgRow) -> Result<RunArtifactReference, RunStoreError> {
+    Ok(RunArtifactReference {
+        run_id: row
+            .try_get("run_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        tenant_id: TenantId(
+            row.try_get("tenant_id")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        ),
+        matter_id: MatterId(
+            row.try_get("matter_id")
+                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        ),
+        source_ref_id: row
+            .try_get("source_ref_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        document_id: row
+            .try_get("document_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        artifact_uri: row
+            .try_get("artifact_uri")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        purpose: row
+            .try_get("purpose")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        state: row
+            .try_get("state")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        lineage: row
+            .try_get("lineage")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+    })
+}
+
+fn authority_for_engine(engine: &str) -> &str {
+    match engine.trim().to_ascii_lowercase().as_str() {
+        "deerflow" => "deerflow",
+        "qm" => "qm",
+        _ => "pacgate",
+    }
+}
+
+fn validate_actor(actor: &crate::run_types::RunActor) -> Result<(), RunStoreError> {
+    validate_safe_text("principal_id", &actor.principal_id, 512)?;
+    validate_safe_text("principal_kind", &actor.principal_kind, 64)?;
+    validate_safe_text("actor_subject", &actor.subject, 512)?;
+    validate_safe_text("actor_role", &actor.role, 128)?;
+    Ok(())
+}
+
+fn validate_safe_text(label: &str, value: &str, max_bytes: usize) -> Result<(), RunStoreError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(RunStoreError::InvalidInput(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if value.len() > max_bytes {
+        return Err(RunStoreError::InvalidInput(format!("{label} is too long")));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(RunStoreError::InvalidInput(format!(
+            "{label} contains control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_operator_message(message: &str) -> Result<String, RunStoreError> {
+    let sanitized = message
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(1024)
+        .collect::<String>();
+    Ok(sanitized)
+}
+
+fn duration_seconds(duration: Duration) -> Result<i64, RunStoreError> {
+    let seconds = duration.as_secs().min(i64::MAX as u64);
+    if seconds == 0 {
+        return Err(RunStoreError::InvalidInput(
+            "lease duration must be at least one second".into(),
+        ));
+    }
+    Ok(seconds as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_run_statuses_are_immutable() {
+        for from in [
+            RunStatus::Completed,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+            RunStatus::InterruptedUnknown,
+        ] {
+            for to in RunStatus::ALL {
+                assert!(transition_run_status(from, to).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_can_be_requested_before_a_worker_claims_the_run() {
+        assert_eq!(
+            transition_run_status(RunStatus::Queued, RunStatus::Cancelled).expect("cancel queued"),
+            RunStatus::Cancelled
+        );
+    }
+}

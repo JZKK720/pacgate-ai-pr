@@ -1,6 +1,14 @@
 #![cfg(test)]
 
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+    Router,
+};
 use sqlx::{Postgres, Transaction};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const DEFAULT_TEST_DB_URL: &str = "postgres://hermes:changeme@localhost:5435/pacgate_test";
@@ -623,4 +631,847 @@ async fn deleting_referenced_document_cascades_artifact_reference() {
         .rollback()
         .await
         .expect("failed to roll back artifact deletion schema test transaction");
+}
+
+struct RunPlaneFixture {
+    app: Router,
+    store: Arc<pacgate_api::RunStore>,
+    token: String,
+    matter_a: Uuid,
+    matter_b: Uuid,
+    tenant_id: Uuid,
+}
+
+struct StubAll;
+
+#[async_trait::async_trait]
+impl pacgate_core::DocumentStore for StubAll {
+    async fn read(&self, _: &pacgate_core::DocumentId) -> pacgate_core::Result<String> {
+        Err(pacgate_core::PacgateError::StorageError("stub".into()))
+    }
+
+    async fn read_version(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: u32,
+    ) -> pacgate_core::Result<String> {
+        Err(pacgate_core::PacgateError::StorageError("stub".into()))
+    }
+
+    async fn list_for_matter(
+        &self,
+        _: &pacgate_core::MatterId,
+    ) -> pacgate_core::Result<Vec<pacgate_core::Document>> {
+        Ok(Vec::new())
+    }
+
+    async fn find_in(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: &str,
+    ) -> pacgate_core::Result<Vec<pacgate_core::FindResult>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_from_structure(
+        &self,
+        _: &pacgate_core::MatterId,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> pacgate_core::Result<pacgate_core::Document> {
+        Err(pacgate_core::PacgateError::StorageError("stub".into()))
+    }
+
+    async fn apply_edit(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> pacgate_core::Result<pacgate_core::Document> {
+        Err(pacgate_core::PacgateError::StorageError("stub".into()))
+    }
+
+    async fn replicate(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: u32,
+    ) -> pacgate_core::Result<Vec<pacgate_core::Document>> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl pacgate_core::WorkflowStore for StubAll {
+    async fn get_prompt(&self, _: &str) -> pacgate_core::Result<String> {
+        Ok(String::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl pacgate_core::KbStore for StubAll {
+    async fn sanitised_text(
+        &self,
+        _: &pacgate_core::DocumentId,
+    ) -> pacgate_core::Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn search(
+        &self,
+        _: &pacgate_core::MatterId,
+        _: &str,
+        _: u32,
+    ) -> pacgate_core::Result<Vec<pacgate_core::KbChunk>> {
+        Ok(Vec::new())
+    }
+}
+
+async fn run_plane_fixture() -> RunPlaneFixture {
+    let pool = migrated_pool().await;
+    let tenant_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let matter_a = Uuid::new_v4();
+    let matter_b = Uuid::new_v4();
+
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind("Run Plane Lifecycle Tenant")
+        .bind(format!("run-plane-lifecycle-{tenant_id}"))
+        .execute(&pool)
+        .await
+        .expect("failed to insert lifecycle tenant");
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, email, role, system_role)
+         VALUES ($1, $2, $3, 'attorney', 'user')",
+    )
+    .bind(user_id)
+    .bind(tenant_id)
+    .bind(format!("run-plane-lifecycle-{user_id}@example.test"))
+    .execute(&pool)
+    .await
+    .expect("failed to insert lifecycle user");
+    sqlx::query(
+        "INSERT INTO matters (id, tenant_id, name, created_by)
+         VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)",
+    )
+    .bind(matter_a)
+    .bind(tenant_id)
+    .bind("Run Plane Matter A")
+    .bind(user_id)
+    .bind(matter_b)
+    .bind(tenant_id)
+    .bind("Run Plane Matter B")
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect("failed to insert lifecycle matters");
+
+    let jwt_secret = "run-plane-lifecycle-secret".to_string();
+    let auth = Arc::new(pacgate_auth::AuthService::new(
+        jwt_secret.clone(),
+        pool.clone(),
+    ));
+    let token = auth
+        .create_token(
+            &pacgate_core::UserId(user_id),
+            &pacgate_core::TenantId(tenant_id),
+            "attorney",
+            "user",
+            None,
+        )
+        .expect("failed to mint lifecycle token");
+    let config = Arc::new(pacgate_api::AppConfig {
+        data_dir: std::path::PathBuf::from("./data/test-run-plane"),
+        max_upload_mb: 50,
+        jwt_secret,
+        default_tenant: format!("run-plane-lifecycle-{tenant_id}"),
+        workflows_dir: None,
+        ocr_service_url: None,
+        ner_model_dir: None,
+        allow_registration: false,
+        sanitizer_key: Some("run-plane-lifecycle-key".to_string()),
+    });
+    let doc_store = Arc::new(pacgate_docx::FsDocumentStore::new(
+        pool.clone(),
+        &config.data_dir,
+    ));
+    let dispatcher = Arc::new(pacgate_agent::ToolDispatcher::new(
+        Arc::new(StubAll),
+        Arc::new(StubAll),
+        Arc::new(StubAll),
+    ));
+    let router = Arc::new(pacgate_llm::LlmRouter::new(
+        pacgate_core::ModelConfig::default_local(),
+        std::collections::HashMap::new(),
+    ));
+    let store = Arc::new(pacgate_api::RunStore::new(pool.clone()));
+    let state = pacgate_api::AppState {
+        agent_loop: Arc::new(pacgate_agent::AgentLoop::new(
+            router.clone(),
+            dispatcher.clone(),
+        )),
+        router,
+        dispatcher,
+        config,
+        doc_store,
+        matter_store: Arc::new(pacgate_tenant::MatterStore::new(pool.clone())),
+        tenant_store: Arc::new(pacgate_tenant::TenantStore::new(pool.clone())),
+        auth,
+        search: Arc::new(pacgate_search::default_router()),
+        rag: None,
+        embedding: pacgate_rag::EmbeddingService::new("http://127.0.0.1:1", "nomic-embed-text"),
+        run_store: store.clone(),
+        db: pool,
+        sanitize_slots: Arc::new(tokio::sync::Semaphore::new(
+            pacgate_api::SANITIZE_MAX_CONCURRENT,
+        )),
+    };
+
+    RunPlaneFixture {
+        app: pacgate_api::build_router(state),
+        store,
+        token,
+        matter_a,
+        matter_b,
+        tenant_id,
+    }
+}
+
+fn lifecycle_body(matter_id: Uuid, thread_id: &str, client_run_key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "threadId": thread_id,
+        "clientRunKey": client_run_key,
+        "engine": "pacgate",
+        "matterId": matter_id,
+        "modelId": "test-model",
+        "input": { "prompt": "lifecycle test input" },
+        "forwardedProps": { "safe": true }
+    })
+}
+
+async fn lifecycle_request(
+    fixture: &RunPlaneFixture,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> axum::response::Response {
+    let builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.token))
+        .header(header::CONTENT_TYPE, "application/json");
+    let request = builder
+        .body(body.map_or_else(Body::empty, |value| {
+            Body::from(serde_json::to_vec(&value).expect("request JSON"))
+        }))
+        .expect("lifecycle request");
+    fixture
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("lifecycle route")
+}
+
+async fn response_json(response: axum::response::Response) -> serde_json::Value {
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read response body");
+    serde_json::from_slice(&body).expect("response JSON")
+}
+
+async fn cleanup_fixture(fixture: &RunPlaneFixture) {
+    sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(fixture.tenant_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("clean up lifecycle tenant");
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn same_client_key_recovers_without_a_second_run() {
+    let fixture = run_plane_fixture().await;
+    let input = lifecycle_body(fixture.matter_a, "thread-a", "recoverable-key");
+
+    let first = lifecycle_request(&fixture, "POST", "/api/runs", Some(input.clone())).await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first_body = response_json(first).await;
+
+    let second = lifecycle_request(&fixture, "POST", "/api/runs", Some(input)).await;
+    assert_eq!(second.status(), StatusCode::CREATED);
+    let second_body = response_json(second).await;
+
+    assert_eq!(first_body["runId"], second_body["runId"]);
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&test_db_url())
+        .await
+        .expect("connect for lifecycle count");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_runs
+         WHERE tenant_id = $1 AND client_run_key = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind("recoverable-key")
+    .fetch_one(&pool)
+    .await
+    .expect("count recovered runs");
+    assert_eq!(count, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn conflicting_client_key_returns_conflict_without_row_disclosure() {
+    let fixture = run_plane_fixture().await;
+    let key = "globally-conflicting-key";
+
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(fixture.matter_a, "thread-a", key)),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first_body = response_json(first).await;
+    let first_run_id = first_body["runId"].as_str().expect("first response runId");
+
+    let conflict = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(fixture.matter_b, "thread-b", key)),
+    )
+    .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_body = axum::body::to_bytes(conflict.into_body(), usize::MAX)
+        .await
+        .expect("read conflict body");
+    assert!(
+        !String::from_utf8_lossy(&conflict_body).contains(first_run_id),
+        "a conflicting key must not disclose the existing run"
+    );
+
+    let matter_b_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_runs
+         WHERE tenant_id = $1 AND matter_id = $2 AND client_run_key = $3",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.matter_b)
+    .bind(key)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count conflicting-scope rows");
+    assert_eq!(matter_b_rows, 0, "conflict must not insert a second run");
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn matter_b_cannot_read_cancel_or_continue_matter_a_run() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-a",
+            "cross-matter-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("created runId");
+
+    let status = lifecycle_request(
+        &fixture,
+        "GET",
+        &format!("/api/runs/{run_id}?matter_id={}", fixture.matter_b),
+        None,
+    )
+    .await;
+    assert_eq!(status.status(), StatusCode::NOT_FOUND);
+
+    let events = lifecycle_request(
+        &fixture,
+        "GET",
+        &format!(
+            "/api/runs/{run_id}/events?matter_id={}&after_sequence=0",
+            fixture.matter_b
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(events.status(), StatusCode::NOT_FOUND);
+
+    let cancel = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/cancel?matter_id={}", fixture.matter_b),
+        None,
+    )
+    .await;
+    assert_eq!(cancel.status(), StatusCode::NOT_FOUND);
+
+    let continuation = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/continue?matter_id={}", fixture.matter_b),
+        Some(serde_json::json!({
+            "threadId": "thread-b",
+            "actionId": "open-matter-b",
+            "actionPayload": { "prompt": "must not cross scope" },
+            "clientRunKey": "cross-matter-continuation",
+            "matterId": fixture.matter_b
+        })),
+    )
+    .await;
+    assert_eq!(continuation.status(), StatusCode::NOT_FOUND);
+
+    let child_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_runs
+         WHERE tenant_id = $1 AND client_run_key = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind("cross-matter-continuation")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count cross-matter continuations");
+    assert_eq!(
+        child_count, 0,
+        "a scope refusal must not mutate or link state"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_append_allocates_sequences_and_recovers_engine_retries() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-sequence",
+            "sequence-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+
+    let first = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({ "stepName": "round-1" }),
+            engine_event_id: Some("engine-step-1".to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("append first run event");
+    assert_eq!(first.sequence, 2, "the create audit owns sequence 1");
+
+    let retry = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({ "stepName": "retry-must-not-replace" }),
+            engine_event_id: Some("engine-step-1".to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("recover duplicate engine event");
+    assert_eq!(retry.sequence, first.sequence);
+    assert_eq!(retry.payload, first.payload);
+
+    let second = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            kind: "STEP_FINISHED".to_string(),
+            payload: serde_json::json!({ "stepName": "round-1" }),
+            engine_event_id: Some("engine-step-1:end".to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("append second run event");
+    assert_eq!(second.sequence, 3);
+
+    let internal = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            kind: "STATE_SNAPSHOT".to_string(),
+            payload: serde_json::json!({ "internal": true }),
+            engine_event_id: None,
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::RunPlane,
+            redaction_class: pacgate_api::RunEventRedaction::Internal,
+        })
+        .await
+        .expect("append an event without an engine ID");
+    assert_eq!(internal.sequence, 4);
+
+    let record = fixture.store.get(run_id).await.expect("reload run");
+    assert_eq!(record.last_event_sequence, 4);
+    let events = fixture
+        .store
+        .list_events(run_id, 0)
+        .await
+        .expect("list appended events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.engine_event_id.as_deref() == Some("engine-step-1"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events.len(),
+        3,
+        "internal events remain journaled but are never replayed"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_terminal_statuses_are_immutable() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-terminal",
+            "terminal-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+
+    fixture
+        .store
+        .transition_status(run_id, pacgate_api::RunStatus::Running, None, None)
+        .await
+        .expect("queue to running");
+    let completed = fixture
+        .store
+        .transition_status(run_id, pacgate_api::RunStatus::Completed, None, None)
+        .await
+        .expect("running to completed");
+    assert_eq!(completed.status, pacgate_api::RunStatus::Completed);
+    assert!(completed.finished_at.is_some());
+
+    let transition = fixture
+        .store
+        .transition_status(
+            run_id,
+            pacgate_api::RunStatus::Failed,
+            Some("late_failure"),
+            Some("must not replace a completed run"),
+        )
+        .await;
+    assert!(matches!(
+        transition,
+        Err(pacgate_api::RunStoreError::Transition(_))
+    ));
+
+    let unchanged = fixture
+        .store
+        .get(run_id)
+        .await
+        .expect("reload terminal run");
+    assert_eq!(unchanged.status, pacgate_api::RunStatus::Completed);
+    assert_eq!(unchanged.error_code, None);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_continuation_creates_a_link_without_mutating_parent() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-parent",
+            "parent-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let parent_id =
+        Uuid::parse_str(created["runId"].as_str().expect("parent runId")).expect("UUID");
+    let scope = pacgate_api::RunScope {
+        tenant_id: pacgate_core::TenantId(fixture.tenant_id),
+        matter_id: pacgate_core::MatterId(fixture.matter_a),
+    };
+    let parent_before = fixture
+        .store
+        .get_scoped(parent_id, &scope)
+        .await
+        .expect("load parent");
+
+    let continued = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{parent_id}/continue"),
+        Some(serde_json::json!({
+            "threadId": "thread-child",
+            "actionId": "safe-card-action",
+            "actionPayload": {
+                "prompt": "must stay out of the audit event"
+            },
+            "clientRunKey": "child-client-key"
+        })),
+    )
+    .await;
+    assert_eq!(continued.status(), StatusCode::CREATED);
+    let continued = response_json(continued).await;
+    let child_id =
+        Uuid::parse_str(continued["runId"].as_str().expect("child runId")).expect("UUID");
+    assert_ne!(child_id, parent_id);
+
+    let child = fixture
+        .store
+        .get_scoped(child_id, &scope)
+        .await
+        .expect("load child");
+    assert_eq!(child.parent_run_id, Some(parent_id));
+    let parent_after = fixture
+        .store
+        .get_scoped(parent_id, &scope)
+        .await
+        .expect("reload parent");
+    assert_eq!(parent_after.status, parent_before.status);
+    assert_eq!(
+        parent_after.last_event_sequence,
+        parent_before.last_event_sequence
+    );
+    assert_eq!(parent_after.updated_at, parent_before.updated_at);
+    assert_eq!(parent_after.input_payload, parent_before.input_payload);
+
+    let events = fixture
+        .store
+        .list_events(child_id, 0)
+        .await
+        .expect("child events");
+    assert_eq!(events.len(), 1);
+    let audit_payload = serde_json::to_string(&events[0].payload).expect("audit JSON");
+    assert!(audit_payload.contains("safe-card-action"));
+    assert!(!audit_payload.contains("must stay out of the audit event"));
+    assert!(!audit_payload.contains("actionPayload"));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_cancel_audit_is_idempotent_and_contains_no_request_body() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-cancel",
+            "cancel-client-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("runId");
+
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = response_json(first).await;
+    assert_eq!(first["status"], "cancelled");
+
+    let retry = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+
+    let events = fixture
+        .store
+        .list_events(Uuid::parse_str(run_id).expect("run UUID"), 0)
+        .await
+        .expect("cancel events");
+    let audits: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "CUSTOM")
+        .collect();
+    assert_eq!(audits.len(), 2, "create and cancel audit only once each");
+    for audit in audits {
+        assert_eq!(audit.payload["name"], "audit_ref");
+        assert!(
+            audit.payload.get("input").is_none(),
+            "audit references never contain request bodies"
+        );
+    }
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_lease_heartbeat_and_release_are_owner_fenced() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-lease",
+            "lease-client-key",
+        )),
+    )
+    .await;
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    fixture
+        .store
+        .transition_status(run_id, pacgate_api::RunStatus::Running, None, None)
+        .await
+        .expect("mark run running");
+    sqlx::query(
+        "UPDATE agent_runs
+         SET lease_owner = $2, lease_expires_at = NOW() + INTERVAL '1 minute'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind("worker-a")
+    .execute(fixture.store.pool())
+    .await
+    .expect("seed lease ownership");
+
+    assert!(
+        fixture
+            .store
+            .heartbeat(run_id, "worker-a", std::time::Duration::from_secs(60),)
+            .await
+            .expect("heartbeat owner"),
+        "the matching worker renews the lease"
+    );
+    assert!(
+        !fixture
+            .store
+            .heartbeat(run_id, "worker-b", std::time::Duration::from_secs(60),)
+            .await
+            .expect("heartbeat non-owner"),
+        "a mismatched worker must not take the lease"
+    );
+    assert!(!fixture
+        .store
+        .release_lease(run_id, "worker-b")
+        .await
+        .expect("release non-owner"),);
+    assert!(fixture
+        .store
+        .release_lease(run_id, "worker-a")
+        .await
+        .expect("release owner"),);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_artifact_reference_is_idempotent_inside_scope() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-artifact",
+            "artifact-client-key",
+        )),
+    )
+    .await;
+    let created = response_json(created).await;
+    let run_id = Uuid::parse_str(created["runId"].as_str().expect("runId")).expect("run UUID");
+    let artifact = pacgate_api::CreateRunArtifact {
+        run_id,
+        scope: pacgate_api::RunScope {
+            tenant_id: pacgate_core::TenantId(fixture.tenant_id),
+            matter_id: pacgate_core::MatterId(fixture.matter_a),
+        },
+        source_ref_id: Some("source-ref-1".to_string()),
+        document_id: None,
+        artifact_uri: Some("virtual://safe-artifact".to_string()),
+        purpose: "output".to_string(),
+        state: "completed".to_string(),
+        lineage: serde_json::json!({ "source": "test" }),
+    };
+
+    let first = fixture
+        .store
+        .record_artifact(artifact.clone())
+        .await
+        .expect("record artifact");
+    let retry = fixture
+        .store
+        .record_artifact(artifact)
+        .await
+        .expect("recover artifact");
+    assert_eq!(first.source_ref_id, retry.source_ref_id);
+
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_run_artifacts
+         WHERE run_id = $1 AND source_ref_id = $2",
+    )
+    .bind(run_id)
+    .bind("source-ref-1")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count artifacts");
+    assert_eq!(count, 1);
+
+    cleanup_fixture(&fixture).await;
 }

@@ -8,6 +8,8 @@ use pacgate_rag::RagStore;
 use pacgate_search::SearchRouter;
 use pacgate_tenant::{MatterStore, TenantStore};
 
+use crate::run_store::RunStore;
+
 /// How many sanitize jobs may hold a detector set at once.
 ///
 /// A sanitize job builds its own detector set, and with NER enabled that is a
@@ -37,6 +39,8 @@ pub struct AppState {
     pub rag: Option<Arc<RagStore>>,
     /// Embedding service for ingesting extracted OCR text as pending chunks.
     pub embedding: pacgate_rag::EmbeddingService,
+    /// Durable run lifecycle, event journal, leases, and artifact references.
+    pub run_store: Arc<RunStore>,
     pub db: sqlx::PgPool,
     /// Admission control for sanitize jobs. See `SANITIZE_MAX_CONCURRENT`.
     /// Held for the duration of the detector build and the sanitize call.

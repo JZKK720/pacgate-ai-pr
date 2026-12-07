@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use pacgate_agent::{AgentLoop, ToolDispatcher};
-use pacgate_api::{build_router, AppConfig, AppState};
+use pacgate_api::{build_router, AppConfig, AppState, RunStore};
 use pacgate_docx::FsDocumentStore;
 use pacgate_llm::LlmRouter;
 use pacgate_tenant::{run_migrations, MatterStore, TenantStore};
@@ -116,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
         config.jwt_secret.clone(),
         pool.clone(),
     ));
+    let run_store = Arc::new(RunStore::new(pool.clone()));
 
     // Create LLM router with default local config, honoring OLLAMA_BASE_URL and
     // the per-tier model overrides (PACGATE_MODEL_MAIN / _MID / _LOW).
@@ -302,6 +303,7 @@ async fn main() -> anyhow::Result<()> {
         search,
         rag,
         embedding: embed_svc,
+        run_store,
         db: pool,
         // Admission control for the NER detector allocation. Built once and
         // shared by every request through the Arc in AppState. See

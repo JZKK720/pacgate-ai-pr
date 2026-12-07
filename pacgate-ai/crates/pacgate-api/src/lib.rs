@@ -10,6 +10,9 @@ mod extract;
 mod matters;
 mod memory_scope;
 mod principal;
+pub mod run_store;
+pub mod run_types;
+mod runs;
 mod sanitize;
 mod search;
 mod state;
@@ -20,6 +23,13 @@ mod workspace;
 pub use egress::{assert_readable, admit, BodySource, ReadAdmission, ReadContext, ReadPurpose};
 pub use error::ApiError;
 pub use memory_scope::{check_memory_scope, MemoryScopeViolation, MEMORY_MAX_BYTES};
+pub use run_store::{RunStore, RunStoreError};
+pub use run_types::{
+    transition_run_status, CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun,
+    CreateRunArtifact, CreateRunInput, CreateRunResponse, RunActor, RunArtifactReference,
+    RunEventDraft, RunEventRedaction, RunEventSource, RunRecord, RunScope, RunStatus,
+    RunTransitionError, StoredRunEvent,
+};
 pub use state::{AppConfig, AppState, SANITIZE_MAX_CONCURRENT};
 // Re-exported rather than left module-private so the extractor's public surface is
 // reachable from outside the crate. `mod text_extract;` is private like its
@@ -53,6 +63,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chat", post(chat::chat_handler))
         .route("/api/chat/stream", post(chat::chat_stream_handler))
         .route("/api/agui/run", post(agui::run))
+        // Durable run lifecycle remains separate from PACGATE_AGUI_ENABLED.
+        .route("/api/runs", post(runs::create_run))
+        .route("/api/runs/:id", get(runs::get_run))
+        .route("/api/runs/:id/events", get(runs::list_run_events))
+        .route("/api/runs/:id/cancel", post(runs::cancel_run))
+        .route("/api/runs/:id/continue", post(runs::continue_run))
         // Documents
         .route("/api/documents", post(documents::upload_document))
         .route("/api/documents/:id", get(documents::get_document))
