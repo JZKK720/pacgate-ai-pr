@@ -52,6 +52,27 @@ async fn migrated_pool_with_connections(max_connections: u32) -> sqlx::PgPool {
     pool
 }
 
+async fn delayed_fence_pool(application_name: String) -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |connection, _| {
+            let application_name = application_name.clone();
+            Box::pin(async move {
+                sqlx::query("SET search_path = public, pg_catalog")
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query("SELECT set_config('application_name', $1, false)")
+                    .bind(application_name)
+                    .execute(&mut *connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&test_db_url())
+        .await
+        .expect("connect for delayed dispatch-fence acquisition")
+}
+
 fn quoted_values(constraint: &str) -> Vec<&str> {
     let mut values = Vec::new();
     let mut rest = constraint;
@@ -3848,7 +3869,8 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
         "replacement-fence-owner",
         std::time::Duration::from_secs(30),
     );
-    let claim_task = tokio::spawn(async move { replacement.claim_next().await });
+    let replacement_claim_worker = replacement.clone();
+    let claim_task = tokio::spawn(async move { replacement_claim_worker.claim_next().await });
     let stale_terminal_store = fixture.store.clone();
     let stale_terminal_scope = scope.clone();
     let stale_terminal_task = tokio::spawn(async move {
@@ -3886,9 +3908,31 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
         "cancellation must wait for the mutating fence"
     );
     assert!(
-        !claim_task.is_finished(),
-        "replacement claim must wait for the mutating fence"
+        claim_task.is_finished(),
+        "replacement claims must skip a candidate while its mutating fence is held"
     );
+    let blocked_claim = claim_task
+        .await
+        .expect("fenced replacement claim")
+        .expect("blocked replacement claim operation");
+    if let Some(claimed) = blocked_claim {
+        assert_ne!(
+            claimed.run_id, run_id,
+            "the one claim attempt must not select the fenced run"
+        );
+        fixture
+            .store
+            .release_lease(
+                claimed.run_id,
+                &claimed.scope(),
+                claimed
+                    .lease_owner
+                    .as_deref()
+                    .expect("a claimed run must have an owner"),
+            )
+            .await
+            .expect("release work claimed after the fenced candidate");
+    }
     assert!(
         !stale_terminal_task.is_finished(),
         "terminalization must wait for the mutating fence"
@@ -3915,16 +3959,6 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
         .await
         .expect("fenced cancellation task")
         .expect("cancellation after external return");
-    let replacement_claim = claim_task
-        .await
-        .expect("fenced replacement claim")
-        .expect("replacement claim")
-        .expect("replacement must claim only after the fence releases");
-    assert_eq!(replacement_claim.run_id, run_id);
-    assert_eq!(
-        replacement_claim.lease_owner.as_deref(),
-        Some("replacement-fence-owner")
-    );
     assert!(matches!(
         stale_terminal_task.await.expect("stale terminal task"),
         Err(pacgate_api::RunStoreError::LeaseLost)
@@ -3936,6 +3970,259 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
             .is_err(),
         "the original owner cannot journal after expiry or replacement"
     );
+    let replacement_claim = replacement
+        .claim_next()
+        .await
+        .expect("claim after fence release")
+        .expect("replacement must claim on a new attempt after the fence releases");
+    assert_eq!(replacement_claim.run_id, run_id);
+    assert_eq!(
+        replacement_claim.lease_owner.as_deref(),
+        Some("replacement-fence-owner")
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn dropped_dispatch_fence_acquisition_does_not_leave_a_session_lock() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "dropped-fence-acquisition",
+        "pacgate",
+        worker_input("acquire the dispatch fence"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+    let owner_id = "dropped-fence-owner";
+    let owner = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        owner_id,
+        std::time::Duration::from_secs(30),
+    );
+    assert_eq!(
+        owner
+            .claim_next()
+            .await
+            .expect("claim dropped-acquisition run")
+            .expect("dropped-acquisition run")
+            .run_id,
+        run_id
+    );
+
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION public.pg_try_advisory_lock(key bigint)
+         RETURNS boolean
+         LANGUAGE plpgsql
+         AS $$
+         DECLARE
+             acquired boolean;
+         BEGIN
+             acquired := pg_catalog.pg_try_advisory_lock(key);
+             IF acquired THEN
+                 PERFORM pg_sleep(0.5);
+             END IF;
+             RETURN acquired;
+         END
+         $$",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("install delayed session-lock probe");
+
+    let application_name = format!("run-plane-dropped-fence-{}", Uuid::new_v4());
+    let delayed_pool = delayed_fence_pool(application_name.clone()).await;
+    let delayed_store = Arc::new(pacgate_api::RunStore::new(delayed_pool.clone()));
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let events = vec![pacgate_api::RunEventDraft {
+        run_id,
+        scope,
+        kind: "TOOL_CALL_START".to_string(),
+        payload: serde_json::json!({
+            "runId": run_id,
+            "toolCallId": "dropped-fence-call",
+            "toolCallName": "edit_document",
+            "operationId": "dropped-fence-operation"
+        }),
+        engine_event_id: Some(format!("{run_id}:dropped-fence-call:start")),
+        operation_id: Some("dropped-fence-operation".to_string()),
+        event_source: pacgate_api::RunEventSource::Engine,
+        redaction_class: pacgate_api::RunEventRedaction::Safe,
+    }];
+    let acquisition_task = tokio::spawn(async move {
+        delayed_store
+            .append_batch_and_dispatch_owned(events, owner_id, || async {})
+            .await
+    });
+
+    let mut observer = fixture
+        .store
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire session-lock observer");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let available: bool =
+                sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1::text, 0))")
+                    .bind(run_id.to_string())
+                    .fetch_one(&mut *observer)
+                    .await
+                    .expect("observe dispatch-fence acquisition");
+            if !available {
+                break;
+            }
+            let unlocked: bool =
+                sqlx::query_scalar("SELECT pg_advisory_unlock(hashtextextended($1::text, 0))")
+                    .bind(run_id.to_string())
+                    .fetch_one(&mut *observer)
+                    .await
+                    .expect("release probe of dispatch fence");
+            assert!(unlocked, "the observer must own its probe lock");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Postgres must acquire the dispatch lock before returning its reply");
+
+    acquisition_task.abort();
+    assert!(
+        acquisition_task
+            .await
+            .expect_err("aborted acquisition must not finish")
+            .is_cancelled(),
+        "the acquisition future must be dropped at the ambiguous reply window"
+    );
+
+    let released = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let acquired: bool =
+                sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1::text, 0))")
+                    .bind(run_id.to_string())
+                    .fetch_one(&mut *observer)
+                    .await
+                    .expect("probe released dispatch fence");
+            if acquired {
+                let unlocked: bool =
+                    sqlx::query_scalar("SELECT pg_advisory_unlock(hashtextextended($1::text, 0))")
+                        .bind(run_id.to_string())
+                        .fetch_one(&mut *observer)
+                        .await
+                        .expect("release post-drop probe lock");
+                assert!(unlocked, "the observer must own its post-drop probe lock");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid)
+         FROM pg_stat_activity
+         WHERE application_name = $1",
+    )
+    .bind(&application_name)
+    .execute(fixture.store.pool())
+    .await
+    .expect("terminate any stale delayed-fence backend");
+    delayed_pool.close().await;
+    sqlx::query("DROP FUNCTION public.pg_try_advisory_lock(bigint)")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove delayed session-lock probe");
+    drop(observer);
+
+    assert!(
+        released,
+        "dropping an unconfirmed acquisition must close the physical connection"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn claim_next_skips_a_fenced_run_and_claims_later_work() {
+    let fixture = run_plane_fixture().await;
+    let older_id = create_worker_run(
+        &fixture,
+        "older-fenced-run",
+        "pacgate",
+        worker_input("stay fenced"),
+    )
+    .await;
+    let later_id = create_worker_run(
+        &fixture,
+        "later-claimable-run",
+        "pacgate",
+        worker_input("claim this despite the older fence"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE agent_runs
+         SET created_at = CASE
+             WHEN id = $1 THEN TIMESTAMPTZ '1900-01-01 00:00:00+00'
+             ELSE TIMESTAMPTZ '1900-01-02 00:00:00+00'
+         END
+         WHERE id IN ($1, $2)",
+    )
+    .bind(older_id)
+    .bind(later_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("order fenced and later runs");
+
+    let mut older_fence = fixture
+        .store
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire older run fence");
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1::text, 0))")
+        .bind(older_id.to_string())
+        .execute(&mut *older_fence)
+        .await
+        .expect("hold older dispatch fence");
+
+    let worker_id = "later-work-claim-worker";
+    let claim = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        fixture
+            .store
+            .claim_next(worker_id, std::time::Duration::from_secs(30)),
+    )
+    .await;
+    let unlocked: bool =
+        sqlx::query_scalar("SELECT pg_advisory_unlock(hashtextextended($1::text, 0))")
+            .bind(older_id.to_string())
+            .fetch_one(&mut *older_fence)
+            .await
+            .expect("release older dispatch fence");
+    assert!(unlocked, "the test connection must own the older fence");
+    drop(older_fence);
+
+    let claimed = claim
+        .expect("claim must not spin forever on the older fenced run")
+        .expect("claim later queued work")
+        .expect("later queued work");
+    assert_eq!(
+        claimed.run_id, later_id,
+        "one claim attempt must skip the fenced candidate and return later work"
+    );
+    assert_eq!(claimed.lease_owner.as_deref(), Some(worker_id));
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let older = fixture
+        .store
+        .get_scoped(older_id, &scope)
+        .await
+        .expect("load older fenced run");
+    assert_eq!(older.status, pacgate_api::RunStatus::Queued);
+    assert_eq!(older.lease_owner, None);
 
     cleanup_fixture(&fixture).await;
 }
@@ -4099,8 +4386,8 @@ async fn bounded_pool_contention_keeps_heartbeat_live_while_fence_waiters_retry(
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
-        claim_tasks.iter().all(|task| !task.is_finished()) && !stale_append.is_finished(),
-        "claim and owned append retries must wait without holding pooled connections"
+        claim_tasks.iter().all(|task| task.is_finished()) && !stale_append.is_finished(),
+        "claims must skip the fenced candidate while owned append still waits without a pool connection"
     );
     let second_heartbeat = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -4134,9 +4421,27 @@ async fn bounded_pool_contention_keeps_heartbeat_live_while_fence_waiters_retry(
             .expect("cancel after fence release");
     }
     for task in claim_tasks {
-        task.await
+        let claim = task
+            .await
             .expect("replacement claim contention task")
             .expect("replacement claim operation");
+        if let Some(claimed) = claim {
+            assert_ne!(
+                claimed.run_id, run_id,
+                "a replacement attempt must not claim the fenced run"
+            );
+            store
+                .release_lease(
+                    claimed.run_id,
+                    &claimed.scope(),
+                    claimed
+                        .lease_owner
+                        .as_deref()
+                        .expect("a claimed run must have an owner"),
+                )
+                .await
+                .expect("release unrelated work claimed past the fenced candidate");
+        }
     }
     assert!(
         stale_append

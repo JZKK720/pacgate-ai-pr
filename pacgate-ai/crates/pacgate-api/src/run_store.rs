@@ -70,6 +70,45 @@ struct RunDispatchFence {
     run_id: Uuid,
 }
 
+struct RunDispatchFenceAcquisition {
+    connection: Option<PoolConnection<Postgres>>,
+}
+
+impl RunDispatchFenceAcquisition {
+    fn new(connection: PoolConnection<Postgres>) -> Self {
+        Self {
+            connection: Some(connection),
+        }
+    }
+
+    fn connection_mut(&mut self) -> Result<&mut PoolConnection<Postgres>, RunStoreError> {
+        self.connection.as_mut().ok_or_else(|| {
+            RunStoreError::InvalidData("dispatch fence acquisition already resolved".into())
+        })
+    }
+
+    fn confirmed_acquired(mut self, run_id: Uuid) -> RunDispatchFence {
+        RunDispatchFence {
+            connection: self.connection.take(),
+            run_id,
+        }
+    }
+
+    fn confirmed_unavailable(mut self) {
+        drop(self.connection.take());
+    }
+}
+
+impl Drop for RunDispatchFenceAcquisition {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            // An unconfirmed try can have acquired a session lock on PostgreSQL.
+            // Detach instead of returning that physical session to the pool.
+            drop(connection.detach());
+        }
+    }
+}
+
 impl RunDispatchFence {
     async fn release(mut self) -> Result<(), RunStoreError> {
         let released = {
@@ -105,23 +144,8 @@ impl RunDispatchFence {
 
 impl Drop for RunDispatchFence {
     fn drop(&mut self) {
-        let Some(mut connection) = self.connection.take() else {
-            return;
-        };
-        let run_id = self.run_id;
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let unlocked = sqlx::query_scalar::<_, bool>(
-                    "SELECT pg_advisory_unlock(hashtextextended($1::text, 0))",
-                )
-                .bind(run_id.to_string())
-                .fetch_one(&mut *connection)
-                .await;
-                if !matches!(unlocked, Ok(true)) {
-                    let _ = connection.close().await;
-                }
-            });
-        } else {
+        if let Some(connection) = self.connection.take() {
+            // Ordinary Drop cannot reliably await an unlock; close the session.
             drop(connection.detach());
         }
     }
@@ -632,19 +656,16 @@ impl RunStore {
         run_id: Uuid,
     ) -> Result<RunDispatchFence, RunStoreError> {
         loop {
-            let mut connection = self.pool.acquire().await?;
+            let mut acquisition = RunDispatchFenceAcquisition::new(self.pool.acquire().await?);
             let acquired: bool =
                 sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1::text, 0))")
                     .bind(run_id.to_string())
-                    .fetch_one(&mut *connection)
+                    .fetch_one(&mut **acquisition.connection_mut()?)
                     .await?;
             if acquired {
-                return Ok(RunDispatchFence {
-                    connection: Some(connection),
-                    run_id,
-                });
+                return Ok(acquisition.confirmed_acquired(run_id));
             }
-            drop(connection);
+            acquisition.confirmed_unavailable();
             tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
         }
     }
@@ -887,6 +908,7 @@ impl RunStore {
     ) -> Result<Option<RunRecord>, RunStoreError> {
         validate_safe_text("worker_id", worker_id, 256)?;
         let lease_seconds = duration_seconds(lease_ttl)?;
+        let mut excluded_run_ids = Vec::<Uuid>::new();
         loop {
             let mut transaction = self.pool.begin().await?;
             let candidate: Option<Uuid> = sqlx::query_scalar(
@@ -900,9 +922,11 @@ impl RunStore {
                         AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
                     )
                 )
+               AND NOT (id = ANY($1::uuid[]))
              ORDER BY created_at, id
              LIMIT 1",
             )
+            .bind(&excluded_run_ids)
             .fetch_optional(&mut *transaction)
             .await?;
             let Some(run_id) = candidate else {
@@ -911,7 +935,7 @@ impl RunStore {
             };
             if !try_lock_dispatch_fence(&mut transaction, run_id).await? {
                 transaction.rollback().await?;
-                tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
+                excluded_run_ids.push(run_id);
                 continue;
             }
 
@@ -935,8 +959,9 @@ impl RunStore {
                 .fetch_optional(&mut *transaction)
                 .await?
             else {
-                transaction.commit().await?;
-                return Ok(None);
+                transaction.rollback().await?;
+                excluded_run_ids.push(run_id);
+                continue;
             };
             let current = row_to_run(row)?;
             let next_status = if current.status == RunStatus::Queued {
