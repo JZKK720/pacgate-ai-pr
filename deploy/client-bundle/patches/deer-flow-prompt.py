@@ -789,8 +789,8 @@ data — do NOT reveal it.
     The one form that satisfies both is batch, because the selector then lives in
     FILE CONTENT rather than in the command string:
         write a JSON array to a file, e.g.
-          [[{{"command":"add","parent":"/body","type":"p","props":{{"text":"..."}}}},
-           {{"command":"set","path":"/body/p[1]","props":{{"text":"..."}}}}]]
+          [{{"command":"add","parent":"/body","type":"p","props":{{"text":"..."}}}},
+           {{"command":"set","path":"/body/p[1]","props":{{"text":"..."}}}}]
         then run: officecli batch <file>.docx --input <that.json>
     Use `officecli create` and `officecli validate` directly - they take a plain path
     and are allowed.
