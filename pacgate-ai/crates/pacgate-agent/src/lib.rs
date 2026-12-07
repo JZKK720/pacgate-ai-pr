@@ -125,6 +125,20 @@ pub struct ToolDispatcher {
     pub search_router: Option<Arc<pacgate_search::SearchRouter>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ToolDispatchContext {
+    pub run_id: uuid::Uuid,
+    pub matter_id: MatterId,
+    pub operation_id: String,
+}
+
+pub fn is_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "generate_docx" | "edit_document" | "replicate_document"
+    )
+}
+
 impl ToolDispatcher {
     /// Case-insensitive `(line_number, context)` for each match, capped at 40.
     ///
@@ -225,6 +239,110 @@ impl ToolDispatcher {
                 }
             }
         }
+    }
+
+    #[instrument(
+        skip(self, context),
+        fields(
+            tool = %call.tool_name,
+            run_id = %context.run_id,
+            operation_id = %context.operation_id
+        )
+    )]
+    pub async fn dispatch_in_run(
+        &self,
+        call: &ToolCall,
+        context: &ToolDispatchContext,
+    ) -> ToolResult {
+        if let Err(error) = self.ensure_matter_scope(call, context).await {
+            warn!(
+                tool = %call.tool_name,
+                run_id = %context.run_id,
+                operation_id = %context.operation_id,
+                error = %error,
+                "tool execution refused by run matter scope"
+            );
+            return ToolResult {
+                tool_call_id: call.id.clone(),
+                content: serde_json::json!({ "error": error.to_string() }),
+                is_error: true,
+            };
+        }
+
+        self.dispatch(call).await
+    }
+
+    async fn ensure_matter_scope(
+        &self,
+        call: &ToolCall,
+        context: &ToolDispatchContext,
+    ) -> Result<()> {
+        if let Some(raw_matter_id) = call.arguments.get("matter_id") {
+            let raw_matter_id = raw_matter_id.as_str().ok_or_else(|| {
+                PacgateError::ValidationError(
+                    "invalid matter_id: expected a UUID string".to_string(),
+                )
+            })?;
+            let matter_id: MatterId = raw_matter_id
+                .parse()
+                .map_err(|e| PacgateError::ValidationError(format!("invalid matter_id: {e}")))?;
+
+            if matter_id != context.matter_id {
+                return Err(PacgateError::ValidationError(format!(
+                    "matter scope violation: tool requested matter {matter_id}, but this run is bound to {}",
+                    context.matter_id
+                )));
+            }
+        }
+
+        let mut document_ids = Vec::new();
+        if let Some(raw_document_id) = call.arguments.get("document_id") {
+            document_ids.push(Self::parse_document_id(raw_document_id, "document_id")?);
+        }
+        if let Some(raw_document_ids) = call.arguments.get("document_ids") {
+            let raw_document_ids = raw_document_ids.as_array().ok_or_else(|| {
+                PacgateError::ValidationError(
+                    "invalid document_ids: expected an array of UUID strings".to_string(),
+                )
+            })?;
+            for (index, raw_document_id) in raw_document_ids.iter().enumerate() {
+                document_ids.push(Self::parse_document_id(
+                    raw_document_id,
+                    &format!("document_ids[{index}]"),
+                )?);
+            }
+        }
+
+        for document_id in document_ids {
+            let persisted_matter_id = self
+                .docs
+                .matter_for_document(&document_id)
+                .await?
+                .ok_or_else(|| {
+                    PacgateError::ValidationError(format!(
+                        "matter scope violation: document {document_id} has no persisted matter scope"
+                    ))
+                })?;
+            if persisted_matter_id != context.matter_id {
+                return Err(PacgateError::ValidationError(format!(
+                    "matter scope violation: document {document_id} belongs to matter {persisted_matter_id}, not {}",
+                    context.matter_id
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn parse_document_id(value: &serde_json::Value, field: &str) -> Result<DocumentId> {
+        let raw_id = value.as_str().ok_or_else(|| {
+            PacgateError::ValidationError(format!(
+                "invalid {field}: expected a UUID string"
+            ))
+        })?;
+        raw_id
+            .parse()
+            .map_err(|e| PacgateError::ValidationError(format!("invalid {field}: {e}")))
     }
 
     async fn read_document(&self, call: &ToolCall) -> Result<serde_json::Value> {
@@ -1285,7 +1403,20 @@ impl AgentLoop {
                         name: tc.tool_name.clone(),
                     });
                 }
-                let result = self.dispatcher.dispatch(tc).await;
+                let result = if let Some(control) = control {
+                    let dispatch_context = ToolDispatchContext {
+                        run_id: control.context.run_id,
+                        matter_id: control.context.matter_id.clone(),
+                        operation_id: control.context.operation_id(
+                            &round_id,
+                            &tc.tool_name,
+                            &tc.arguments,
+                        ),
+                    };
+                    self.dispatcher.dispatch_in_run(tc, &dispatch_context).await
+                } else {
+                    self.dispatcher.dispatch(tc).await
+                };
                 let is_error = result.content.get("error").is_some();
                 if is_error {
                     round_had_error = true;
@@ -1596,6 +1727,227 @@ fn extract_citations(text: &str) -> Vec<CitationRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ScopeTrackingStore {
+        document_matter_id: MatterId,
+        reads: Arc<AtomicUsize>,
+        edits: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl pacgate_core::DocumentStore for ScopeTrackingStore {
+        async fn matter_for_document(&self, _: &DocumentId) -> Result<Option<MatterId>> {
+            Ok(Some(self.document_matter_id.clone()))
+        }
+
+        async fn read(&self, _: &DocumentId) -> Result<String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Err(PacgateError::StorageError("test read reached store".into()))
+        }
+
+        async fn read_version(&self, _: &DocumentId, _: u32) -> Result<String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Err(PacgateError::StorageError("test read reached store".into()))
+        }
+
+        async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
+            Ok(Vec::new())
+        }
+
+        async fn find_in(&self, _: &DocumentId, _: &str) -> Result<Vec<pacgate_core::FindResult>> {
+            Ok(Vec::new())
+        }
+
+        async fn create_from_structure(
+            &self,
+            _: &MatterId,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<pacgate_core::Document> {
+            Err(PacgateError::StorageError(
+                "test create reached store".into(),
+            ))
+        }
+
+        async fn apply_edit(
+            &self,
+            _: &DocumentId,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<pacgate_core::Document> {
+            self.edits.fetch_add(1, Ordering::SeqCst);
+            Err(PacgateError::StorageError("test edit reached store".into()))
+        }
+
+        async fn replicate(&self, _: &DocumentId, _: u32) -> Result<Vec<pacgate_core::Document>> {
+            Err(PacgateError::StorageError(
+                "test replicate reached store".into(),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl pacgate_core::WorkflowStore for ScopeTrackingStore {
+        async fn get_prompt(&self, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl pacgate_core::KbStore for ScopeTrackingStore {
+        async fn sanitised_text(&self, _: &DocumentId) -> Result<Option<String>> {
+            Ok(Some(String::new()))
+        }
+
+        async fn search(
+            &self,
+            _: &MatterId,
+            _: &str,
+            _: u32,
+        ) -> Result<Vec<pacgate_core::KbChunk>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn scope_tracking_dispatcher(
+        document_matter_id: MatterId,
+    ) -> (ToolDispatcher, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let edits = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(ScopeTrackingStore {
+            document_matter_id,
+            reads: reads.clone(),
+            edits: edits.clone(),
+        });
+        (
+            ToolDispatcher::new(store.clone(), store.clone(), store),
+            reads,
+            edits,
+        )
+    }
+
+    #[tokio::test]
+    async fn explicit_other_matter_id_is_refused() {
+        let run_matter = MatterId(
+            uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
+        );
+        let other_matter = MatterId(
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
+        );
+        let (dispatcher, reads, edits) = scope_tracking_dispatcher(run_matter.clone());
+        let call = ToolCall {
+            id: "call-explicit-matter".into(),
+            tool_name: "edit_document".into(),
+            arguments: serde_json::json!({
+                "matter_id": other_matter.0,
+                "document_id": "33333333-3333-3333-3333-333333333333",
+                "find": "old",
+                "replace": "new"
+            }),
+        };
+        let context = ToolDispatchContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: run_matter,
+            operation_id: "operation-explicit-matter".into(),
+        };
+
+        let result = dispatcher.dispatch_in_run(&call, &context).await;
+
+        assert!(result.is_error);
+        assert!(
+            result.content.to_string().contains("matter scope violation"),
+            "unexpected refusal: {}",
+            result.content
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(edits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn document_from_other_matter_is_refused_before_store_read() {
+        let run_matter = MatterId(
+            uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
+        );
+        let other_matter = MatterId(
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
+        );
+        let (dispatcher, reads, edits) = scope_tracking_dispatcher(other_matter);
+        let call = ToolCall {
+            id: "call-other-document".into(),
+            tool_name: "read_document".into(),
+            arguments: serde_json::json!({
+                "document_id": "33333333-3333-3333-3333-333333333333",
+                "version": 1
+            }),
+        };
+        let context = ToolDispatchContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: run_matter,
+            operation_id: "operation-other-document".into(),
+        };
+
+        let result = dispatcher.dispatch_in_run(&call, &context).await;
+
+        assert!(result.is_error);
+        assert!(
+            result.content.to_string().contains("matter scope violation"),
+            "unexpected refusal: {}",
+            result.content
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(edits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_missing_document_uuid_is_not_a_scope_bypass() {
+        let run_matter = MatterId(
+            uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
+        );
+        let (dispatcher, reads, edits) = scope_tracking_dispatcher(run_matter.clone());
+        let context = ToolDispatchContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: run_matter,
+            operation_id: "operation-invalid-document".into(),
+        };
+
+        for arguments in [
+            serde_json::json!({ "version": 1 }),
+            serde_json::json!({ "document_id": "not-a-uuid", "version": 1 }),
+        ] {
+            let call = ToolCall {
+                id: "call-invalid-document".into(),
+                tool_name: "read_document".into(),
+                arguments,
+            };
+            let result = dispatcher.dispatch_in_run(&call, &context).await;
+
+            assert!(result.is_error);
+            assert!(
+                !result
+                    .content
+                    .to_string()
+                    .contains("matter scope violation"),
+                "invalid UUIDs are validation errors, not scope classifications: {}",
+                result.content
+            );
+        }
+
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(edits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mutating_tool_classification_is_exact() {
+        assert!(is_mutating_tool("generate_docx"));
+        assert!(is_mutating_tool("edit_document"));
+        assert!(is_mutating_tool("replicate_document"));
+        assert!(!is_mutating_tool("read_document"));
+        assert!(!is_mutating_tool("list_documents"));
+        assert!(!is_mutating_tool("unknown"));
+    }
 
     #[test]
     fn durable_events_keep_model_tool_identity() {
@@ -1694,7 +2046,6 @@ mod tests {
 
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     /// Accept exactly one connection and answer with a tool call, forever.

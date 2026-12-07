@@ -737,6 +737,21 @@ fn find_matches(content: &str, query: &str, lines_per_page: usize) -> Vec<FindRe
 #[async_trait]
 impl DocumentStore for FsDocumentStore {
     #[instrument(skip(self))]
+    async fn matter_for_document(
+        &self,
+        id: &DocumentId,
+    ) -> pacgate_core::Result<Option<MatterId>> {
+        let matter_id =
+            sqlx::query_scalar::<_, Uuid>("SELECT matter_id FROM documents WHERE id = $1")
+                .bind(id.0)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| pacgate_core::PacgateError::StorageError(e.to_string()))?;
+
+        Ok(matter_id.map(MatterId))
+    }
+
+    #[instrument(skip(self))]
     async fn read(&self, id: &DocumentId) -> pacgate_core::Result<String> {
         let doc = self
             .fetch_doc(id, None)
@@ -946,6 +961,30 @@ impl DocumentStore for FsDocumentStore {
 mod tests {
     use super::*;
     use pacgate_core::DocumentFormat;
+
+    #[test]
+    fn matter_for_document_looks_up_only_persisted_scope_by_uuid() {
+        let src = include_str!("store.rs");
+        let start = src
+            .find("async fn matter_for_document")
+            .expect("matter_for_document");
+        let rest = &src[start..];
+        let end = rest.find("\n    #[instrument").unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("SELECT matter_id FROM documents WHERE id = $1"),
+            "ownership lookup must scope by the exact globally unique document UUID"
+        );
+        assert!(
+            body.contains(".bind(id.0)") && body.contains(".fetch_optional"),
+            "ownership lookup must return an absent scope when the UUID is unknown"
+        );
+        assert!(
+            !body.contains("storage_path") && !body.contains("read_text"),
+            "ownership lookup must not load file contents or storage paths"
+        );
+    }
 
     #[test]
     fn edits_and_acceptances_must_record_supersession_lineage() {
