@@ -7,6 +7,9 @@
 CREATE UNIQUE INDEX IF NOT EXISTS idx_matters_scope_identity
     ON matters (id, tenant_id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_scope_identity
+    ON users (id, tenant_id);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_scope_identity
     ON documents (id, tenant_id, matter_id);
 
@@ -16,7 +19,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     matter_id            UUID NOT NULL,
     principal_kind       TEXT NOT NULL,
     principal_id         TEXT NOT NULL,
-    actor_user_id        UUID REFERENCES users(id) ON DELETE SET NULL,
+    actor_user_id        UUID,
     thread_id            TEXT NOT NULL,
     parent_run_id        UUID,
     client_run_key       TEXT,
@@ -65,6 +68,19 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     CONSTRAINT agent_runs_scope_unique
         UNIQUE (id, tenant_id, matter_id)
 );
+
+-- The actor FK is declared outside CREATE TABLE so this migration also upgrades
+-- a database that applied Task 1's original global-user FK. SET NULL is scoped
+-- to actor_user_id; tenant_id must remain immutable and NOT NULL.
+ALTER TABLE agent_runs
+    DROP CONSTRAINT IF EXISTS agent_runs_actor_user_id_fkey;
+ALTER TABLE agent_runs
+    DROP CONSTRAINT IF EXISTS agent_runs_actor_scope_fk;
+ALTER TABLE agent_runs
+    ADD CONSTRAINT agent_runs_actor_scope_fk
+        FOREIGN KEY (actor_user_id, tenant_id)
+        REFERENCES users(id, tenant_id)
+        ON DELETE SET NULL (actor_user_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_client_run_key_unique
     ON agent_runs (tenant_id, matter_id, principal_id, client_run_key)
@@ -126,11 +142,19 @@ CREATE TABLE IF NOT EXISTS agent_run_artifacts (
     CONSTRAINT agent_run_artifacts_matter_scope_fk
         FOREIGN KEY (matter_id, tenant_id)
         REFERENCES matters(id, tenant_id)
-        ON DELETE CASCADE,
-    CONSTRAINT agent_run_artifacts_document_scope_fk
+        ON DELETE CASCADE
+);
+
+-- Artifact rows are references, not the authoritative artifact. Cascading the
+-- reference keeps document-family deletion from failing after bytes are gone.
+-- Re-declaring this constraint also upgrades the original Task 1 FK action.
+ALTER TABLE agent_run_artifacts
+    DROP CONSTRAINT IF EXISTS agent_run_artifacts_document_scope_fk;
+ALTER TABLE agent_run_artifacts
+    ADD CONSTRAINT agent_run_artifacts_document_scope_fk
         FOREIGN KEY (document_id, tenant_id, matter_id)
         REFERENCES documents(id, tenant_id, matter_id)
-);
+        ON DELETE CASCADE;
 
 CREATE UNIQUE INDEX IF NOT EXISTS agent_run_artifacts_source_ref_unique
     ON agent_run_artifacts (run_id, source_ref_id)

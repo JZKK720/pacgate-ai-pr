@@ -125,6 +125,7 @@ async fn event_sequence_and_engine_event_are_unique() {
     let other_user_id = Uuid::new_v4();
     let matter_id = Uuid::new_v4();
     let other_matter_id = Uuid::new_v4();
+    let same_tenant_other_matter_id = Uuid::new_v4();
     let run_id = Uuid::new_v4();
 
     sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3), ($4, $5, $6)")
@@ -154,7 +155,7 @@ async fn event_sequence_and_engine_event_are_unique() {
 
     sqlx::query(
         "INSERT INTO matters (id, tenant_id, name, created_by)
-         VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)",
+         VALUES ($1, $2, $3, $4), ($5, $6, $7, $8), ($9, $10, $11, $12)",
     )
     .bind(matter_id)
     .bind(tenant_id)
@@ -164,6 +165,10 @@ async fn event_sequence_and_engine_event_are_unique() {
     .bind(other_tenant_id)
     .bind("Run Plane Other Matter")
     .bind(other_user_id)
+    .bind(same_tenant_other_matter_id)
+    .bind(tenant_id)
+    .bind("Run Plane Same Tenant Other Matter")
+    .bind(user_id)
     .execute(&mut *transaction)
     .await
     .expect("failed to insert test matters");
@@ -308,7 +313,7 @@ async fn event_sequence_and_engine_event_are_unique() {
     )
     .bind(run_id)
     .bind(other_tenant_id)
-    .bind(matter_id)
+    .bind(other_matter_id)
     .execute(&mut *transaction)
     .await;
     let mismatched_tenant_error =
@@ -337,7 +342,7 @@ async fn event_sequence_and_engine_event_are_unique() {
     )
     .bind(run_id)
     .bind(tenant_id)
-    .bind(other_matter_id)
+    .bind(same_tenant_other_matter_id)
     .execute(&mut *transaction)
     .await;
     let mismatched_matter_error =
@@ -349,4 +354,273 @@ async fn event_sequence_and_engine_event_are_unique() {
         .rollback()
         .await
         .expect("failed to roll back schema test transaction");
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn run_actor_must_belong_to_run_tenant() {
+    let pool = migrated_pool().await;
+    let mut transaction = pool
+        .begin()
+        .await
+        .expect("failed to begin actor-scope schema test transaction");
+
+    let tenant_id = Uuid::new_v4();
+    let other_tenant_id = Uuid::new_v4();
+    let owner_id = Uuid::new_v4();
+    let actor_id = Uuid::new_v4();
+    let other_actor_id = Uuid::new_v4();
+    let matter_id = Uuid::new_v4();
+
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3), ($4, $5, $6)")
+        .bind(tenant_id)
+        .bind("Run Actor Scope Tenant")
+        .bind(format!("run-actor-scope-{}", tenant_id))
+        .bind(other_tenant_id)
+        .bind("Run Actor Scope Other Tenant")
+        .bind(format!("run-actor-scope-{}", other_tenant_id))
+        .execute(&mut *transaction)
+        .await
+        .expect("failed to insert actor-scope tenants");
+
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, email)
+         VALUES ($1, $2, $3), ($4, $5, $6), ($7, $8, $9)",
+    )
+    .bind(owner_id)
+    .bind(tenant_id)
+    .bind(format!("run-owner-{owner_id}@example.test"))
+    .bind(actor_id)
+    .bind(tenant_id)
+    .bind(format!("run-actor-{actor_id}@example.test"))
+    .bind(other_actor_id)
+    .bind(other_tenant_id)
+    .bind(format!("other-run-actor-{other_actor_id}@example.test"))
+    .execute(&mut *transaction)
+    .await
+    .expect("failed to insert actor-scope users");
+
+    sqlx::query(
+        "INSERT INTO matters (id, tenant_id, name, created_by)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(matter_id)
+    .bind(tenant_id)
+    .bind("Run Actor Scope Matter")
+    .bind(owner_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("failed to insert actor-scope matter");
+
+    let valid_run_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_runs (
+            id,
+            tenant_id,
+            matter_id,
+            principal_kind,
+            principal_id,
+            actor_user_id,
+            thread_id,
+            engine,
+            authority_source
+        ) VALUES (
+            $1, $2, $3, 'user', $4, $5, $6, 'pacgate', 'pacgate'
+        )",
+    )
+    .bind(valid_run_id)
+    .bind(tenant_id)
+    .bind(matter_id)
+    .bind(actor_id.to_string())
+    .bind(actor_id)
+    .bind(format!("thread-{valid_run_id}"))
+    .execute(&mut *transaction)
+    .await
+    .expect("same-tenant actor should be accepted");
+
+    sqlx::query("SAVEPOINT cross_tenant_actor")
+        .execute(&mut *transaction)
+        .await
+        .expect("failed to create cross-tenant actor savepoint");
+    let cross_tenant_actor = sqlx::query(
+        "INSERT INTO agent_runs (
+            id,
+            tenant_id,
+            matter_id,
+            principal_kind,
+            principal_id,
+            actor_user_id,
+            thread_id,
+            engine,
+            authority_source
+        ) VALUES (
+            $1, $2, $3, 'user', $4, $5, $6, 'pacgate', 'pacgate'
+        )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_id)
+    .bind(matter_id)
+    .bind(other_actor_id.to_string())
+    .bind(other_actor_id)
+    .bind(format!("thread-cross-tenant-{other_actor_id}"))
+    .execute(&mut *transaction)
+    .await;
+    let cross_tenant_actor_error =
+        rollback_after_result(&mut transaction, "cross_tenant_actor", cross_tenant_actor).await;
+
+    assert!(database_error_has_code(&cross_tenant_actor_error, "23503"));
+
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(actor_id)
+        .execute(&mut *transaction)
+        .await
+        .expect("deleting a run actor should not fail");
+
+    let actor_after_delete: Option<Uuid> =
+        sqlx::query_scalar("SELECT actor_user_id FROM agent_runs WHERE id = $1")
+            .bind(valid_run_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("failed to inspect actor after user deletion");
+
+    assert_eq!(actor_after_delete, None);
+
+    transaction
+        .rollback()
+        .await
+        .expect("failed to roll back actor-scope schema test transaction");
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deleting_referenced_document_cascades_artifact_reference() {
+    let pool = migrated_pool().await;
+    let mut transaction = pool
+        .begin()
+        .await
+        .expect("failed to begin artifact deletion schema test transaction");
+
+    let tenant_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let matter_id = Uuid::new_v4();
+    let run_id = Uuid::new_v4();
+    let document_id = Uuid::new_v4();
+
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+        .bind(tenant_id)
+        .bind("Run Artifact Delete Tenant")
+        .bind(format!("run-artifact-delete-{}", tenant_id))
+        .execute(&mut *transaction)
+        .await
+        .expect("failed to insert artifact deletion tenant");
+
+    sqlx::query("INSERT INTO users (id, tenant_id, email) VALUES ($1, $2, $3)")
+        .bind(user_id)
+        .bind(tenant_id)
+        .bind(format!("run-artifact-delete-{user_id}@example.test"))
+        .execute(&mut *transaction)
+        .await
+        .expect("failed to insert artifact deletion user");
+
+    sqlx::query(
+        "INSERT INTO matters (id, tenant_id, name, created_by)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(matter_id)
+    .bind(tenant_id)
+    .bind("Run Artifact Delete Matter")
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("failed to insert artifact deletion matter");
+
+    sqlx::query(
+        "INSERT INTO documents (
+            id,
+            tenant_id,
+            matter_id,
+            name,
+            storage_path,
+            owner_id
+        ) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(document_id)
+    .bind(tenant_id)
+    .bind(matter_id)
+    .bind("artifact-delete-source")
+    .bind(format!(
+        "tenants/{tenant_id}/matters/{matter_id}/docs/artifact-delete-source.docx"
+    ))
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("failed to insert artifact deletion document");
+
+    sqlx::query(
+        "INSERT INTO agent_runs (
+            id,
+            tenant_id,
+            matter_id,
+            principal_kind,
+            principal_id,
+            actor_user_id,
+            thread_id,
+            engine,
+            authority_source
+        ) VALUES (
+            $1, $2, $3, 'user', $4, $5, $6, 'pacgate', 'pacgate'
+        )",
+    )
+    .bind(run_id)
+    .bind(tenant_id)
+    .bind(matter_id)
+    .bind(user_id.to_string())
+    .bind(user_id)
+    .bind(format!("thread-{run_id}"))
+    .execute(&mut *transaction)
+    .await
+    .expect("failed to insert artifact deletion run");
+
+    sqlx::query(
+        "INSERT INTO agent_run_artifacts (
+            run_id,
+            tenant_id,
+            matter_id,
+            source_ref_id,
+            document_id,
+            purpose,
+            state
+        ) VALUES ($1, $2, $3, $4, $5, 'output', 'completed')",
+    )
+    .bind(run_id)
+    .bind(tenant_id)
+    .bind(matter_id)
+    .bind("native-artifact-1")
+    .bind(document_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("failed to insert run artifact reference");
+
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(document_id)
+        .execute(&mut *transaction)
+        .await
+        .expect("deleting a referenced document should cascade its artifact reference");
+
+    let artifact_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_run_artifacts
+         WHERE run_id = $1 AND source_ref_id = $2",
+    )
+    .bind(run_id)
+    .bind("native-artifact-1")
+    .fetch_one(&mut *transaction)
+    .await
+    .expect("failed to count artifact references after document deletion");
+
+    assert_eq!(artifact_count, 0);
+
+    transaction
+        .rollback()
+        .await
+        .expect("failed to roll back artifact deletion schema test transaction");
 }
