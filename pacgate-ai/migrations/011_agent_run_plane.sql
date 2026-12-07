@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     started_at           TIMESTAMPTZ,
     finished_at          TIMESTAMPTZ,
+    events_pruned_at     TIMESTAMPTZ,
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
     CONSTRAINT agent_runs_status_check CHECK (
@@ -68,6 +69,9 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     CONSTRAINT agent_runs_scope_unique
         UNIQUE (id, tenant_id, matter_id)
 );
+
+ALTER TABLE agent_runs
+    ADD COLUMN IF NOT EXISTS events_pruned_at TIMESTAMPTZ;
 
 -- The actor FK is declared outside CREATE TABLE so this migration also upgrades
 -- a database that applied Task 1's original global-user FK. SET NULL is scoped
@@ -109,6 +113,18 @@ CREATE INDEX idx_agent_runs_scope_status
         status,
         created_at
     );
+
+-- Terminal runs remain authoritative after their replay events age out. The
+-- partial marker lets bounded retention select each authority row exactly once.
+CREATE INDEX IF NOT EXISTS idx_agent_runs_terminal_event_retention
+    ON agent_runs (finished_at, id)
+    WHERE status IN (
+        'completed',
+        'failed',
+        'cancelled',
+        'interrupted_unknown'
+    )
+      AND events_pruned_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS agent_run_events (
     run_id          UUID NOT NULL,

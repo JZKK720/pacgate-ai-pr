@@ -226,6 +226,7 @@ pub struct RunRecord {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+    pub events_pruned_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 

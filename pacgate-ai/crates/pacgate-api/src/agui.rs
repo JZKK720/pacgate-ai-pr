@@ -329,7 +329,9 @@ pub(crate) async fn stream_persisted_run(
                     }
                 };
                 if events.is_empty() {
-                    if terminal_event.is_some() {
+                    if state.record.status.is_terminal()
+                        && (terminal_event.is_some() || state.record.events_pruned_at.is_some())
+                    {
                         return None;
                     }
                     if state.record.status.is_terminal() {

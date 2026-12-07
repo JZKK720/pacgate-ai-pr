@@ -7431,6 +7431,7 @@ async fn terminal_events_older_than_30_days_are_pruned() {
         .expect("terminal run authority remains queryable");
     assert_eq!(record.status, pacgate_api::RunStatus::Completed);
     assert_eq!(record.last_event_sequence, 2);
+    assert!(record.events_pruned_at.is_some());
 
     cleanup_fixture(&fixture).await;
 }
@@ -7478,6 +7479,7 @@ async fn retention_preserves_status_and_artifact_references() {
         .get_scoped(run_id, &scope)
         .await
         .expect("load run before retention");
+    assert!(before.events_pruned_at.is_none());
 
     let result = fixture
         .store
@@ -7502,6 +7504,7 @@ async fn retention_preserves_status_and_artifact_references() {
     assert_eq!(after.engine_run_id, before.engine_run_id);
     assert_eq!(after.engine_checkpoint_id, before.engine_checkpoint_id);
     assert_eq!(after.scope(), before.scope());
+    assert!(after.events_pruned_at.is_some());
 
     let artifact: (
         Option<String>,
@@ -7693,6 +7696,232 @@ async fn retention_handles_mixed_old_new_and_active_runs() {
         recent.iter().any(|event| event.kind == "RUN_FINISHED"),
         "the terminal event must remain intact for the retention window"
     );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_marks_zero_event_terminal_run_once() {
+    let fixture = run_plane_fixture().await;
+    let run_id = insert_retention_run(
+        &fixture,
+        "zero-event-authority",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(45)),
+        &[],
+    )
+    .await;
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+
+    let first = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("mark zero-event terminal authority");
+    assert_eq!(first.runs_examined, 1);
+    assert_eq!(first.events_deleted, 0);
+    let record = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("load marked zero-event authority");
+    assert!(
+        record.events_pruned_at.is_some(),
+        "selected zero-event terminal rows must persist pruning authority"
+    );
+
+    let second = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("already-marked authority must be skipped");
+    assert_eq!(second.runs_examined, 0);
+    assert_eq!(second.events_deleted, 0);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_migration_marker_and_partial_index_survive_rerun() {
+    let fixture = run_plane_fixture().await;
+    pacgate_tenant::run_migrations(fixture.store.pool())
+        .await
+        .expect("rerun run-plane migration once");
+    pacgate_tenant::run_migrations(fixture.store.pool())
+        .await
+        .expect("rerun run-plane migration twice");
+
+    let marker_type: Option<String> = sqlx::query_scalar(
+        "SELECT data_type
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'agent_runs'
+           AND column_name = 'events_pruned_at'",
+    )
+    .fetch_optional(fixture.store.pool())
+    .await
+    .expect("inspect retention marker column");
+    assert_eq!(marker_type.as_deref(), Some("timestamp with time zone"));
+
+    let index_definition: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND tablename = 'agent_runs'
+           AND indexname = 'idx_agent_runs_terminal_event_retention'",
+    )
+    .fetch_optional(fixture.store.pool())
+    .await
+    .expect("inspect retention partial index");
+    let index_definition = index_definition.expect("retention partial index");
+    assert!(
+        index_definition.contains("(finished_at, id)"),
+        "retention order index is missing: {index_definition}"
+    );
+    assert!(
+        index_definition.contains("events_pruned_at IS NULL"),
+        "retention authority marker is absent from the predicate: {index_definition}"
+    );
+
+    let mut transaction = fixture
+        .store
+        .pool()
+        .begin()
+        .await
+        .expect("begin retention plan transaction");
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *transaction)
+        .await
+        .expect("force indexed retention plan");
+    sqlx::query("SET LOCAL enable_bitmapscan = off")
+        .execute(&mut *transaction)
+        .await
+        .expect("force ordinary index scan in retention plan");
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "EXPLAIN (FORMAT JSON)
+         SELECT id, tenant_id, matter_id
+         FROM agent_runs
+         WHERE status IN (
+                 'completed',
+                 'failed',
+                 'cancelled',
+                 'interrupted_unknown'
+               )
+           AND finished_at < $1
+           AND events_pruned_at IS NULL
+         ORDER BY finished_at, id
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(chrono::Utc::now() - chrono::Duration::days(30))
+    .bind(i64::try_from(pacgate_api::run_store::RUN_EVENT_RETENTION_BATCH_RUNS).unwrap())
+    .fetch_one(&mut *transaction)
+    .await
+    .expect("explain bounded retention candidate query");
+    let plan = plan.to_string();
+    assert!(
+        plan.contains("idx_agent_runs_terminal_event_retention"),
+        "retention candidate query did not use the partial index: {plan}"
+    );
+    transaction
+        .rollback()
+        .await
+        .expect("roll back retention plan transaction");
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn pruned_terminal_reconnect_finishes_after_replay_audit() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let run_id = insert_retention_run(
+        &fixture,
+        "pruned-reconnect",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(45)),
+        &["RUN_STARTED", "RUN_FINISHED"],
+    )
+    .await;
+    let pruned = fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("prune terminal replay history");
+    assert_eq!(pruned.runs_examined, 1);
+    assert_eq!(pruned.events_deleted, 2);
+
+    let uri = format!("/api/runs/{run_id}/events");
+    let replay_id = "retention-authority-reconnect";
+    let reconnect = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &uri,
+        None,
+        &[
+            (header::ACCEPT.as_str(), "text/event-stream"),
+            ("last-event-id", "2"),
+            ("x-pacgate-replay-id", replay_id),
+        ],
+    )
+    .await;
+    assert_eq!(reconnect.status(), StatusCode::OK);
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        axum::body::to_bytes(reconnect.into_body(), usize::MAX),
+    )
+    .await
+    .expect("pruned terminal SSE must finish rather than wait forever")
+    .expect("read pruned terminal reconnect");
+    let text = sse_text(&body);
+    assert_eq!(
+        sse_event_ids(&body),
+        [3],
+        "the reconnect audit may be delivered once after pruning: {text}"
+    );
+    assert!(text.contains("\"action\":\"replay\""));
+    assert!(!text.contains("RUN_FINISHED"));
+    assert!(!text.contains("RUN_ERROR"));
+
+    let repeated = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &uri,
+        None,
+        &[
+            (header::ACCEPT.as_str(), "text/event-stream"),
+            ("last-event-id", "3"),
+            ("x-pacgate-replay-id", replay_id),
+        ],
+    )
+    .await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+    let repeated_body = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        axum::body::to_bytes(repeated.into_body(), usize::MAX),
+    )
+    .await
+    .expect("idempotent reconnect to pruned authority must finish")
+    .expect("read idempotent pruned reconnect");
+    assert!(sse_event_ids(&repeated_body).is_empty());
+
+    let replay_audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1
+           AND event_source = 'run_plane'
+           AND payload #>> '{value,action}' = 'replay'",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count retained reconnect audit");
+    assert_eq!(replay_audit_count, 1);
 
     cleanup_fixture(&fixture).await;
 }
