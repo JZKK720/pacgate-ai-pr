@@ -3673,6 +3673,49 @@ if (-not $Update) {
     }
 }
 
+# 7h. Reconcile qm's live model registry.
+#
+# The tracked qm.config.jsonc describes the desired role split, but qm persists the
+# custom provider and org base model in Postgres. Re-staging files at step 7f or
+# changing PI_MODEL in .env does not migrate that runtime state, so a legacy AIPC
+# can keep MiniMax as its sole effective picker choice after every -Update even
+# though the tracked defaults now name Inkling as the master and register all
+# three cloud models. The same mismatch also affects a first install if setup-qm
+# starts core without performing this live reconciliation.
+#
+# This is idempotent and does not restart qm. The registration script only updates
+# the live custom-provider record and org base-model pointer after authenticating
+# through qm's admin API.
+$qmProviderRuntime = Join-Path $PSScriptRoot 'qm-pacgate'
+$qmProviderScript = Join-Path $qmProviderRuntime 'register-ollama-provider.ps1'
+$qmCoreRunning = @(Invoke-WithNativeStderr {
+    docker ps --filter 'name=^qm-pacgate-core$' --format '{{.Names}}' 2>$null
+}) -contains 'qm-pacgate-core'
+
+if ($qmCoreRunning -and (Test-Path -LiteralPath $qmProviderScript)) {
+    Write-Host "`nReconciling qm's live Ollama model provider..." -ForegroundColor Cyan
+    & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $qmProviderScript `
+        -Model 'inkling-2-small:cloud'
+    $qmProviderExit = $LASTEXITCODE
+    if ($qmProviderExit -eq 0) {
+        Write-Host '[OK] qm Ollama provider reconciled: Inkling master plus all three cloud models' -ForegroundColor Green
+    }
+    elseif ($qmProviderExit -eq 2) {
+        Write-Host '[WARN] qm provider reconciliation could not be checked; live picker state may still be stale.' -ForegroundColor Yellow
+        Write-Host "       Run: .\qm-pacgate\register-ollama-provider.ps1 -Model 'inkling-2-small:cloud'" -ForegroundColor Yellow
+    }
+    else {
+        throw "qm Ollama provider reconciliation failed with exit $qmProviderExit."
+    }
+}
+elseif (-not $qmCoreRunning) {
+    Write-Host '[WARN] qm core is not running; skipped live Ollama provider reconciliation.' -ForegroundColor Yellow
+    Write-Host "       After qm starts, run: .\qm-pacgate\register-ollama-provider.ps1 -Model 'inkling-2-small:cloud'" -ForegroundColor Yellow
+}
+else {
+    Write-Host '[WARN] qm provider script is missing; live picker state was not reconciled.' -ForegroundColor Yellow
+}
+
 # 8. Wait for health
 Write-Host "`nWaiting for services to start..." -ForegroundColor Cyan
 Start-Sleep -Seconds 10

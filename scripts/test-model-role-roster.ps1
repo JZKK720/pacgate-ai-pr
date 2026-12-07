@@ -21,6 +21,7 @@ $bundle = Get-Content (Join-Path $repo 'deploy\client-bundle\compose.bundle.yaml
 $qmConfig = Get-Content (Join-Path $repo 'deploy\qm-pacgate\qm.config.jsonc') -Raw
 $qmCompose = Get-Content (Join-Path $repo 'deploy\qm-pacgate\compose.qm.yaml') -Raw
 $provider = Get-Content (Join-Path $repo 'deploy\qm-pacgate\register-ollama-provider.ps1') -Raw
+$installer = Get-Content (Join-Path $repo 'deploy\client-bundle\install.ps1') -Raw
 
 Check 'Rust Main fallback is Inkling Small' `
     ($core -match 'pub const DEFAULT_MAIN_TAG:[^=]*=\s*"inkling-2-small:cloud"')
@@ -49,6 +50,12 @@ foreach ($tag in $registered) {
     Check "QM provider keeps $tag registered" `
         ($provider -match [regex]::Escape($tag))
 }
+
+Check 'legacy update reconciles the live QM provider registry' `
+    ($installer -match 'register-ollama-provider\.ps1')
+Check 'legacy update selects Inkling as the QM org base model' `
+    ($installer -match 'register-ollama-provider\.ps1' -and
+     $installer -match '-Model\s+''inkling-2-small:cloud''')
 
 Check 'Nemotron remains pacgate-api Mid' `
     ($core -match 'pub const DEFAULT_MID_TAG:[^=]*=\s*"nemotron-3\.5-bolt:e4b-q8_0"')
