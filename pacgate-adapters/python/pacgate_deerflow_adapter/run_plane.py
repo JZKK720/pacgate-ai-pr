@@ -70,6 +70,9 @@ class PacgateRunPlaneAdapter:
         self._seen_event_ids: set[str] = set()
         self._ordinal = 0
         self._journal_generation = 0
+        # Content key -> ordinal. A replay of the identical event must land on
+        # the same deterministic event id so the server can deduplicate it.
+        self._ordinal_by_fingerprint: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     # Construction
@@ -238,18 +241,39 @@ class PacgateRunPlaneAdapter:
 
         The worker does not track event ordinals; the adapter owns the counter
         so a replay of the same frame sequence yields the same event ids and is
-        deduplicated server-side.
+        deduplicated server-side. Events already delivered by this process are
+        dropped before ordinals are allocated, so a no-op republish does not
+        shift the ordinal sequence of genuinely new events.
         """
         stamped: list[dict[str, Any]] = []
-        ordinal = self.next_ordinals(len(events))
-        for index, event in enumerate(events):
+        for event in events:
             item = dict(event)
-            item.setdefault("ordinal", ordinal + index)
-            item.setdefault("journalGeneration", self._journal_generation)
-            if checkpoint_id and "checkpointId" not in item:
-                item["checkpointId"] = checkpoint_id
             if "type" in item and "eventType" not in item:
                 item["eventType"] = item.pop("type")
+            event_type = item.get("eventType")
+            generation = item.get("journalGeneration", self._journal_generation)
+            checkpoint = item.get("checkpointId")
+            if checkpoint_id and "checkpointId" not in item:
+                checkpoint = checkpoint_id
+                item["checkpointId"] = checkpoint
+            fingerprint = json.dumps(
+                {
+                    "t": event_type,
+                    "g": generation if isinstance(generation, int) else 0,
+                    "c": checkpoint,
+                    "p": item.get("payload"),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            if "ordinal" not in item:
+                cached = self._ordinal_by_fingerprint.get(fingerprint)
+                if cached is None:
+                    cached = self._ordinal
+                    self._ordinal += 1
+                    self._ordinal_by_fingerprint[fingerprint] = cached
+                item["ordinal"] = cached
             stamped.append(item)
         return self.publish_events(stamped)
 
@@ -261,9 +285,15 @@ class PacgateRunPlaneAdapter:
         )
 
     def publish_events(self, events: Sequence[Mapping[str, Any]]) -> int:
-        """Send events, dropping ones already sent by this process. Returns count sent."""
+        """Send events, dropping ones already sent by this process. Returns count sent.
+
+        An event id is only remembered after the server accepts the batch. A
+        transport or 5xx failure therefore leaves the events eligible for retry,
+        which is what makes replay after a network gap lossless.
+        """
         self._binding_run_id()
         batch: list[dict[str, Any]] = []
+        batch_ids: list[str] = []
         for event in events:
             event_type = event.get("eventType")
             if not isinstance(event_type, str) or not event_type:
@@ -279,7 +309,6 @@ class PacgateRunPlaneAdapter:
             )
             if event_id in self._seen_event_ids:
                 continue
-            self._seen_event_ids.add(event_id)
             item: dict[str, Any] = {
                 "engineEventId": event_id,
                 "type": event_type,
@@ -289,12 +318,42 @@ class PacgateRunPlaneAdapter:
             if isinstance(operation_id, str) and operation_id:
                 item["operationId"] = operation_id
             batch.append(item)
+            batch_ids.append(event_id)
         if not batch:
             return 0
         path = f"{self._run_path('/engine-events')}?{self._matter_query()}"
         response = self._client.post(path, json={"events": batch})
         self._json(response, "engine event batch")
+        self._seen_event_ids.update(batch_ids)
         return len(batch)
+
+    def note_delivery_gap(self, *, from_event_id: str, to_event_id: str, reason: str) -> None:
+        """Publish an explicit evidence-gap marker for an unrecoverable range.
+
+        Used when the engine cannot replay a range to the caller (journal
+        truncated, restart lost ordinal state, transport kept failing). The
+        marker carries only the boundary ids and a machine-readable reason —
+        never synthesized content.
+        """
+        for value in (from_event_id, to_event_id, reason):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("evidence gap requires non-empty from/to/reason")
+        self.publish_events(
+            [
+                {
+                    "eventType": "CUSTOM",
+                    "journalGeneration": self._journal_generation,
+                    "payload": {
+                        "name": "evidence_gap",
+                        "value": {
+                            "fromSourceEventId": from_event_id,
+                            "toSourceEventId": to_event_id,
+                            "reason": reason,
+                        },
+                    },
+                }
+            ]
+        )
 
     def sync_state(self, state: Mapping[str, Any]) -> dict[str, Any]:
         """Report the engine's observed state; the engine remains authoritative."""

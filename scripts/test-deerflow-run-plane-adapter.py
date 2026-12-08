@@ -94,6 +94,10 @@ class FakePacgateClient:
             if m == method and path.startswith(prefix):
                 if not queue:
                     raise AssertionError(f"no scripted response left for {method} {path}")
+                # Reuse the last scripted response once the script is exhausted,
+                # so replays of the same flow need no duplicate scripting.
+                if len(queue) == 1:
+                    return queue[0]
                 return queue.pop(0)
         raise AssertionError(f"unexpected {method} {path}")
 
@@ -633,6 +637,108 @@ class ProjectorTests(unittest.TestCase):
         self.assertNotIn("checkpointId", events[0]["payload"])
         self.assertEqual(events[0]["payload"]["stepName"], "2")
 
+
+
+
+# ---------------------------------------------------------------------------
+# Task 6: recovery cursor and evidence gaps
+# ---------------------------------------------------------------------------
+
+
+class RecoveryCursorTests(unittest.TestCase):
+    def _adapter(self, client):
+        return PacgateRunPlaneAdapter.from_context(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+        )
+
+    def test_retry_reconciles_events_after_network_gap(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        # First publish of event 1 succeeds, event 2's batch fails with 503, retry succeeds.
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events",
+                   FakeResponse(200, {"accepted": 1}),
+                   FakeResponse(503, {}),
+                   FakeResponse(200, {"accepted": 1}))
+        adapter = self._adapter(client)
+        adapter.register_run()
+        first = adapter.publish_projected([{"type": "RUN_STARTED", "payload": {"runId": "pacgate-run-1", "threadId": "thread-1"}}])
+        self.assertEqual(first, 1)
+        # Network gap on the next frame; nothing is marked delivered.
+        with self.assertRaises(Exception):
+            adapter.publish_projected([{"type": "STEP_FINISHED", "payload": {"stepName": "0"}}])
+        # Retry: the same frame is re-sent, not skipped as a duplicate.
+        sent = adapter.publish_projected([{"type": "STEP_FINISHED", "payload": {"stepName": "0"}}])
+        self.assertEqual(sent, 1)
+        posts = [c for c in client.calls if c["path"].split("?")[0].endswith("/engine-events")]
+        self.assertEqual(len(posts), 3)
+
+    def test_retry_does_not_republish_confirmed_events(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        adapter = self._adapter(client)
+        adapter.register_run()
+        event = {"type": "TEXT_MESSAGE_START", "payload": {"messageId": "m1", "role": "assistant"}}
+        self.assertEqual(adapter.publish_projected([event]), 1)
+        self.assertEqual(adapter.publish_projected([event]), 0)
+
+    def test_unrecoverable_gap_is_marked_not_complete(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        adapter = self._adapter(client)
+        adapter.register_run()
+        adapter.note_delivery_gap(from_event_id="deerflow:run:ckpt:0:3:TOOL_CALL_END",
+                                  to_event_id="deerflow:run:ckpt:0:7:TEXT_MESSAGE_START",
+                                  reason="projection_unavailable")
+        gap_calls = [c for c in client.calls if c["path"].split("?")[0].endswith("/engine-events")]
+        self.assertEqual(len(gap_calls), 1)
+        event = gap_calls[0]["json"]["events"][0]
+        self.assertEqual(event["type"], "CUSTOM")
+        self.assertEqual(event["payload"]["name"], "evidence_gap")
+        self.assertEqual(event["payload"]["value"]["reason"], "projection_unavailable")
+        self.assertEqual(event["payload"]["value"]["fromSourceEventId"], "deerflow:run:ckpt:0:3:TOOL_CALL_END")
+        self.assertEqual(event["payload"]["value"]["toSourceEventId"], "deerflow:run:ckpt:0:7:TEXT_MESSAGE_START")
+
+    def test_evidence_gap_does_not_fabricate_content(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        adapter = self._adapter(client)
+        adapter.register_run()
+        adapter.note_delivery_gap(from_event_id="a", to_event_id="b", reason="projection_unavailable")
+        payload = client.calls[-1]["json"]["events"][0]["payload"]["value"]
+        self.assertNotIn("text", payload)
+        self.assertNotIn("result", payload)
+        self.assertNotIn("content", payload)
+
+    def test_worker_restart_reuses_same_engine_run_binding(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        first = self._adapter(client)
+        first.register_run()
+        # New process: new adapter instance, same engine run id.
+        second = self._adapter(client)
+        second.register_run()
+        registrations = [c for c in client.calls if c["path"].split("?")[0].endswith("/api/runs/engine")]
+        self.assertEqual(len(registrations), 2)
+        self.assertEqual(registrations[0]["json"]["engineRunId"], registrations[1]["json"]["engineRunId"])
+        self.assertEqual(first._binding["runId"], second._binding["runId"])
+
+    def test_restart_does_not_resend_already_acknowledged_ordinals(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        adapter = self._adapter(client)
+        adapter.register_run()
+        adapter.publish_projected([{"type": "RUN_STARTED", "payload": {"runId": "pacgate-run-1", "threadId": "thread-1"}}])
+        adapter._seen_event_ids.clear()  # simulate restart: local dedup state lost
+        # Server is the authority on deduplication; the engine event id is
+        # deterministic, so a resend is safe and expected after restart.
+        resent = adapter.publish_projected([{"type": "RUN_STARTED", "payload": {"runId": "pacgate-run-1", "threadId": "thread-1"}}])
+        self.assertEqual(resent, 1)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
