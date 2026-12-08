@@ -65,9 +65,8 @@ pub struct EngineRunResponse {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EngineEventInput {
-    #[serde(alias = "eventId", alias = "id")]
     pub engine_event_id: String,
-    #[serde(rename = "type", alias = "eventType", alias = "kind")]
+    #[serde(rename = "type")]
     pub event_type: String,
     #[serde(default)]
     pub payload: Value,
@@ -84,7 +83,6 @@ pub struct EngineEventBatch {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EngineStateInput {
-    #[serde(alias = "outcome")]
     pub status: String,
     #[serde(default)]
     pub checkpoint_id: Option<String>,

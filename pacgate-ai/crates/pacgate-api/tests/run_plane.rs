@@ -1746,16 +1746,34 @@ async fn same_engine_event_id_is_scoped_by_event_source() {
             run_id,
             scope: scope.clone(),
             kind: "STEP_STARTED".to_string(),
-            payload: serde_json::json!({ "stepName": "same-source-retry" }),
+            payload: serde_json::json!({ "stepName": "engine-source" }),
             engine_event_id: Some(engine_event_id.to_string()),
             operation_id: None,
             event_source: pacgate_api::RunEventSource::Engine,
             redaction_class: pacgate_api::RunEventRedaction::Safe,
         })
         .await
-        .expect("same-source retry keeps Task 5 idempotency");
+        .expect("identical same-source retry keeps event idempotency");
     assert_eq!(engine_retry.sequence, first_engine.sequence);
     assert_eq!(engine_retry.payload, first_engine.payload);
+    let changed_retry = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({ "stepName": "changed-source-retry" }),
+            engine_event_id: Some(engine_event_id.to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect_err("a changed retry cannot replace an existing event");
+    assert!(matches!(
+        changed_retry,
+        pacgate_api::RunStoreError::EventIdConflict
+    ));
     fixture
         .store
         .append(pacgate_api::RunEventDraft {
@@ -3232,7 +3250,7 @@ async fn run_append_allocates_sequences_and_recovers_engine_retries() {
             run_id,
             scope: scope.clone(),
             kind: "STEP_STARTED".to_string(),
-            payload: serde_json::json!({ "stepName": "retry-must-not-replace" }),
+            payload: serde_json::json!({ "stepName": "round-1" }),
             engine_event_id: Some("engine-step-1".to_string()),
             operation_id: None,
             event_source: pacgate_api::RunEventSource::Engine,
@@ -3242,6 +3260,24 @@ async fn run_append_allocates_sequences_and_recovers_engine_retries() {
         .expect("recover duplicate engine event");
     assert_eq!(retry.sequence, first.sequence);
     assert_eq!(retry.payload, first.payload);
+    let changed_retry = fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "STEP_STARTED".to_string(),
+            payload: serde_json::json!({ "stepName": "retry-must-not-replace" }),
+            engine_event_id: Some("engine-step-1".to_string()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect_err("changed retry must conflict");
+    assert!(matches!(
+        changed_retry,
+        pacgate_api::RunStoreError::EventIdConflict
+    ));
 
     let second = fixture
         .store
@@ -3414,14 +3450,14 @@ async fn run_append_batch_rolls_back_and_recovers_without_mixing_message_ids() {
     let replayed = fixture
         .store
         .append_batch(vec![
-            draft(0, "TEXT_MESSAGE_START", "different-message-id", None),
+            draft(0, "TEXT_MESSAGE_START", "message-retry", None),
             draft(
                 1,
                 "TEXT_MESSAGE_CONTENT",
-                "different-message-id",
-                Some("replacement must not win"),
+                "message-retry",
+                Some("complete content"),
             ),
-            draft(2, "TEXT_MESSAGE_END", "different-message-id", None),
+            draft(2, "TEXT_MESSAGE_END", "message-retry", None),
         ])
         .await
         .expect("recover the complete event group by engine IDs");
@@ -3446,6 +3482,24 @@ async fn run_append_batch_rolls_back_and_recovers_without_mixing_message_ids() {
     assert!(replayed
         .iter()
         .all(|event| event.payload["messageId"] == "message-retry"));
+    let changed_replay = fixture
+        .store
+        .append_batch(vec![
+            draft(0, "TEXT_MESSAGE_START", "different-message-id", None),
+            draft(
+                1,
+                "TEXT_MESSAGE_CONTENT",
+                "different-message-id",
+                Some("replacement must not win"),
+            ),
+            draft(2, "TEXT_MESSAGE_END", "different-message-id", None),
+        ])
+        .await
+        .expect_err("changed event group must not reuse persisted engine IDs");
+    assert!(matches!(
+        changed_replay,
+        pacgate_api::RunStoreError::EventIdConflict
+    ));
 
     let stored = fixture
         .store
@@ -9433,6 +9487,11 @@ async fn deerflow_engine_registration_is_idempotent_and_server_owned() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, "RUN_STARTED");
     assert_eq!(events[0].event_source, pacgate_api::RunEventSource::Engine);
+    let expected_registration_event_id = format!("run-plane:engine-registration:{run_id}");
+    assert_eq!(
+        events[0].engine_event_id.as_deref(),
+        Some(expected_registration_event_id.as_str())
+    );
 
     cleanup_fixture(&fixture).await;
 }
@@ -9492,14 +9551,19 @@ async fn deerflow_engine_events_allocate_sequences_and_deduplicate_by_source() {
     let batch = serde_json::json!({
         "events": [
             {
-                "engineEventId": "deerflow:deerflow-events-1:step-1",
+                "engineEventId": "step-1",
                 "type": "STEP_STARTED",
-                "payload": { "stepName": "research" }
+                "payload": { "runId": run_id, "stepName": "research" }
             },
             {
-                "engineEventId": "deerflow:deerflow-events-1:step-2",
+                "engineEventId": "step-2",
                 "type": "STEP_FINISHED",
-                "payload": { "stepName": "research" },
+                "payload": {
+                    "runId": run_id,
+                    "stepName": "research",
+                    "toolCallCount": 1,
+                    "hadError": false
+                },
                 "operationId": "deerflow-operation-2"
             }
         ]
@@ -9552,6 +9616,14 @@ async fn deerflow_engine_events_allocate_sequences_and_deduplicate_by_source() {
         event.event_source == pacgate_api::RunEventSource::Engine
             && event.redaction_class == pacgate_api::RunEventRedaction::Safe
     }));
+    assert_eq!(
+        events[1].engine_event_id.as_deref(),
+        Some("engine:deerflow:step-1")
+    );
+    assert_eq!(
+        events[2].engine_event_id.as_deref(),
+        Some("engine:deerflow:step-2")
+    );
 
     let rejected = lifecycle_request(
         &fixture,
@@ -9562,15 +9634,584 @@ async fn deerflow_engine_events_allocate_sequences_and_deduplicate_by_source() {
         ),
         Some(serde_json::json!({
             "events": [{
-                "engineEventId": "deerflow:deerflow-events-1:forged-sequence",
+                "engineEventId": "forged-sequence",
                 "type": "CUSTOM",
-                "payload": { "name": "forbidden" },
+                "payload": { "name": "evidence_gap", "value": { "reason": "forged" } },
                 "sequence": 1
             }]
         })),
     )
     .await;
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_event_contract_accepts_canonical_replay_types() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-event-contract",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let batch = serde_json::json!({
+        "events": [
+            {
+                "engineEventId": "contract-run-started",
+                "type": "RUN_STARTED",
+                "payload": {
+                    "runId": run_id,
+                    "threadId": "deerflow-thread-123",
+                    "protocolVersion": "1.0"
+                }
+            },
+            {
+                "engineEventId": "contract-step-started",
+                "type": "STEP_STARTED",
+                "payload": {
+                    "runId": run_id,
+                    "stepName": "research",
+                    "round": 1
+                }
+            },
+            {
+                "engineEventId": "contract-step-finished",
+                "type": "STEP_FINISHED",
+                "payload": {
+                    "runId": run_id,
+                    "stepName": "research",
+                    "toolCallCount": 1,
+                    "hadError": false
+                }
+            },
+            {
+                "engineEventId": "contract-state-snapshot",
+                "type": "STATE_SNAPSHOT",
+                "payload": {
+                    "runId": run_id,
+                    "snapshot": { "checkpointId": "checkpoint-1" }
+                }
+            },
+            {
+                "engineEventId": "contract-state-delta",
+                "type": "STATE_DELTA",
+                "payload": {
+                    "runId": run_id,
+                    "delta": [
+                        { "op": "replace", "path": "/phase", "value": "researching" }
+                    ]
+                }
+            },
+            {
+                "engineEventId": "contract-tool-start",
+                "type": "TOOL_CALL_START",
+                "payload": {
+                    "runId": run_id,
+                    "toolCallId": "tool-call-1",
+                    "toolCallName": "search",
+                    "operationId": "operation-1"
+                },
+                "operationId": "operation-1"
+            },
+            {
+                "engineEventId": "contract-tool-args",
+                "type": "TOOL_CALL_ARGS",
+                "payload": {
+                    "runId": run_id,
+                    "toolCallId": "tool-call-1",
+                    "toolCallName": "search",
+                    "operationId": "operation-1",
+                    "delta": "{\"query\":\"safe\"}"
+                },
+                "operationId": "operation-1"
+            },
+            {
+                "engineEventId": "contract-tool-end",
+                "type": "TOOL_CALL_END",
+                "payload": {
+                    "runId": run_id,
+                    "toolCallId": "tool-call-1",
+                    "toolCallName": "search",
+                    "operationId": "operation-1"
+                },
+                "operationId": "operation-1"
+            },
+            {
+                "engineEventId": "contract-text-start",
+                "type": "TEXT_MESSAGE_START",
+                "payload": {
+                    "runId": run_id,
+                    "messageId": "message-1",
+                    "role": "assistant"
+                }
+            },
+            {
+                "engineEventId": "contract-text-content",
+                "type": "TEXT_MESSAGE_CONTENT",
+                "payload": {
+                    "runId": run_id,
+                    "messageId": "message-1",
+                    "delta": "bounded text"
+                }
+            },
+            {
+                "engineEventId": "contract-text-end",
+                "type": "TEXT_MESSAGE_END",
+                "payload": {
+                    "runId": run_id,
+                    "messageId": "message-1"
+                }
+            },
+            {
+                "engineEventId": "contract-custom-openui",
+                "type": "CUSTOM",
+                "payload": {
+                    "runId": run_id,
+                    "name": "openui",
+                    "value": { "source": "openui replay-safe source" }
+                }
+            },
+            {
+                "engineEventId": "contract-custom-gap",
+                "type": "CUSTOM",
+                "payload": {
+                    "name": "evidence_gap",
+                    "value": { "reason": "unobserved source range" }
+                }
+            }
+        ]
+    });
+    let accepted = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(batch.clone()),
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let accepted = response_json(accepted).await;
+    assert_eq!(
+        accepted.as_array().expect("engine event response").len(),
+        13
+    );
+    assert!(accepted
+        .as_array()
+        .expect("engine event response")
+        .iter()
+        .all(|event| event["engineEventId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("engine:deerflow:"))));
+
+    let repeated = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(batch),
+    )
+    .await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+    let repeated = response_json(repeated).await;
+    assert_eq!(
+        repeated, accepted,
+        "identical retries return persisted events"
+    );
+
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_run_events WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("count canonical engine events");
+    assert_eq!(event_count, 14, "registration plus thirteen unique events");
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_event_contract_rejects_unsafe_payloads_and_terminal_lifecycle() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-event-validation",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let uri = format!(
+        "/api/runs/{run_id}/engine-events?matter_id={}",
+        fixture.matter_a
+    );
+
+    let terminal = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "events": [{
+                "engineEventId": "raw-run-finished",
+                "type": "RUN_FINISHED",
+                "payload": { "runId": run_id, "result": { "source": "deerflow" } }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(terminal.status(), StatusCode::BAD_REQUEST);
+    let terminal = response_json(terminal).await;
+    assert_eq!(
+        terminal["error"]["message"],
+        "invalid engine event type for this phase"
+    );
+
+    let mut oversized_custom_value = serde_json::Map::new();
+    for index in 0..12 {
+        oversized_custom_value.insert(format!("field{index}"), serde_json::json!("x".repeat(6000)));
+    }
+    let rejected_events = vec![
+        serde_json::json!({
+            "engineEventId": "raw-run-error",
+            "type": "RUN_ERROR",
+            "payload": { "runId": run_id, "message": "raw terminal" }
+        }),
+        serde_json::json!({
+            "engineEventId": "unknown-event-kind",
+            "type": "RAW_PROVIDER_EVENT",
+            "payload": {}
+        }),
+        serde_json::json!({
+            "engineEventId": "non-object-payload",
+            "type": "STEP_STARTED",
+            "payload": "not-an-object"
+        }),
+        serde_json::json!({
+            "engineEventId": "unsupported-payload-field",
+            "type": "STEP_STARTED",
+            "payload": { "stepName": "research", "rawProvider": { "secret": true } }
+        }),
+        serde_json::json!({
+            "engineEventId": "missing-step-name",
+            "type": "STEP_STARTED",
+            "payload": { "runId": run_id }
+        }),
+        serde_json::json!({
+            "engineEventId": "missing-message-id",
+            "type": "TEXT_MESSAGE_CONTENT",
+            "payload": { "delta": "text without an identity" }
+        }),
+        serde_json::json!({
+            "engineEventId": "missing-tool-id",
+            "type": "TOOL_CALL_START",
+            "payload": { "toolCallName": "search" }
+        }),
+        serde_json::json!({
+            "engineEventId": "unapproved-custom",
+            "type": "CUSTOM",
+            "payload": { "name": "raw_provider", "value": {} }
+        }),
+        serde_json::json!({
+            "engineEventId": "custom-non-object-value",
+            "type": "CUSTOM",
+            "payload": { "name": "evidence_gap", "value": "not-an-object" }
+        }),
+        serde_json::json!({
+            "engineEventId": "oversized-string",
+            "type": "TEXT_MESSAGE_CONTENT",
+            "payload": {
+                "messageId": "message-oversized",
+                "delta": "z".repeat(8193)
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "oversized-payload",
+            "type": "CUSTOM",
+            "payload": {
+                "name": "evidence_gap",
+                "value": oversized_custom_value
+            }
+        }),
+    ];
+    for event in rejected_events {
+        let response = lifecycle_request(
+            &fixture,
+            "POST",
+            &uri,
+            Some(serde_json::json!({ "events": [event] })),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "unsafe engine event must be rejected"
+        );
+    }
+
+    let too_long_id = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "events": [{
+                "engineEventId": "x".repeat(481),
+                "type": "STEP_STARTED",
+                "payload": { "stepName": "bounded-id" }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(too_long_id.status(), StatusCode::BAD_REQUEST);
+
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_run_events WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("count events after rejected input");
+    assert_eq!(event_count, 1, "invalid input may not enter the journal");
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_event_ids_are_namespaced_and_changed_retries_conflict() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-event-identity",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let terminal_like_raw_id = format!("run-plane:terminal:completed:{run_id}");
+    fixture
+        .store
+        .append(pacgate_api::RunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "CUSTOM".to_string(),
+            payload: serde_json::json!({
+                "name": "run_status",
+                "value": { "status": "running" }
+            }),
+            engine_event_id: Some(terminal_like_raw_id.clone()),
+            operation_id: None,
+            event_source: pacgate_api::RunEventSource::Engine,
+            redaction_class: pacgate_api::RunEventRedaction::Safe,
+        })
+        .await
+        .expect("seed a server-owned terminal-like identity");
+
+    let collision = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(serde_json::json!({
+            "events": [{
+                "engineEventId": terminal_like_raw_id,
+                "type": "STEP_STARTED",
+                "payload": { "runId": run_id, "stepName": "external-event" }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(collision.status(), StatusCode::OK);
+    let collision = response_json(collision).await;
+    assert_eq!(
+        collision[0]["engineEventId"],
+        format!("engine:deerflow:run-plane:terminal:completed:{run_id}")
+    );
+    assert_eq!(collision[0]["type"], "STEP_STARTED");
+
+    let retry_body = serde_json::json!({
+        "events": [{
+            "engineEventId": "changed-retry",
+            "type": "STEP_STARTED",
+            "payload": { "runId": run_id, "stepName": "first-shape" },
+            "operationId": "operation-1"
+        }]
+    });
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(retry_body.clone()),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = response_json(first).await;
+
+    let identical = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(retry_body),
+    )
+    .await;
+    assert_eq!(identical.status(), StatusCode::OK);
+    let identical = response_json(identical).await;
+    assert_eq!(identical, first);
+
+    for changed in [
+        serde_json::json!({
+            "events": [{
+                "engineEventId": "changed-retry",
+                "type": "STEP_STARTED",
+                "payload": { "runId": run_id, "stepName": "different-shape" },
+                "operationId": "operation-1"
+            }]
+        }),
+        serde_json::json!({
+            "events": [{
+                "engineEventId": "changed-retry",
+                "type": "STEP_STARTED",
+                "payload": { "runId": run_id, "stepName": "first-shape" },
+                "operationId": "operation-2"
+            }]
+        }),
+    ] {
+        let conflict = lifecycle_request(
+            &fixture,
+            "POST",
+            &format!(
+                "/api/runs/{run_id}/engine-events?matter_id={}",
+                fixture.matter_a
+            ),
+            Some(changed),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    }
+
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list namespaced engine events");
+    assert_eq!(events.len(), 4);
+    assert!(events
+        .iter()
+        .any(|event| event.engine_event_id.as_deref() == Some("engine:deerflow:changed-retry")));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_dtos_require_canonical_fields() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-canonical-dtos",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id = registered["runId"].as_str().expect("public run id");
+    let event_uri = format!(
+        "/api/runs/{run_id}/engine-events?matter_id={}",
+        fixture.matter_a
+    );
+
+    for event in [
+        serde_json::json!({
+            "eventId": "legacy-event-id",
+            "type": "STEP_STARTED",
+            "payload": { "stepName": "research" }
+        }),
+        serde_json::json!({
+            "id": "legacy-id",
+            "type": "STEP_STARTED",
+            "payload": { "stepName": "research" }
+        }),
+        serde_json::json!({
+            "engineEventId": "legacy-event-type",
+            "eventType": "STEP_STARTED",
+            "payload": { "stepName": "research" }
+        }),
+        serde_json::json!({
+            "engineEventId": "legacy-kind",
+            "kind": "STEP_STARTED",
+            "payload": { "stepName": "research" }
+        }),
+    ] {
+        let rejected = lifecycle_request(
+            &fixture,
+            "POST",
+            &event_uri,
+            Some(serde_json::json!({ "events": [event] })),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let state_alias = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-state?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(serde_json::json!({
+            "outcome": "cancelled",
+            "checkpointId": "checkpoint-alias"
+        })),
+    )
+    .await;
+    assert_eq!(state_alias.status(), StatusCode::BAD_REQUEST);
+
+    let cancel_alias = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-cancel-ack?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(serde_json::json!({ "outcome": "cancelled" })),
+    )
+    .await;
+    assert_eq!(cancel_alias.status(), StatusCode::BAD_REQUEST);
 
     cleanup_fixture(&fixture).await;
 }
@@ -9622,7 +10263,7 @@ async fn deerflow_engine_state_and_cancel_ack_only_project_source_observations()
             fixture.matter_a
         ),
         Some(serde_json::json!({
-            "outcome": "cancelled",
+            "status": "cancelled",
             "checkpointId": "checkpoint-cancelled",
             "receiptId": "cancel-receipt-1"
         })),
@@ -9666,6 +10307,26 @@ async fn deerflow_engine_state_and_cancel_ack_only_project_source_observations()
             && event.payload["name"] == "engine_cancel_ack"
             && event.event_source == pacgate_api::RunEventSource::Engine
     }));
+    assert_eq!(
+        events[0]
+            .engine_event_id
+            .as_deref()
+            .expect("registration event id"),
+        format!("run-plane:engine-registration:{run_id}")
+    );
+    assert!(events
+        .iter()
+        .skip(1)
+        .filter(|event| event.kind == "STATE_SNAPSHOT")
+        .all(|event| event
+            .engine_event_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("run-plane:engine-state:"))));
+    assert!(events.iter().any(|event| event.kind == "CUSTOM"
+        && event
+            .engine_event_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("run-plane:engine-cancel-ack:"))));
 
     cleanup_fixture(&fixture).await;
 }
@@ -9720,9 +10381,12 @@ async fn deerflow_engine_source_routes_hide_wrong_scope() {
             ),
             serde_json::json!({
                 "events": [{
-                    "engineEventId": "deerflow:forbidden:event",
+                    "engineEventId": "forbidden:event",
                     "type": "CUSTOM",
-                    "payload": { "name": "forbidden" }
+                    "payload": {
+                        "name": "evidence_gap",
+                        "value": { "reason": "scope probe" }
+                    }
                 }]
             }),
         ),
@@ -9738,7 +10402,7 @@ async fn deerflow_engine_source_routes_hide_wrong_scope() {
                 "/api/runs/{run_id}/engine-cancel-ack?matter_id={}",
                 fixture.matter_a
             ),
-            serde_json::json!({ "outcome": "cancelled" }),
+            serde_json::json!({ "status": "cancelled" }),
         ),
     ];
     for (uri, body) in source_routes {

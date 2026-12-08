@@ -603,19 +603,48 @@ impl RunWorker {
             return Ok(());
         }
 
-        match self
+        let run_started = run_started_event(&run);
+        let run_started_id = run_started
+            .engine_event_id
+            .as_deref()
+            .expect("run-started event has a stable identity");
+        let persisted_run_started = self
             .state
             .run_store
-            .append_owned(run_started_event(&run), &self.worker_id)
-            .await
-        {
-            Ok(_) => {}
-            Err(crate::RunStoreError::CancellationRequested) => {
-                self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
-                    .await?;
-                return Ok(());
+            .get_source_event(
+                run.run_id,
+                &run.scope(),
+                RunEventSource::RunPlane,
+                run_started_id,
+            )
+            .await?;
+        if let Some(existing) = persisted_run_started {
+            if existing.kind != "RUN_STARTED"
+                || existing.payload.get("runId") != Some(&json!(run.run_id))
+                || existing.payload.get("threadId") != Some(&json!(run.thread_id))
+                || existing.operation_id.is_some()
+                || existing.redaction_class != RunEventRedaction::Safe
+            {
+                return Err(crate::RunStoreError::InvalidData(
+                    "persisted run-started event does not match the run identity".into(),
+                )
+                .into());
             }
-            Err(error) => return Err(error.into()),
+        } else {
+            match self
+                .state
+                .run_store
+                .append_owned(run_started, &self.worker_id)
+                .await
+            {
+                Ok(_) => {}
+                Err(crate::RunStoreError::CancellationRequested) => {
+                    self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
+                        .await?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
 
         let prior_events = self

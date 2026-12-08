@@ -20,15 +20,23 @@ use crate::{
     run_store::{RunStore, RunStoreError},
     run_types::{
         AgentEngine, CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun,
-        CreateRunInput, CreateRunResponse, EngineEventBatch, EngineRunRegistration,
-        EngineRunResponse, EngineStateInput, EngineStateResponse, RunActor, RunEventDraft,
-        RunEventRedaction, RunEventSource, RunRecord, RunScope, StoredRunEvent,
+        CreateRunInput, CreateRunResponse, EngineEventBatch, EngineEventInput,
+        EngineRunRegistration, EngineRunResponse, EngineStateInput, EngineStateResponse, RunActor,
+        RunEventDraft, RunEventRedaction, RunEventSource, RunRecord, RunScope, StoredRunEvent,
     },
     state::AppState,
 };
 
 const MAX_OPEN_URL_BYTES: usize = 8192;
 const MAX_ENGINE_EVENT_BATCH: usize = 128;
+const MAX_ENGINE_EVENT_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_ENGINE_EVENT_JSON_BYTES: usize = 64 * 1024;
+const MAX_ENGINE_EVENT_STRING_BYTES: usize = 8 * 1024;
+const MAX_ENGINE_EVENT_CUSTOM_VALUE_BYTES: usize = 32 * 1024;
+const MAX_ENGINE_EVENT_ID_BYTES: usize = 480;
+const MAX_ENGINE_EVENT_OPERATION_ID_BYTES: usize = 512;
+const MAX_ENGINE_EVENT_COLLECTION_ITEMS: usize = 256;
+const MAX_ENGINE_EVENT_JSON_DEPTH: usize = 16;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RunScopeQuery {
@@ -188,7 +196,7 @@ pub async fn append_engine_events(
         query.matter_id.as_deref(),
     )
     .await?;
-    ensure_projected_engine_run(&record)?;
+    let engine = ensure_projected_engine_run(&record)?;
     let Json(input) = input.map_err(|rejection| {
         ApiError::bad_request(format!(
             "invalid engine event batch: {}",
@@ -203,20 +211,28 @@ pub async fn append_engine_events(
             "events must not contain more than {MAX_ENGINE_EVENT_BATCH} entries"
         )));
     }
+    let encoded_batch = serde_json::to_vec(&input)
+        .map_err(|_| ApiError::bad_request("engine event batch could not be validated"))?;
+    if encoded_batch.len() > MAX_ENGINE_EVENT_BATCH_BYTES {
+        return Err(ApiError::bad_request("engine event batch is too large"));
+    }
     let drafts = input
         .events
         .into_iter()
-        .map(|event| RunEventDraft {
-            run_id,
-            scope: record.scope(),
-            kind: event.event_type,
-            payload: event.payload,
-            engine_event_id: Some(event.engine_event_id),
-            operation_id: event.operation_id,
-            event_source: RunEventSource::Engine,
-            redaction_class: RunEventRedaction::Safe,
+        .map(|event| {
+            let engine_event_id = validate_engine_event(&event, &record)?;
+            Ok(RunEventDraft {
+                run_id,
+                scope: record.scope(),
+                kind: event.event_type,
+                payload: event.payload,
+                engine_event_id: Some(format!("engine:{}:{engine_event_id}", engine.as_str())),
+                operation_id: event.operation_id,
+                event_source: RunEventSource::Engine,
+                redaction_class: RunEventRedaction::Safe,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let events = state
         .run_store
         .append_batch(drafts)
@@ -613,6 +629,543 @@ fn ensure_projected_engine_run(record: &RunRecord) -> Result<AgentEngine, ApiErr
     AgentEngine::parse(&record.engine).ok_or_else(|| ApiError::not_found("run not found"))
 }
 
+fn validate_engine_event(event: &EngineEventInput, record: &RunRecord) -> Result<String, ApiError> {
+    if event.event_type.len() > 64
+        || event.event_type.trim() != event.event_type
+        || event.event_type.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request("invalid engine event type"));
+    }
+    if matches!(event.event_type.as_str(), "RUN_FINISHED" | "RUN_ERROR") {
+        return Err(ApiError::bad_request(
+            "invalid engine event type for this phase",
+        ));
+    }
+    if !matches!(
+        event.event_type.as_str(),
+        "RUN_STARTED"
+            | "STEP_STARTED"
+            | "STEP_FINISHED"
+            | "STATE_SNAPSHOT"
+            | "STATE_DELTA"
+            | "TOOL_CALL_START"
+            | "TOOL_CALL_ARGS"
+            | "TOOL_CALL_END"
+            | "TEXT_MESSAGE_START"
+            | "TEXT_MESSAGE_CONTENT"
+            | "TEXT_MESSAGE_END"
+            | "CUSTOM"
+    ) {
+        return Err(ApiError::bad_request("unsupported engine event type"));
+    }
+
+    validate_engine_event_id(
+        "engineEventId",
+        &event.engine_event_id,
+        MAX_ENGINE_EVENT_ID_BYTES,
+    )?;
+    if let Some(operation_id) = event.operation_id.as_deref() {
+        validate_engine_event_id(
+            "operationId",
+            operation_id,
+            MAX_ENGINE_EVENT_OPERATION_ID_BYTES,
+        )?;
+    }
+
+    let encoded_payload = serde_json::to_vec(&event.payload)
+        .map_err(|_| ApiError::bad_request("engine event payload could not be validated"))?;
+    if encoded_payload.len() > MAX_ENGINE_EVENT_JSON_BYTES {
+        return Err(ApiError::bad_request("engine event payload is too large"));
+    }
+    validate_engine_json_value(&event.payload, 0)?;
+    let payload = event
+        .payload
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("engine event payload must be an object"))?;
+    validate_engine_event_scope(payload, record)?;
+
+    match event.event_type.as_str() {
+        "RUN_STARTED" => {
+            validate_engine_payload_fields(
+                payload,
+                "RUN_STARTED",
+                &["runId", "threadId", "protocolVersion"],
+                &["runId", "threadId"],
+            )?;
+            validate_engine_id_field(payload, "runId", true, 128)?;
+            validate_engine_text_field(payload, "threadId", true, 512)?;
+            validate_engine_text_field(payload, "protocolVersion", false, 64)?;
+            let thread_id = require_engine_text(payload, "threadId", 512)?;
+            if thread_id != record.thread_id {
+                return Err(ApiError::bad_request(
+                    "threadId does not match the route run",
+                ));
+            }
+        }
+        "STEP_STARTED" => {
+            validate_engine_payload_fields(
+                payload,
+                "STEP_STARTED",
+                &["runId", "matterId", "stepName", "round"],
+                &["stepName"],
+            )?;
+            validate_engine_text_field(payload, "stepName", true, 512)?;
+            validate_unsigned_field(payload, "round", false)?;
+        }
+        "STEP_FINISHED" => {
+            validate_engine_payload_fields(
+                payload,
+                "STEP_FINISHED",
+                &[
+                    "runId",
+                    "matterId",
+                    "stepName",
+                    "round",
+                    "toolCallCount",
+                    "hadError",
+                ],
+                &["stepName"],
+            )?;
+            validate_engine_text_field(payload, "stepName", true, 512)?;
+            validate_unsigned_field(payload, "round", false)?;
+            validate_unsigned_field(payload, "toolCallCount", false)?;
+            validate_boolean_field(payload, "hadError", false)?;
+        }
+        "STATE_SNAPSHOT" => {
+            validate_engine_payload_fields(
+                payload,
+                "STATE_SNAPSHOT",
+                &["runId", "matterId", "snapshot"],
+                &["snapshot"],
+            )?;
+            require_object_field(payload, "snapshot")?;
+        }
+        "STATE_DELTA" => {
+            validate_engine_payload_fields(
+                payload,
+                "STATE_DELTA",
+                &["runId", "matterId", "delta"],
+                &["delta"],
+            )?;
+            validate_state_delta(payload.get("delta").expect("required delta"))?;
+        }
+        "TOOL_CALL_START" => {
+            validate_engine_payload_fields(
+                payload,
+                "TOOL_CALL_START",
+                &[
+                    "runId",
+                    "matterId",
+                    "stepName",
+                    "toolCallId",
+                    "toolCallName",
+                    "parentMessageId",
+                    "operationId",
+                ],
+                &["toolCallId", "toolCallName"],
+            )?;
+            validate_engine_tool_fields(payload, event.operation_id.as_deref(), None)?;
+        }
+        "TOOL_CALL_ARGS" => {
+            validate_engine_payload_fields(
+                payload,
+                "TOOL_CALL_ARGS",
+                &[
+                    "runId",
+                    "matterId",
+                    "stepName",
+                    "toolCallId",
+                    "toolCallName",
+                    "parentMessageId",
+                    "operationId",
+                    "delta",
+                ],
+                &["toolCallId", "delta"],
+            )?;
+            validate_engine_tool_fields(payload, event.operation_id.as_deref(), Some("delta"))?;
+        }
+        "TOOL_CALL_END" => {
+            validate_engine_payload_fields(
+                payload,
+                "TOOL_CALL_END",
+                &[
+                    "runId",
+                    "matterId",
+                    "stepName",
+                    "toolCallId",
+                    "toolCallName",
+                    "parentMessageId",
+                    "operationId",
+                    "result",
+                ],
+                &["toolCallId"],
+            )?;
+            validate_engine_tool_fields(payload, event.operation_id.as_deref(), None)?;
+        }
+        "TEXT_MESSAGE_START" => {
+            validate_engine_payload_fields(
+                payload,
+                "TEXT_MESSAGE_START",
+                &["runId", "matterId", "stepName", "messageId", "role"],
+                &["messageId", "role"],
+            )?;
+            validate_engine_id_field(payload, "messageId", true, 512)?;
+            let role = require_engine_text(payload, "role", 64)?;
+            if !matches!(role, "assistant" | "user" | "system" | "tool" | "developer") {
+                return Err(ApiError::bad_request(
+                    "TEXT_MESSAGE_START role is not a standard AG-UI role",
+                ));
+            }
+        }
+        "TEXT_MESSAGE_CONTENT" => {
+            validate_engine_payload_fields(
+                payload,
+                "TEXT_MESSAGE_CONTENT",
+                &["runId", "matterId", "stepName", "messageId", "delta"],
+                &["messageId", "delta"],
+            )?;
+            validate_engine_id_field(payload, "messageId", true, 512)?;
+            require_engine_string(payload, "delta")?;
+        }
+        "TEXT_MESSAGE_END" => {
+            validate_engine_payload_fields(
+                payload,
+                "TEXT_MESSAGE_END",
+                &["runId", "matterId", "stepName", "messageId"],
+                &["messageId"],
+            )?;
+            validate_engine_id_field(payload, "messageId", true, 512)?;
+        }
+        "CUSTOM" => validate_custom_engine_event(payload)?,
+        _ => unreachable!("event type was allowlisted above"),
+    }
+
+    Ok(event.engine_event_id.clone())
+}
+
+fn validate_engine_event_scope(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    record: &RunRecord,
+) -> Result<(), ApiError> {
+    if let Some(value) = payload.get("runId") {
+        let run_id = value
+            .as_str()
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .ok_or_else(|| ApiError::bad_request("runId must be a UUID string"))?;
+        if run_id != record.run_id {
+            return Err(ApiError::bad_request("runId does not match the route run"));
+        }
+    }
+    if let Some(value) = payload.get("matterId") {
+        let matter_id = value
+            .as_str()
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .ok_or_else(|| ApiError::bad_request("matterId must be a UUID string"))?;
+        if matter_id != record.matter_id.0 {
+            return Err(ApiError::bad_request(
+                "matterId does not match the route run",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_engine_payload_fields(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    event_type: &str,
+    allowed: &[&str],
+    required: &[&str],
+) -> Result<(), ApiError> {
+    if payload.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(ApiError::bad_request(format!(
+            "{event_type} payload contains unsupported fields"
+        )));
+    }
+    if required.iter().any(|key| !payload.contains_key(*key)) {
+        return Err(ApiError::bad_request(format!(
+            "{event_type} payload is missing a required field"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_engine_tool_fields(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    outer_operation_id: Option<&str>,
+    required_value_field: Option<&str>,
+) -> Result<(), ApiError> {
+    validate_engine_id_field(payload, "toolCallId", true, 512)?;
+    validate_engine_id_field(payload, "toolCallName", false, 512)?;
+    validate_engine_id_field(payload, "parentMessageId", false, 512)?;
+    let payload_operation_id = validate_engine_id_field(payload, "operationId", false, 512)?;
+    if let (Some(payload_operation_id), Some(outer_operation_id)) =
+        (payload_operation_id, outer_operation_id)
+    {
+        if payload_operation_id != outer_operation_id {
+            return Err(ApiError::bad_request(
+                "payload operationId does not match the engine event operationId",
+            ));
+        }
+    }
+    if let Some(field) = required_value_field {
+        if !payload.contains_key(field) {
+            return Err(ApiError::bad_request(format!(
+                "tool event payload is missing {field}"
+            )));
+        }
+        if field == "delta" {
+            require_engine_string(payload, field)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_custom_engine_event(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    validate_engine_payload_fields(
+        payload,
+        "CUSTOM",
+        &["runId", "name", "value"],
+        &["name", "value"],
+    )?;
+    let name = require_engine_text(payload, "name", 64)?;
+    if !matches!(
+        name,
+        "openui" | "run_status" | "artifact" | "audit_ref" | "source_mismatch" | "evidence_gap"
+    ) {
+        return Err(ApiError::bad_request(
+            "CUSTOM event name is not approved for the engine adapter",
+        ));
+    }
+    let value = payload
+        .get("value")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| ApiError::bad_request("CUSTOM value must be an object"))?;
+    let encoded = serde_json::to_vec(value)
+        .map_err(|_| ApiError::bad_request("CUSTOM value could not be validated"))?;
+    if encoded.len() > MAX_ENGINE_EVENT_CUSTOM_VALUE_BYTES {
+        return Err(ApiError::bad_request("CUSTOM value is too large"));
+    }
+    Ok(())
+}
+
+fn validate_state_delta(value: &serde_json::Value) -> Result<(), ApiError> {
+    let operations = value
+        .as_array()
+        .ok_or_else(|| ApiError::bad_request("STATE_DELTA delta must be an array"))?;
+    if operations.len() > MAX_ENGINE_EVENT_COLLECTION_ITEMS {
+        return Err(ApiError::bad_request("STATE_DELTA has too many operations"));
+    }
+    for operation in operations {
+        let operation = operation
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("STATE_DELTA operations must be objects"))?;
+        validate_engine_payload_fields(
+            operation,
+            "STATE_DELTA operation",
+            &["op", "path", "from", "value"],
+            &["op", "path"],
+        )?;
+        let op = require_engine_text(operation, "op", 16)?;
+        if !matches!(op, "add" | "remove" | "replace" | "move" | "copy" | "test") {
+            return Err(ApiError::bad_request(
+                "STATE_DELTA operation is not a JSON Patch operation",
+            ));
+        }
+        require_engine_string(operation, "path")?;
+        if matches!(op, "add" | "replace" | "test") && !operation.contains_key("value") {
+            return Err(ApiError::bad_request(
+                "STATE_DELTA operation is missing value",
+            ));
+        }
+        if matches!(op, "move" | "copy") {
+            require_engine_string(operation, "from")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_engine_json_value(value: &serde_json::Value, depth: usize) -> Result<(), ApiError> {
+    if depth > MAX_ENGINE_EVENT_JSON_DEPTH {
+        return Err(ApiError::bad_request(
+            "engine event JSON is nested too deeply",
+        ));
+    }
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+        serde_json::Value::String(value) => {
+            if value.len() > MAX_ENGINE_EVENT_STRING_BYTES {
+                return Err(ApiError::bad_request(
+                    "engine event JSON contains a string that is too long",
+                ));
+            }
+        }
+        serde_json::Value::Array(values) => {
+            if values.len() > MAX_ENGINE_EVENT_COLLECTION_ITEMS {
+                return Err(ApiError::bad_request(
+                    "engine event JSON contains too many array entries",
+                ));
+            }
+            for value in values {
+                validate_engine_json_value(value, depth + 1)?;
+            }
+        }
+        serde_json::Value::Object(values) => {
+            if values.len() > MAX_ENGINE_EVENT_COLLECTION_ITEMS {
+                return Err(ApiError::bad_request(
+                    "engine event JSON contains too many object fields",
+                ));
+            }
+            for (key, value) in values {
+                if key.len() > 128 || key.chars().any(char::is_control) {
+                    return Err(ApiError::bad_request(
+                        "engine event JSON contains an invalid object field",
+                    ));
+                }
+                validate_engine_json_value(value, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_engine_event_id(label: &str, value: &str, max_bytes: usize) -> Result<(), ApiError> {
+    if value.trim().is_empty() || value.trim() != value {
+        return Err(ApiError::bad_request(format!("{label} must not be empty")));
+    }
+    if value.len() > max_bytes {
+        return Err(ApiError::bad_request(format!("{label} is too long")));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ApiError::bad_request(format!(
+            "{label} contains characters that are not valid for an id"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_engine_id_field<'a>(
+    payload: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    required: bool,
+    max_bytes: usize,
+) -> Result<Option<&'a str>, ApiError> {
+    let Some(value) = payload.get(key) else {
+        if required {
+            return Err(ApiError::bad_request(format!("{key} is required")));
+        }
+        return Ok(None);
+    };
+    let value = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("{key} must be a string")))?;
+    validate_engine_event_id(key, value, max_bytes)?;
+    Ok(Some(value))
+}
+
+fn validate_engine_text_field(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    required: bool,
+    max_bytes: usize,
+) -> Result<(), ApiError> {
+    let Some(value) = payload.get(key) else {
+        if required {
+            return Err(ApiError::bad_request(format!("{key} is required")));
+        }
+        return Ok(());
+    };
+    require_engine_text_from_value(value, key, max_bytes)?;
+    Ok(())
+}
+
+fn require_engine_text<'a>(
+    payload: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    max_bytes: usize,
+) -> Result<&'a str, ApiError> {
+    let value = payload
+        .get(key)
+        .ok_or_else(|| ApiError::bad_request(format!("{key} is required")))?;
+    require_engine_text_from_value(value, key, max_bytes)
+}
+
+fn require_engine_text_from_value<'a>(
+    value: &'a serde_json::Value,
+    label: &str,
+    max_bytes: usize,
+) -> Result<&'a str, ApiError> {
+    let value = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("{label} must be a string")))?;
+    if value.trim().is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(format!(
+            "{label} is empty, too long, or contains control characters"
+        )));
+    }
+    Ok(value)
+}
+
+fn require_engine_string<'a>(
+    payload: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<&'a str, ApiError> {
+    payload
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError::bad_request(format!("{key} must be a string")))
+}
+
+fn require_object_field(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<(), ApiError> {
+    if !payload.get(key).is_some_and(serde_json::Value::is_object) {
+        return Err(ApiError::bad_request(format!("{key} must be an object")));
+    }
+    Ok(())
+}
+
+fn validate_unsigned_field(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    required: bool,
+) -> Result<(), ApiError> {
+    let Some(value) = payload.get(key) else {
+        if required {
+            return Err(ApiError::bad_request(format!("{key} is required")));
+        }
+        return Ok(());
+    };
+    if value.as_u64().is_none() {
+        return Err(ApiError::bad_request(format!(
+            "{key} must be a non-negative integer"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_boolean_field(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    required: bool,
+) -> Result<(), ApiError> {
+    let Some(value) = payload.get(key) else {
+        if required {
+            return Err(ApiError::bad_request(format!("{key} is required")));
+        }
+        return Ok(());
+    };
+    if !value.is_boolean() {
+        return Err(ApiError::bad_request(format!("{key} must be a boolean")));
+    }
+    Ok(())
+}
+
 fn engine_run_response(record: &RunRecord) -> Result<EngineRunResponse, ApiError> {
     let engine = AgentEngine::parse(&record.engine)
         .ok_or_else(|| ApiError::internal("stored run engine is inconsistent"))?;
@@ -810,6 +1363,9 @@ pub(crate) fn map_store_error(error: RunStoreError) -> ApiError {
         }
         RunStoreError::ClientActionIdConflict => {
             ApiError::conflict("actionId is already bound to another action")
+        }
+        RunStoreError::EventIdConflict => {
+            ApiError::conflict("engineEventId is already bound to different event data")
         }
         RunStoreError::InvalidInput(message) => ApiError::bad_request(message),
         RunStoreError::Transition(_) => {

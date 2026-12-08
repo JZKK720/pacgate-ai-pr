@@ -6,7 +6,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 Push-Location (Join-Path $repoRoot "pacgate-ai")
 try {
-    $output = & cargo test --locked -p pacgate-api --test run_plane deerflow_engine_ -- --ignored --nocapture 2>&1
+    $output = & cargo test --locked -p pacgate-api --test run_plane deerflow_engine_ -- --ignored --nocapture --test-threads=1 2>&1
     $exitCode = $LASTEXITCODE
     $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
     $output | ForEach-Object { Write-Host $_ }

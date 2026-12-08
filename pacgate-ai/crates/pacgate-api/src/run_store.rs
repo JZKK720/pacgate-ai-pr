@@ -57,6 +57,8 @@ pub enum RunStoreError {
     ClientRunKeyConflict,
     #[error("client action id conflicts with an existing action")]
     ClientActionIdConflict,
+    #[error("engine event id conflicts with existing event data")]
+    EventIdConflict,
     #[error("invalid run input: {0}")]
     InvalidInput(String),
     #[error("run state transition failed: {0}")]
@@ -87,7 +89,7 @@ impl RunStoreError {
     pub const fn is_conflict(&self) -> bool {
         matches!(
             self,
-            Self::ClientRunKeyConflict | Self::ClientActionIdConflict
+            Self::ClientRunKeyConflict | Self::ClientActionIdConflict | Self::EventIdConflict
         )
     }
 }
@@ -572,7 +574,7 @@ impl RunStore {
 
         let run_id = Uuid::new_v4();
         let actor_user_id = scope.actor_user_id.as_ref().map(|id| id.0);
-        let registration_event_id = format!("run:{run_id}:engine-registration");
+        let registration_event_id = format!("run-plane:engine-registration:{run_id}");
         let input_payload = serde_json::json!({
             "engineRunId": input.engine_run_id,
             "continuationActionId": input.continuation_action_id,
@@ -835,6 +837,44 @@ impl RunStore {
             .map(row_to_run)
             .transpose()?
             .ok_or(RunStoreError::NotFound)
+    }
+
+    pub(crate) async fn get_source_event(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+        event_source: RunEventSource,
+        engine_event_id: &str,
+    ) -> Result<Option<StoredRunEvent>, RunStoreError> {
+        let query = "SELECT e.run_id, e.tenant_id, e.matter_id, e.sequence, e.type, e.payload,
+                    e.created_at, e.engine_event_id, e.operation_id, e.event_source,
+                    e.redaction_class
+             FROM agent_run_events e
+             JOIN agent_runs r
+               ON r.id = e.run_id
+              AND r.tenant_id = e.tenant_id
+              AND r.matter_id = e.matter_id
+             WHERE e.run_id = $1
+               AND r.tenant_id = $2
+               AND r.matter_id = $3
+               AND r.principal_kind = $4
+               AND r.principal_id = $5
+               AND r.actor_user_id IS NOT DISTINCT FROM $6
+               AND e.event_source = $7
+               AND e.engine_event_id = $8";
+        sqlx::query(query)
+            .bind(run_id)
+            .bind(scope.tenant_id.0)
+            .bind(scope.matter_id.0)
+            .bind(&scope.principal_kind)
+            .bind(&scope.principal_id)
+            .bind(scope.actor_user_id.as_ref().map(|id| id.0))
+            .bind(event_source.as_str())
+            .bind(engine_event_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row_to_event)
+            .transpose()
     }
 
     pub async fn record_engine_state(
@@ -2436,7 +2476,11 @@ async fn append_in_transaction(
             .fetch_optional(&mut **transaction)
             .await?
         {
-            return row_to_event(existing);
+            let existing = row_to_event(existing)?;
+            if !stored_events_match_draft(&existing, &draft) {
+                return Err(RunStoreError::EventIdConflict);
+            }
+            return Ok(existing);
         }
     }
 
@@ -2628,6 +2672,15 @@ fn validate_open_url_action_draft(event: &RunEventDraft) -> Result<(), RunStoreE
         ));
     }
     Ok(())
+}
+
+fn stored_events_match_draft(existing: &StoredRunEvent, draft: &RunEventDraft) -> bool {
+    existing.kind == draft.kind
+        && existing.payload == draft.payload
+        && existing.engine_event_id == draft.engine_event_id
+        && existing.operation_id == draft.operation_id
+        && existing.event_source == draft.event_source
+        && existing.redaction_class == draft.redaction_class
 }
 
 fn client_action_events_match(existing: &StoredRunEvent, draft: &RunEventDraft) -> bool {
@@ -3047,7 +3100,10 @@ fn engine_state_event_id(
     } else {
         "engine-state"
     };
-    Ok(format!("run:{run_id}:{prefix}:{:x}", digest.finalize()))
+    Ok(format!(
+        "run-plane:{prefix}:{run_id}:{:x}",
+        digest.finalize()
+    ))
 }
 
 fn validate_replay_id(value: &str) -> Result<(), RunStoreError> {
