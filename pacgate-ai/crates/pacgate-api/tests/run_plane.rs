@@ -7363,6 +7363,212 @@ async fn retention_event_count(fixture: &RunPlaneFixture, run_id: Uuid) -> i64 {
     .expect("count retention events")
 }
 
+async fn mark_retention_run_as_legacy_pruned(
+    fixture: &RunPlaneFixture,
+    run_id: Uuid,
+    last_event_sequence: i64,
+    watermark: i64,
+) {
+    let updated = sqlx::query(
+        "UPDATE agent_runs
+         SET events_pruned_at = NOW(),
+             last_event_sequence = $2,
+             events_pruned_through_sequence = $3
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind(last_event_sequence)
+    .bind(watermark)
+    .execute(fixture.store.pool())
+    .await
+    .expect("mark retention run as legacy pruned");
+    assert_eq!(updated.rows_affected(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_migration_backfills_legacy_pruned_run_without_events() {
+    let fixture = run_plane_fixture().await;
+    let run_id = insert_retention_run(
+        &fixture,
+        "legacy-pruned-empty",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(45)),
+        &[],
+    )
+    .await;
+    let last_event_sequence = 5;
+    mark_retention_run_as_legacy_pruned(&fixture, run_id, last_event_sequence, 0).await;
+
+    pacgate_tenant::run_migrations(fixture.store.pool())
+        .await
+        .expect("backfill legacy pruned run without retained events");
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let record = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load backfilled legacy pruned run");
+    assert_eq!(record.last_event_sequence, last_event_sequence);
+    assert_eq!(record.events_pruned_through_sequence, last_event_sequence);
+    let subsequent = fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("subsequent prune after watermark backfill");
+    assert_eq!(subsequent.runs_examined, 0);
+    assert_eq!(subsequent.events_deleted, 0);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_migration_backfills_legacy_pruned_run_with_retained_audit() {
+    let fixture = run_plane_fixture().await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+    let run_id = insert_retention_run(
+        &fixture,
+        "legacy-pruned-retained-audit",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(45)),
+        &["RUN_STARTED", "RUN_FINISHED"],
+    )
+    .await;
+    let initial_prune = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("create legacy marked run with no retained events");
+    assert_eq!(initial_prune.runs_examined, 1);
+    assert_eq!(initial_prune.events_deleted, 2);
+    let audit = fixture
+        .store
+        .append_replay_audit(run_id, &scope, "legacy-retained-audit")
+        .await
+        .expect("append audit after the legacy prune");
+    let retained_sequence = audit.sequence;
+    assert!(retained_sequence > 1);
+    let legacy = sqlx::query(
+        "UPDATE agent_runs
+         SET events_pruned_through_sequence = 0
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("emulate migration 011's initial zero watermark");
+    assert_eq!(legacy.rows_affected(), 1);
+
+    pacgate_tenant::run_migrations(fixture.store.pool())
+        .await
+        .expect("backfill legacy pruned run with retained audit");
+
+    let backfilled = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load legacy run with retained audit");
+    assert_eq!(
+        backfilled.events_pruned_through_sequence,
+        retained_sequence - 1
+    );
+    assert_eq!(retention_event_count(&fixture, run_id).await, 1);
+
+    let prune = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("prune retained audit after watermark backfill");
+    assert_eq!(prune.runs_examined, 1);
+    assert_eq!(prune.events_deleted, 1);
+    assert_eq!(retention_event_count(&fixture, run_id).await, 0);
+    let pruned = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load run after retained audit pruning");
+    assert_eq!(pruned.events_pruned_through_sequence, retained_sequence);
+
+    let subsequent = fixture
+        .store
+        .prune_terminal_events(cutoff)
+        .await
+        .expect("later prune after retained audit deletion");
+    assert_eq!(subsequent.runs_examined, 0);
+    assert_eq!(subsequent.events_deleted, 0);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn retention_migration_backfill_is_idempotent_and_preserves_positive_watermark() {
+    let fixture = run_plane_fixture().await;
+    let backfilled_run = insert_retention_run(
+        &fixture,
+        "legacy-pruned-idempotent",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(45)),
+        &[],
+    )
+    .await;
+    let positive_run = insert_retention_run(
+        &fixture,
+        "positive-watermark",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::days(45)),
+        &[],
+    )
+    .await;
+    mark_retention_run_as_legacy_pruned(&fixture, backfilled_run, 4, 0).await;
+    mark_retention_run_as_legacy_pruned(&fixture, positive_run, 4, 2).await;
+
+    pacgate_tenant::run_migrations(fixture.store.pool())
+        .await
+        .expect("first retention watermark migration rerun");
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let first_backfilled = fixture
+        .store
+        .get_scoped(backfilled_run, &scope)
+        .await
+        .expect("load backfilled run after first migration rerun");
+    assert_eq!(first_backfilled.events_pruned_through_sequence, 4);
+    let first_positive = fixture
+        .store
+        .get_scoped(positive_run, &scope)
+        .await
+        .expect("load positive-watermark run after first migration rerun");
+    assert_eq!(first_positive.last_event_sequence, 4);
+    assert_eq!(first_positive.events_pruned_through_sequence, 2);
+    assert!(first_positive.events_pruned_at.is_some());
+
+    pacgate_tenant::run_migrations(fixture.store.pool())
+        .await
+        .expect("second retention watermark migration rerun");
+    let second_backfilled = fixture
+        .store
+        .get_scoped(backfilled_run, &scope)
+        .await
+        .expect("load backfilled run after second migration rerun");
+    assert_eq!(second_backfilled.events_pruned_through_sequence, 4);
+    let second_positive = fixture
+        .store
+        .get_scoped(positive_run, &scope)
+        .await
+        .expect("load positive-watermark run after second migration rerun");
+    assert_eq!(second_positive.last_event_sequence, 4);
+    assert_eq!(second_positive.events_pruned_through_sequence, 2);
+    assert_eq!(
+        second_positive.events_pruned_at,
+        first_positive.events_pruned_at
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
 async fn active_run_events_are_never_pruned() {

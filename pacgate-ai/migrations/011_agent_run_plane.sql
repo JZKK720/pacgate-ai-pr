@@ -174,6 +174,51 @@ CREATE UNIQUE INDEX agent_run_events_engine_event_unique
 CREATE INDEX IF NOT EXISTS idx_agent_run_events_scope_replay
     ON agent_run_events (tenant_id, matter_id, run_id, sequence);
 
+-- Rows pruned before the watermark column existed were marked as complete but
+-- received the new column's default of zero. Reconstruct the last sequence that
+-- was covered without consuming retained post-prune events.
+WITH legacy_pruned_watermarks AS MATERIALIZED (
+    SELECT
+        r.id,
+        r.tenant_id,
+        r.matter_id,
+        r.last_event_sequence,
+        MIN(e.sequence) AS first_retained_sequence
+    FROM agent_runs r
+    LEFT JOIN agent_run_events e
+      ON e.run_id = r.id
+     AND e.tenant_id = r.tenant_id
+     AND e.matter_id = r.matter_id
+    WHERE r.events_pruned_at IS NOT NULL
+      AND r.events_pruned_through_sequence = 0
+    GROUP BY r.id, r.tenant_id, r.matter_id, r.last_event_sequence
+),
+backfilled_watermarks AS (
+    SELECT
+        id,
+        tenant_id,
+        matter_id,
+        CASE
+            WHEN first_retained_sequence IS NULL
+                THEN last_event_sequence
+            ELSE GREATEST(
+                0::BIGINT,
+                LEAST(last_event_sequence, first_retained_sequence - 1::BIGINT)
+            )
+        END AS events_pruned_through_sequence
+    FROM legacy_pruned_watermarks
+)
+UPDATE agent_runs r
+   SET events_pruned_through_sequence = b.events_pruned_through_sequence
+  FROM backfilled_watermarks b
+ WHERE r.id = b.id
+   AND r.tenant_id = b.tenant_id
+   AND r.matter_id = b.matter_id
+   AND r.events_pruned_at IS NOT NULL
+   AND r.events_pruned_through_sequence = 0
+   AND r.events_pruned_through_sequence
+       IS DISTINCT FROM b.events_pruned_through_sequence;
+
 CREATE TABLE IF NOT EXISTS agent_run_artifacts (
     run_id        UUID NOT NULL,
     tenant_id     UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
