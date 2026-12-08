@@ -309,12 +309,13 @@ async fn engine_state_response(
         .await
         .map_err(map_store_error)?;
     Ok(Json(EngineStateResponse {
-        public_status: observed.status,
+        public_status: observed.record.status,
         engine_status: observed
+            .record
             .engine_status
             .unwrap_or_else(|| input.status.clone()),
-        checkpoint_id: observed.engine_checkpoint_id,
-        mismatch_recorded: false,
+        checkpoint_id: observed.record.engine_checkpoint_id,
+        mismatch_recorded: observed.mismatch_recorded,
     }))
 }
 

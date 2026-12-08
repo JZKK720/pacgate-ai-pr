@@ -33,6 +33,7 @@ pub use run_types::{
     EngineEventBatch, EngineEventInput, EngineRunRegistration, EngineRunResponse, EngineStateInput,
     EngineStateResponse, RunActor, RunArtifactReference, RunEventDraft, RunEventRedaction,
     RunEventSource, RunRecord, RunScope, RunStatus, RunTransitionError, StoredRunEvent,
+    EngineStateProjection,
 };
 pub use run_worker::{
     PacgateRunInput, RunExecutionOutcome, RunStoreCancellation, RunWorker, RunWorkerExecutor,

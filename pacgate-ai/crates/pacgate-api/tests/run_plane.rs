@@ -10758,6 +10758,261 @@ async fn deerflow_engine_state_and_cancel_ack_only_project_source_observations()
     cleanup_fixture(&fixture).await;
 }
 
+fn assert_event_type(events: &[pacgate_api::StoredRunEvent], kind: &str) -> bool {
+    events.iter().any(|event| event.kind == kind)
+}
+
+fn assert_event_name(events: &[pacgate_api::StoredRunEvent], name: &str) -> bool {
+    events
+        .iter()
+        .any(|event| event.kind == "CUSTOM" && event.payload["name"] == name)
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_terminal_status_wins_as_authority() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-terminal-authority",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let uri = format!(
+        "/api/runs/{run_id}/engine-state?matter_id={}",
+        fixture.matter_a
+    );
+
+    let checkpoint_id = "checkpoint-terminal-1";
+    let terminal_body = serde_json::json!({
+        "status": "success",
+        "checkpointId": checkpoint_id,
+        "receiptId": "receipt-terminal-1",
+        "errorCode": null,
+        "errorMessage": null
+    });
+    let response = lifecycle_request(&fixture, "POST", &uri, Some(terminal_body.clone())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = response_json(response).await;
+    assert_eq!(response["publicStatus"], "completed");
+    assert_eq!(response["engineStatus"], "success");
+    assert_eq!(response["checkpointId"], checkpoint_id);
+    assert_eq!(response["mismatchRecorded"], true);
+
+    let stored = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load terminal source state");
+    assert_eq!(stored.status, pacgate_api::RunStatus::Completed);
+    assert_eq!(stored.engine_status.as_deref(), Some("success"));
+    assert_eq!(
+        stored.engine_checkpoint_id.as_deref(),
+        Some(checkpoint_id)
+    );
+    assert!(stored.finished_at.is_some());
+    assert_eq!(stored.engine_receipt_id.as_deref(), Some("receipt-terminal-1"));
+
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list terminal source events");
+    assert!(assert_event_type(&events, "CUSTOM"));
+    assert!(assert_event_name(&events, "source_mismatch"));
+    let mismatch = events
+        .iter()
+        .find(|event| event.kind == "CUSTOM" && event.payload["name"] == "source_mismatch")
+        .expect("source_mismatch event");
+    assert_eq!(mismatch.payload["value"]["engineStatus"], "success");
+    assert_eq!(mismatch.payload["value"]["publicStatus"], "running");
+    assert_eq!(
+        mismatch.payload["value"]["checkpointId"],
+        checkpoint_id
+    );
+
+    // A repeated identical terminal snapshot is an idempotent no-op that returns
+    // the same projection without appending a second mismatch event.
+    let repeated = lifecycle_request(&fixture, "POST", &uri, Some(terminal_body)).await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+    let repeated = response_json(repeated).await;
+    assert_eq!(repeated["publicStatus"], "completed");
+    assert_eq!(repeated["engineStatus"], "success");
+    assert_eq!(repeated["checkpointId"], checkpoint_id);
+    assert_eq!(repeated["mismatchRecorded"], false);
+    let repeated_events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list terminal source events after replay");
+    assert_eq!(repeated_events.len(), events.len());
+
+    // The engine's checkpoint identity is never rewritten by Pacgate.
+    let overwrite = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "status": "success",
+            "checkpointId": "checkpoint-terminal-2",
+            "receiptId": "receipt-terminal-1"
+        })),
+    )
+    .await;
+    assert_eq!(overwrite.status(), StatusCode::OK);
+    let overwritten = response_json(overwrite).await;
+    assert_eq!(overwritten["checkpointId"], checkpoint_id);
+    let stored = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("reload terminal source state");
+    assert_eq!(
+        stored.engine_checkpoint_id.as_deref(),
+        Some(checkpoint_id),
+        "Pacgate must not overwrite the DeerFlow checkpoint identity"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn stale_pacgate_state_records_source_mismatch() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-stale-pacgate",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let uri = format!(
+        "/api/runs/{run_id}/engine-state?matter_id={}",
+        fixture.matter_a
+    );
+
+    // Pacgate still believes the run is running while DeerFlow reports a terminal
+    // failure. The projection must adopt the source state and record a mismatch.
+    let response = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "status": "error",
+            "checkpointId": "checkpoint-failed-1",
+            "receiptId": "receipt-failed-1",
+            "errorCode": "tool_error",
+            "errorMessage": "raw provider payload that must not be persisted"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = response_json(response).await;
+    assert_eq!(response["publicStatus"], "failed");
+    assert_eq!(response["engineStatus"], "error");
+    assert_eq!(response["checkpointId"], "checkpoint-failed-1");
+    assert_eq!(response["mismatchRecorded"], true);
+
+    let stored = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load failed source state");
+    assert_eq!(stored.status, pacgate_api::RunStatus::Failed);
+    assert_eq!(stored.engine_status.as_deref(), Some("error"));
+    assert_eq!(stored.error_code.as_deref(), Some("tool_error"));
+    assert_eq!(
+        stored.error_message.as_deref(),
+        Some("A tool could not complete the run.")
+    );
+    assert!(stored.finished_at.is_some());
+    assert_eq!(
+        stored.engine_receipt_id.as_deref(),
+        Some("receipt-failed-1")
+    );
+
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("list failed source events");
+    assert!(assert_event_name(&events, "source_mismatch"));
+    let mismatch = events
+        .iter()
+        .find(|event| event.kind == "CUSTOM" && event.payload["name"] == "source_mismatch")
+        .expect("source_mismatch event");
+    assert_eq!(mismatch.payload["value"]["engineStatus"], "error");
+    assert_eq!(mismatch.payload["value"]["publicStatus"], "running");
+    assert_ne!(
+        mismatch.payload["value"]["publicStatus"],
+        serde_json::json!("failed"),
+        "the mismatch records the Pacgate observation, not the source outcome"
+    );
+    let serialized = serde_json::to_string(&events).expect("serialize events");
+    assert!(!serialized.contains("raw provider payload"));
+
+    // Unknown native statuses are rejected rather than guessed.
+    let rejected = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "status": "mystery_state",
+            "checkpointId": "checkpoint-failed-2"
+        })),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    // A stale Pacgate terminal row that DeerFlow later reports as interrupted is
+    // reconciled rather than preserved.
+    let interrupted = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "status": "interrupted",
+            "checkpointId": "checkpoint-interrupted-1",
+            "receiptId": "receipt-interrupted-1"
+        })),
+    )
+    .await;
+    assert_eq!(interrupted.status(), StatusCode::OK);
+    let interrupted = response_json(interrupted).await;
+    assert_eq!(interrupted["publicStatus"], "cancelled");
+    assert_eq!(interrupted["engineStatus"], "interrupted");
+    assert_eq!(interrupted["mismatchRecorded"], true);
+
+    let stored = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("reload interrupted source state");
+    assert_eq!(stored.status, pacgate_api::RunStatus::Cancelled);
+    assert_eq!(
+        stored.engine_checkpoint_id.as_deref(),
+        Some("checkpoint-interrupted-1")
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
 async fn deerflow_engine_source_routes_hide_wrong_scope() {

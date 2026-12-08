@@ -105,6 +105,15 @@ pub struct EngineStateResponse {
     pub mismatch_recorded: bool,
 }
 
+/// Internal projection of an engine-state observation. `mismatch_recorded` is
+/// true when the engine-observed status disagrees with the public status the
+/// run plane held before this observation and had to be overridden.
+#[derive(Clone, Debug)]
+pub struct EngineStateProjection {
+    pub record: RunRecord,
+    pub mismatch_recorded: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRunInput {
@@ -326,6 +335,8 @@ pub struct RunRecord {
     pub last_event_sequence: i64,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    #[serde(skip_serializing)]
+    pub engine_receipt_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,

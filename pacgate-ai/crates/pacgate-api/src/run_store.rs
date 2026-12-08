@@ -20,7 +20,7 @@ use crate::run_types::{
     transition_run_status, AgentEngine, CancelRun, ContinueRun, CreateRun, CreateRunArtifact,
     EngineRunRegistration, EngineStateInput, RunArtifactReference, RunEventDraft,
     RunEventRedaction, RunEventSource, RunRecord, RunScope, RunStatus, RunTransitionError,
-    StoredRunEvent,
+    StoredRunEvent, EngineStateProjection,
 };
 
 const DISPATCH_FENCE_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -37,7 +37,7 @@ const ENGINE_METADATA_ALLOWLIST: &[&str] = &[
 const RUN_COLUMNS: &str = "
     id, tenant_id, matter_id, principal_kind, principal_id, actor_user_id,
     thread_id, parent_run_id, client_run_key, engine, engine_run_id,
-    engine_checkpoint_id, authority_source, status, engine_status, model_id,
+    engine_checkpoint_id, engine_receipt_id, authority_source, status, engine_status, model_id,
     input_event_id, input_payload, dispatch_context, lease_owner,
     lease_expires_at, cancel_requested_at, last_event_sequence, error_code, error_message,
     created_at, started_at, finished_at, events_pruned_at,
@@ -883,7 +883,15 @@ impl RunStore {
         scope: &RunScope,
         input: &EngineStateInput,
         cancel_acknowledgement: bool,
-    ) -> Result<RunRecord, RunStoreError> {
+    ) -> Result<EngineStateProjection, RunStoreError> {
+        if !cancel_acknowledgement {
+            map_engine_status(&input.status).ok_or_else(|| {
+                RunStoreError::InvalidInput(format!(
+                    "unsupported engine status: {}",
+                    input.status
+                ))
+            })?;
+        }
         validate_safe_text("engine status", &input.status, 128)?;
         validate_optional_safe_text("checkpoint_id", input.checkpoint_id.as_deref(), 512)?;
         validate_optional_safe_text("lease_owner", input.lease_owner.as_deref(), 256)?;
@@ -905,24 +913,65 @@ impl RunStore {
         if current.engine_run_id.is_none() {
             return Err(RunStoreError::NotFound);
         }
-        let new_checkpoint_id = input
-            .checkpoint_id
-            .clone()
-            .or_else(|| current.engine_checkpoint_id.clone());
         let new_lease_owner = input
             .lease_owner
             .clone()
             .or_else(|| current.lease_owner.clone());
-        let source_error_status = match input.status.as_str() {
-            "cancelled" | "interrupted" => Some(RunStatus::Cancelled),
-            "interrupted_unknown" => Some(RunStatus::InterruptedUnknown),
-            "failed" | "error" => Some(RunStatus::Failed),
+        let observed_status = map_engine_status(&input.status);
+        let source_error_status = match observed_status {
+            Some(RunStatus::Cancelled)
+            | Some(RunStatus::InterruptedUnknown)
+            | Some(RunStatus::Failed) => observed_status,
             _ => None,
         };
         let safe_error_code = source_error_status
             .and_then(|status| normalize_public_error_code(input.error_code.as_deref(), status));
-        let safe_error_message =
-            source_error_status.and_then(|status| public_error_message(safe_error_code, status));
+        let safe_error_message = source_error_status
+            .and_then(|status| public_error_message(safe_error_code, status));
+        let new_receipt_id = input
+            .receipt_id
+            .clone()
+            .or_else(|| current.engine_receipt_id.clone());
+        // The engine owns checkpoint identity. First value binds; afterwards a
+        // different checkpoint is only accepted from a terminal certification
+        // carrying a new receipt, or from non-terminal progress while the run is
+        // not yet terminal. A replayed terminal snapshot keeps the stored value.
+        let new_checkpoint_id = match (&input.checkpoint_id, &current.engine_checkpoint_id) {
+            (None, _) => current.engine_checkpoint_id.clone(),
+            (Some(_), None) => input.checkpoint_id.clone(),
+            (Some(next), Some(existing)) => {
+                let receipt_changes = input.receipt_id.is_some()
+                    && input.receipt_id.as_deref() != current.engine_receipt_id.as_deref();
+                let non_terminal_progress =
+                    input.receipt_id.is_none() && !current.status.is_terminal();
+                if receipt_changes || non_terminal_progress {
+                    Some(next.clone())
+                } else {
+                    Some(existing.clone())
+                }
+            }
+        };
+        let target_status = if cancel_acknowledgement {
+            current.status
+        } else {
+            observed_status.unwrap_or(current.status)
+        };
+        let mismatch =
+            !cancel_acknowledgement && observed_status.is_some() && target_status != current.status;
+        let final_error_code = if cancel_acknowledgement {
+            current.error_code.clone()
+        } else if target_status.is_terminal() {
+            safe_error_code.map(str::to_string)
+        } else {
+            None
+        };
+        let final_error_message = if cancel_acknowledgement {
+            current.error_message.clone()
+        } else if target_status.is_terminal() {
+            safe_error_message.map(str::to_string)
+        } else {
+            None
+        };
         let event_id = engine_state_event_id(
             run_id,
             input,
@@ -935,19 +984,36 @@ impl RunStore {
             "UPDATE agent_runs
              SET engine_status = $2,
                  engine_checkpoint_id = $3,
-                 lease_owner = $4,
+                 engine_receipt_id = $4,
+                 lease_owner = $5,
+                 status = $6,
+                 error_code = $7,
+                 error_message = $8,
+                 started_at = CASE
+                     WHEN $6 = 'running' THEN COALESCE(started_at, NOW())
+                     ELSE started_at
+                 END,
+                 finished_at = CASE
+                     WHEN $6 IN ('completed', 'failed', 'cancelled', 'interrupted_unknown')
+                     THEN COALESCE(finished_at, NOW())
+                     ELSE finished_at
+                 END,
                  updated_at = NOW()
              WHERE id = $1
-               AND tenant_id = $5
-               AND matter_id = $6
-               AND principal_kind = $7
-               AND principal_id = $8
-               AND actor_user_id IS NOT DISTINCT FROM $9",
+               AND tenant_id = $9
+               AND matter_id = $10
+               AND principal_kind = $11
+               AND principal_id = $12
+               AND actor_user_id IS NOT DISTINCT FROM $13",
         )
         .bind(run_id)
         .bind(&input.status)
         .bind(&new_checkpoint_id)
+        .bind(&new_receipt_id)
         .bind(&new_lease_owner)
+        .bind(target_status.as_str())
+        .bind(&final_error_code)
+        .bind(&final_error_message)
         .bind(scope.tenant_id.0)
         .bind(scope.matter_id.0)
         .bind(&scope.principal_kind)
@@ -992,19 +1058,47 @@ impl RunStore {
                 scope: scope.clone(),
                 kind: kind.to_string(),
                 payload,
-                engine_event_id: Some(event_id),
+                engine_event_id: Some(event_id.clone()),
                 operation_id: input.receipt_id.clone(),
                 event_source: RunEventSource::Engine,
                 redaction_class: RunEventRedaction::Safe,
             },
         )
         .await?;
+        if mismatch {
+            let mismatch_id = mismatch_event_id(event_id.as_str());
+            append_in_transaction(
+                &mut transaction,
+                RunEventDraft {
+                    run_id,
+                    scope: scope.clone(),
+                    kind: "CUSTOM".to_string(),
+                    payload: serde_json::json!({
+                        "name": "source_mismatch",
+                        "runId": run_id,
+                        "value": {
+                            "engineStatus": input.status,
+                            "publicStatus": current.status.as_str(),
+                            "checkpointId": new_checkpoint_id,
+                        },
+                    }),
+                    engine_event_id: Some(mismatch_id),
+                    operation_id: input.receipt_id.clone(),
+                    event_source: RunEventSource::Engine,
+                    redaction_class: RunEventRedaction::Safe,
+                },
+            )
+            .await?;
+        }
         let record = fetch_scoped_run(&mut transaction, run_id, scope).await?;
         transaction.commit().await?;
         if stored.sequence > before_sequence {
             self.notify_run_events(run_id);
         }
-        Ok(record)
+        Ok(EngineStateProjection {
+            record,
+            mismatch_recorded: mismatch,
+        })
     }
 
     /// Resolve the immutable matter only within the caller's principal identity.
@@ -2859,6 +2953,9 @@ fn row_to_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, RunStoreError> {
         engine_checkpoint_id: row
             .try_get("engine_checkpoint_id")
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        engine_receipt_id: row
+            .try_get("engine_receipt_id")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
         authority_source: row
             .try_get("authority_source")
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
@@ -3073,6 +3170,28 @@ fn validate_optional_safe_text(
         validate_safe_text(label, value, max_bytes)?;
     }
     Ok(())
+}
+
+/// Map a native DeerFlow status onto the Pacgate public status graph.
+/// Returns `None` for unrecognized values so callers can reject them.
+fn map_engine_status(status: &str) -> Option<RunStatus> {
+    match status {
+        "pending" => Some(RunStatus::Queued),
+        "running" => Some(RunStatus::Running),
+        "success" => Some(RunStatus::Completed),
+        "error" => Some(RunStatus::Failed),
+        "interrupted" => Some(RunStatus::Cancelled),
+        "interrupted_unknown" => Some(RunStatus::InterruptedUnknown),
+        _ => None,
+    }
+}
+
+/// Deterministic identity for the `source_mismatch` audit event so a replayed
+/// snapshot re-emits the same event id and is de-duplicated by the store.
+fn mismatch_event_id(state_event_id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(state_event_id.as_bytes());
+    format!("run-plane:source-mismatch:{:x}", digest.finalize())
 }
 
 fn engine_state_event_id(
