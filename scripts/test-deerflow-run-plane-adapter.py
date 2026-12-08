@@ -535,7 +535,104 @@ class AckTerminalOutcomeTests(unittest.TestCase):
         record.abort_event.set()
         self.assertIsNone(run_plane.ack_terminal_outcome(session, record))
 
+
+
+
+
+# ---------------------------------------------------------------------------
+# Task 5: projection of DeerFlow stream frames into run-plane events
+# ---------------------------------------------------------------------------
+
+
+class ProjectorTests(unittest.TestCase):
+    CTX = run_plane.ProjectionContext(
+        run_id="11111111-1111-4111-8111-111111111111",
+        matter_id="22222222-2222-4222-8222-222222222222",
+        thread_id="thread-1",
+    )
+
+    def project(self, mode, payload, source_id=None):
+        return run_plane.project_deerflow_event(mode, payload, source_id, self.CTX)
+
+    def test_values_frame_projects_state_snapshot(self):
+        events = self.project("values", {"step": 3, "checkpoint_id": "ckpt-1"})
+        snap = [e for e in events if e["type"] == "STATE_SNAPSHOT"]
+        self.assertEqual(len(snap), 1)
+        self.assertEqual(snap[0]["payload"]["snapshot"]["checkpointId"], "ckpt-1")
+        self.assertEqual(snap[0]["payload"]["runId"], self.CTX.run_id)
+
+    def test_values_frame_without_state_yields_nothing(self):
+        self.assertEqual(self.project("values", {"messages": []}), [])
+
+    def test_messages_frame_projects_text_with_stable_message_id(self):
+        first = self.project("messages", ({"id": "msg-1", "type": "ai", "content": "Hello "}, {"langgraph_node": "model"}))
+        second = self.project("messages", ({"id": "msg-1", "type": "ai", "content": "world"}, {"langgraph_node": "model"}))
+        for events in (first, second):
+            self.assertEqual(events[0]["type"], "TEXT_MESSAGE_START")
+            self.assertEqual(events[0]["payload"]["messageId"], "msg-1")
+        deltas = [e["payload"]["delta"] for e in first + second if e["type"] == "TEXT_MESSAGE_CONTENT"]
+        self.assertEqual(deltas, ["Hello ", "world"])
+
+    def test_tool_calls_are_projected_with_digest_not_raw_arguments(self):
+        events = self.project(
+            "messages",
+            ({"id": "m1", "type": "ai", "content": "", "tool_calls": [
+                {"id": "call-1", "name": "search", "args": {"q": "fiduciary duty"}}]}, {}),
+        )
+        by_type = {}
+        for e in events:
+            by_type.setdefault(e["type"], []).append(e)
+        self.assertIn("TOOL_CALL_START", by_type)
+        self.assertIn("TOOL_CALL_ARGS", by_type)
+        self.assertIn("TOOL_CALL_END", by_type)
+        args_delta = by_type["TOOL_CALL_ARGS"][0]["payload"]["delta"]
+        self.assertNotIn("fiduciary duty", args_delta)
+        decoded = json.loads(args_delta)
+        self.assertTrue(decoded["argumentsRedacted"])
+        self.assertTrue(decoded["argumentDigest"].startswith("sha256:"))
+        self.assertEqual(len(decoded["argumentDigest"]), len("sha256:") + 64)
+
+    def test_custom_openui_frame_emits_openui_custom(self):
+        events = self.project("custom", {"name": "openui", "value": {"source": "<p>x</p>"}})
+        self.assertEqual(events[0]["type"], "CUSTOM")
+        self.assertEqual(events[0]["payload"]["name"], "openui")
+        self.assertEqual(events[0]["payload"]["value"]["source"], "<p>x</p>")
+
+    def test_openui_without_source_becomes_evidence_gap(self):
+        events = self.project("custom", {"name": "openui", "value": {"html": "<p>x</p>"}})
+        self.assertEqual(events[0]["payload"]["name"], "evidence_gap")
+
+    def test_artifact_receipt_is_projected_as_reference(self):
+        events = self.project(
+            "custom",
+            {"name": "artifact", "value": {"sourceRefId": "receipt-9:deadbeef", "state": "ready", "purpose": "delivery"}},
+        )
+        self.assertEqual(events[0]["type"], "CUSTOM")
+        self.assertEqual(events[0]["payload"]["value"]["sourceRefId"], "receipt-9:deadbeef")
+
+    def test_artifact_without_reference_becomes_evidence_gap(self):
+        events = self.project("custom", {"name": "artifact", "value": {"state": "ready"}})
+        self.assertEqual(events[0]["payload"]["name"], "evidence_gap")
+
+    def test_subgraph_frame_is_not_misrepresented_as_root_state(self):
+        events = self.project("values", {"messages": []}, source_id="ns:sub|values")
+        for e in events:
+            self.assertNotEqual(e["type"], "STATE_SNAPSHOT")
+
+    def test_unknown_mode_yields_no_events(self):
+        self.assertEqual(self.project("nope", {"x": 1}), [])
+
+    def test_metadata_frame_projects_run_started(self):
+        events = self.project("metadata", {"run_id": "r1", "thread_id": "t1"})
+        self.assertEqual(events[0]["type"], "RUN_STARTED")
+        self.assertEqual(events[0]["payload"]["threadId"], "t1")
+
+    def test_updates_frame_projects_step_finished_without_checkpoint(self):
+        events = self.project("updates", {"checkpoint_id": "ckpt-1", "step": 2})
+        self.assertEqual(events[0]["type"], "STEP_FINISHED")
+        self.assertNotIn("checkpointId", events[0]["payload"])
+        self.assertEqual(events[0]["payload"]["stepName"], "2")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-

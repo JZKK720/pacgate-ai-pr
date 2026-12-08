@@ -1728,6 +1728,15 @@ async def run_agent(
                                     llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk, pre_existing_message_ids)
                                 sse_event = _lg_mode_to_sse_event(single_mode)
                                 single_payload = serialize(chunk, mode=single_mode)
+                                # Pacgate run plane (2026-12-08): single-mode branch
+                                # bypasses _publish_stream_item, so project here too.
+                                _project_and_publish(
+                                    session=pacgate_session,
+                                    mode=single_mode,
+                                    payload=single_payload,
+                                    source_id=None,
+                                    run_id=run_id,
+                                )
                                 if single_mode == "values" and seq_stamper is not None:
                                     single_payload = await seq_stamper.stamp(single_payload)
                                 await bridge.publish(run_id, sse_event, single_payload)
@@ -1797,6 +1806,7 @@ async def run_agent(
                                 file_tool_chunk_batcher=file_tool_chunk_batcher,
                                 subagent_events=subagent_events,
                                 seq_stamper=seq_stamper,
+                                pacgate_session=pacgate_session,
                             )
                             if not namespace and mode == "messages" and partial_assistant_response is not None:
                                 partial_assistant_response.observe(chunk)
@@ -2113,6 +2123,40 @@ async def run_agent(
                     receipt_persisted = await _persist_delivery_receipt(event_store, thread_id=thread_id, run_id=run_id, content=delivery_content)
                     if produced_output_paths and record.status == RunStatus.success and not receipt_persisted:
                         await run_manager.set_status(run_id, RunStatus.error, error=_DELIVERY_RECEIPT_FAILED_ERROR, persist=False)
+                    # Pacgate run plane: publish artifacts as references only. No
+                    # bytes leave this process; source_ref_id is receipt-scoped so
+                    # redelivery of the same receipt deduplicates downstream.
+                    if pacgate_session is not None and getattr(pacgate_session, "active", False):
+                        try:
+                            journal_generation = getattr(journal, "generation", None) or getattr(journal, "journal_generation", None)
+                            if isinstance(journal_generation, int):
+                                pacgate_session.adapter.set_journal_generation(journal_generation)
+                            for output_path in (produced_output_paths or []):
+                                digest = _pacgate_artifact_digest(output_path, receipt_persisted, delivery_content)
+                                pacgate_session.adapter.publish_projected(
+                                    [
+                                        {
+                                            "type": "CUSTOM",
+                                            "payload": {
+                                                "name": "artifact",
+                                                "value": {
+                                                    "sourceRefId": digest,
+                                                    "purpose": "delivery",
+                                                    "state": "ready" if receipt_persisted else "pending",
+                                                },
+                                            },
+                                        }
+                                    ]
+                                )
+                            pacgate_session.adapter.sync_state(
+                                _pacgate_terminal_state(record, pre_run_checkpoint_id)
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Run plane artifact/terminal sync failed for %s (non-fatal)",
+                                run_id,
+                                exc_info=True,
+                            )
 
                 if not record.ownership_lost and journal is not None and persist_completion:
                     try:
@@ -4025,6 +4069,87 @@ def _build_seq_stamper(event_store: Any, thread_id: str, journal: Any) -> _Messa
     )
 
 
+def _pacgate_artifact_digest(output_path: str, receipt_persisted: bool, delivery_content: Any) -> str:
+    """Stable, content-free sourceRefId for a produced artifact.
+
+    Uses the path plus the delivery verdict rather than file bytes: the run
+    plane tracks references, not payloads, and hashing file contents here
+    would force a second read of every output on the hot finalize path.
+    """
+    import hashlib
+
+    verdict = ""
+    if isinstance(delivery_content, dict):
+        verdict = str(delivery_content.get("stage") or delivery_content.get("satisfied") or "")
+    material = f"{output_path}|{receipt_persisted}|{verdict}".encode("utf-8", "replace")
+    return "sha256:" + hashlib.sha256(material).hexdigest()
+
+
+def _pacgate_terminal_state(record: Any, pre_run_checkpoint_id: str | None) -> dict[str, Any]:
+    """Build the EngineStateInput body from the terminal DeerFlow record.
+
+    Maps DeerFlow's RunStatus onto the engine vocabulary the run plane
+    accepts. Unknown values fall back to ``error`` rather than guessing a
+    friendly status: the run plane is the system of record for the public
+    status projection and will reconcile what it cannot interpret.
+    """
+    mapping = {
+        "success": "success",
+        "error": "error",
+        "interrupted": "interrupted",
+        "pending": "pending",
+        "running": "running",
+    }
+    status = getattr(record, "status", None)
+    raw = getattr(status, "value", None) or str(status or "")
+    return {
+        "status": mapping.get(raw, "error"),
+        "checkpointId": pre_run_checkpoint_id,
+        "leaseOwner": None,
+        "receiptId": None,
+        "errorCode": None,
+        "errorMessage": None,
+    }
+
+
+def _project_and_publish(
+    *,
+    session: Any,
+    mode: str,
+    payload: Any,
+    source_id: str | None,
+    run_id: str,
+) -> None:
+    """Project one root stream frame into the Pacgate run plane.
+
+    Shadow mode logs and continues on failure; required mode re-raises so the
+    run fails closed rather than half-reporting. Subgraph frames are never
+    projected here - callers must not invoke this for namespaced items.
+    """
+    if session is None or not getattr(session, "active", False):
+        return
+    adapter = session.adapter
+    projector = getattr(_pacgate_run_plane, "project_deerflow_event", None) if _pacgate_run_plane else None
+    if projector is None:
+        return
+    try:
+        context = adapter.projection_context()
+        projected = projector(mode, payload, source_id, context)
+    except Exception:
+        logger.warning("Run plane projection failed for %s (mode=%s)", run_id, mode, exc_info=True)
+        if getattr(session, "mode", None) == "required":
+            raise
+        return
+    if not projected:
+        return
+    try:
+        adapter.publish_projected(projected)
+    except Exception:
+        logger.warning("Run plane publish failed for %s (mode=%s)", run_id, session.mode, exc_info=True)
+        if session.mode == "required":
+            raise
+
+
 async def _publish_stream_item(
     *,
     bridge: Any,
@@ -4035,6 +4160,7 @@ async def _publish_stream_item(
     file_tool_chunk_batcher: Any,
     subagent_events: Any,
     seq_stamper: Any = None,
+    pacgate_session: Any = None,
 ) -> None:
     """Publish one stream frame, preserving the subgraph namespace.
 
@@ -4046,6 +4172,16 @@ async def _publish_stream_item(
     event persistence — task_* lifecycle events are root frames already).
     """
     sse_event = _compose_sse_event(_lg_mode_to_sse_event(mode), namespace)
+    # Pacgate run plane (2026-12-08): project root frames only. Subgraph
+    # frames are namespaced and stay out of the root run's event log.
+    if not namespace:
+        _project_and_publish(
+            session=pacgate_session,
+            mode=mode,
+            payload=serialize(chunk, mode=mode),
+            source_id=None,
+            run_id=run_id,
+        )
     if namespace:
         await bridge.publish(run_id, sse_event, serialize(chunk, mode=mode))
         return

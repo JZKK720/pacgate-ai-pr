@@ -28,6 +28,7 @@ plane. This module owns exactly three things:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from typing import Any, Mapping, Sequence
@@ -67,6 +68,8 @@ class PacgateRunPlaneAdapter:
         self.scope = scope
         self._binding: dict[str, Any] | None = None
         self._seen_event_ids: set[str] = set()
+        self._ordinal = 0
+        self._journal_generation = 0
 
     # ------------------------------------------------------------------
     # Construction
@@ -209,6 +212,54 @@ class PacgateRunPlaneAdapter:
         self._binding = body
         return body
 
+    def next_ordinals(self, count: int = 1) -> int:
+        """Reserve ``count`` ordinals and return the first. Single-threaded per run."""
+        if count < 1:
+            return self._ordinal
+        first = self._ordinal
+        self._ordinal += count
+        return first
+
+    def set_journal_generation(self, generation: int | None) -> None:
+        if isinstance(generation, int) and generation >= 0:
+            self._journal_generation = generation
+
+    @property
+    def journal_generation(self) -> int:
+        return self._journal_generation
+
+    def publish_projected(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        checkpoint_id: str | None = None,
+    ) -> int:
+        """Publish projector output, assigning deterministic ordinals here.
+
+        The worker does not track event ordinals; the adapter owns the counter
+        so a replay of the same frame sequence yields the same event ids and is
+        deduplicated server-side.
+        """
+        stamped: list[dict[str, Any]] = []
+        ordinal = self.next_ordinals(len(events))
+        for index, event in enumerate(events):
+            item = dict(event)
+            item.setdefault("ordinal", ordinal + index)
+            item.setdefault("journalGeneration", self._journal_generation)
+            if checkpoint_id and "checkpointId" not in item:
+                item["checkpointId"] = checkpoint_id
+            if "type" in item and "eventType" not in item:
+                item["eventType"] = item.pop("type")
+            stamped.append(item)
+        return self.publish_events(stamped)
+
+    def projection_context(self) -> "ProjectionContext":
+        return ProjectionContext(
+            run_id=self._binding_run_id(),
+            matter_id=str(self.scope["matterId"]),
+            thread_id=self.thread_id,
+        )
+
     def publish_events(self, events: Sequence[Mapping[str, Any]]) -> int:
         """Send events, dropping ones already sent by this process. Returns count sent."""
         self._binding_run_id()
@@ -288,11 +339,316 @@ __all__ = [
     "ADAPTER_VERSION",
     "RunPlaneRequiredError",
     "RunPlaneSession",
+    "ProjectionContext",
     "open_session",
     "run_plane_mode",
     "watch_for_cancellation",
     "ack_terminal_outcome",
+    "project_deerflow_event",
 ]
+
+
+def _is_namespaced_source(source_id: str | None) -> bool:
+    """A namespaced source id marks a subgraph frame (e.g. ``values|sub|0``)."""
+    return bool(source_id) and "|" in source_id
+
+
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict):
+                text = block.get("text") or block.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+def _digest(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _bound(text: str, limit: int = 8000) -> str:
+    return text[:limit]
+
+
+class ProjectionContext:
+    """Carries the run binding the projector needs to satisfy the engine contract.
+
+    ``run_id`` is the Pacgate run id, ``matter_id`` the matter UUID, and
+    ``thread_id`` the DeerFlow thread. All three are stamped onto outbound
+    events so the server-side scope/thread checks pass without guessing.
+    """
+
+    def __init__(self, *, run_id: str, matter_id: str, thread_id: str) -> None:
+        self.run_id = run_id
+        self.matter_id = matter_id
+        self.thread_id = thread_id
+
+    def base(self) -> dict[str, str]:
+        return {"runId": self.run_id, "matterId": self.matter_id}
+
+
+def project_deerflow_event(
+    mode: str,
+    payload: Any,
+    source_id: str | None = None,
+    context: "ProjectionContext | None" = None,
+) -> list[dict[str, Any]]:
+    """Project one normalized DeerFlow stream frame into AG-UI engine events.
+
+    Pure function: no I/O, no mutation, no deduplication (deduplication happens
+    at publish time). Output conforms to the pacgate-api engine-event contract:
+
+      * ``runId``/``matterId`` are stamped from ``context`` so server-side scope
+        checks pass; without a context the frame cannot carry them and callers
+        get bare events (used only by unit tests).
+      * ``TOOL_CALL_ARGS`` carries a digest, never raw arguments.
+      * ``TOOL_CALL_END`` carries ``result: {ok, resultDigest}``.
+      * Terminal outcomes are NOT emitted here - RUN_FINISHED / RUN_ERROR are
+        rejected by the engine-events endpoint. Terminal state travels via
+        ``sync_state``.
+
+    Subgraph frames are projected as opaque CUSTOM frames so they are never
+    mistaken for root state.
+    """
+    subgraph = _is_namespaced_source(source_id)
+    base = context.base() if context is not None else {}
+
+    def with_scope(payload_obj: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(base)
+        merged.update(payload_obj)
+        return merged
+
+    if mode == "metadata":
+        if not isinstance(payload, dict):
+            return []
+        body = with_scope(
+            {
+                "threadId": payload.get("thread_id") or payload.get("threadId"),
+                "protocolVersion": payload.get("protocolVersion") or "ag-ui/1",
+            }
+        )
+        if context is not None:
+            body["runId"] = context.run_id
+        body = {k: v for k, v in body.items() if v is not None}
+        if "runId" not in body or "threadId" not in body:
+            return []
+        return [{"type": "RUN_STARTED", "payload": body}]
+
+    if mode == "values":
+        if subgraph:
+            return [
+                {
+                    "type": "CUSTOM",
+                    "payload": with_scope(
+                        {"name": "subgraph_state", "value": {"sourceId": source_id or "subgraph"}}
+                    ),
+                }
+            ]
+        body = payload if isinstance(payload, dict) else {}
+        snapshot: dict[str, Any] = {}
+        checkpoint = body.get("checkpoint_id") or body.get("checkpointId")
+        if isinstance(checkpoint, str) and checkpoint:
+            snapshot["checkpointId"] = checkpoint
+        elif isinstance(body.get("checkpoint"), dict):
+            cid = body["checkpoint"].get("id")
+            if isinstance(cid, str) and cid:
+                snapshot["checkpointId"] = cid
+        status = body.get("status")
+        if isinstance(status, str) and status:
+            snapshot["status"] = status
+        if "artifactRefs" in body and isinstance(body["artifactRefs"], list):
+            snapshot["artifactRefs"] = body["artifactRefs"]
+        if not snapshot:
+            return []
+        if context is not None:
+            snapshot["threadId"] = context.thread_id
+        return [{"type": "STATE_SNAPSHOT", "payload": with_scope({"snapshot": snapshot})}]
+
+    if mode == "messages":
+        message = None
+        if isinstance(payload, (list, tuple)) and payload:
+            message = payload[0]
+        elif isinstance(payload, dict):
+            message = payload.get("message", payload)
+        if not isinstance(message, dict):
+            return []
+        msg_id = message.get("id")
+        msg_type = str(message.get("type") or message.get("type_") or "").lower()
+        tool_calls = message.get("tool_calls") or []
+        if tool_calls and isinstance(tool_calls, list):
+            events: list[dict[str, Any]] = []
+            for call in tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                call_id = call.get("id") or call.get("tool_call_id")
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = call.get("name") or fn.get("name")
+                args = call.get("args", call.get("arguments", fn.get("arguments")))
+                if not call_id or not name:
+                    events.append(
+                        {
+                            "type": "CUSTOM",
+                            "payload": with_scope(
+                                {"name": "evidence_gap", "value": {"reason": "tool_call_missing_identity"}}
+                            ),
+                        }
+                    )
+                    continue
+                if isinstance(args, str):
+                    try:
+                        args_obj = json.loads(args)
+                    except Exception:
+                        args_obj = {"_raw": args}
+                elif isinstance(args, dict):
+                    args_obj = args
+                elif args is None:
+                    args_obj = {}
+                else:
+                    args_obj = {"_raw": args}
+                digest = _digest(args_obj)
+                events.append(
+                    {
+                        "type": "TOOL_CALL_START",
+                        "payload": with_scope({"toolCallId": str(call_id), "toolCallName": str(name)}),
+                    }
+                )
+                events.append(
+                    {
+                        "type": "TOOL_CALL_ARGS",
+                        "payload": with_scope(
+                            {
+                                "toolCallId": str(call_id),
+                                "delta": json.dumps(
+                                    {"argumentDigest": digest, "argumentsRedacted": True},
+                                    separators=(",", ":"),
+                                ),
+                            }
+                        ),
+                    }
+                )
+                events.append(
+                    {
+                        "type": "TOOL_CALL_END",
+                        "payload": with_scope(
+                            {
+                                "toolCallId": str(call_id),
+                                "result": {"ok": True, "resultDigest": digest},
+                            }
+                        ),
+                    }
+                )
+            return events
+
+        if msg_type in ("tool", "tool_message") or message.get("tool_call_id"):
+            call_id = message.get("tool_call_id") or msg_id or "unknown"
+            content = _message_text(message.get("content"))
+            digest = _digest(content)
+            return [
+                {
+                    "type": "TOOL_CALL_END",
+                    "payload": with_scope(
+                        {
+                            "toolCallId": str(call_id),
+                            "result": {"ok": True, "resultDigest": digest},
+                        }
+                    ),
+                }
+            ]
+
+        text = _message_text(message.get("content"))
+        if msg_id:
+            events: list[dict[str, Any]] = [
+                {
+                    "type": "TEXT_MESSAGE_START",
+                    "payload": with_scope({"messageId": str(msg_id), "role": "assistant"}),
+                }
+            ]
+            if text:
+                events.append(
+                    {
+                        "type": "TEXT_MESSAGE_CONTENT",
+                        "payload": with_scope({"messageId": str(msg_id), "delta": _bound(text)}),
+                    }
+                )
+            events.append(
+                {
+                    "type": "TEXT_MESSAGE_END",
+                    "payload": with_scope({"messageId": str(msg_id)}),
+                }
+            )
+            return events
+        return []
+
+    if mode == "custom":
+        if not isinstance(payload, dict):
+            return []
+        name = payload.get("name")
+        value = payload.get("value", payload)
+        if name == "openui":
+            obj = value if isinstance(value, dict) else {"source": str(value)}
+            source = obj.get("source")
+            if not isinstance(source, str) or not source.strip():
+                return [
+                    {
+                        "type": "CUSTOM",
+                        "payload": with_scope(
+                            {"name": "evidence_gap", "value": {"reason": "openui_missing_source"}}
+                        ),
+                    }
+                ]
+            out: dict[str, Any] = {"source": _bound(source, 65000)}
+            if context is not None:
+                out["threadId"] = context.thread_id
+                out["matterId"] = context.matter_id
+            return [{"type": "CUSTOM", "payload": with_scope({"name": "openui", "value": out})}]
+        if name == "artifact":
+            obj = value if isinstance(value, dict) else {}
+            artifact: dict[str, Any] = {}
+            for key in ("sourceRefId", "documentId", "artifactUri"):
+                if isinstance(obj.get(key), str) and obj[key]:
+                    artifact[key] = obj[key]
+            purpose = obj.get("purpose")
+            state = obj.get("state")
+            artifact["purpose"] = purpose if isinstance(purpose, str) and purpose else "delivery"
+            artifact["state"] = state if isinstance(state, str) and state else "ready"
+            if not any(k in artifact for k in ("sourceRefId", "documentId", "artifactUri")):
+                return [
+                    {
+                        "type": "CUSTOM",
+                        "payload": with_scope(
+                            {"name": "evidence_gap", "value": {"reason": "artifact_missing_reference"}}
+                        ),
+                    }
+                ]
+            return [{"type": "CUSTOM", "payload": with_scope({"name": "artifact", "value": artifact})}]
+        allowed = {"run_status", "audit_ref", "source_mismatch", "evidence_gap"}
+        if isinstance(name, str) and name in allowed:
+            obj = value if isinstance(value, dict) else {"reason": str(value)}
+            return [{"type": "CUSTOM", "payload": with_scope({"name": name, "value": obj})}]
+        label = name if isinstance(name, str) else "unknown"
+        return [
+            {
+                "type": "CUSTOM",
+                "payload": with_scope(
+                    {"name": "evidence_gap", "value": {"reason": f"unmapped_custom_event:{label}"}}
+                ),
+            }
+        ]
+
+    if mode == "updates":
+        body = payload if isinstance(payload, dict) else {}
+        step = body.get("step")
+        if step is None:
+            return []
+        return [{"type": "STEP_FINISHED", "payload": with_scope({"stepName": str(step)})}]
+
+    return []
 
 
 class RunPlaneRequiredError(RuntimeError):
