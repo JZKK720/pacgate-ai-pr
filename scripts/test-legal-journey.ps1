@@ -434,7 +434,25 @@ if ($ovUp) {
     )
     $partnerName = $partnerNames[(Get-Random -Maximum $partnerNames.Count)]
     $recallQuery = "$matterName $partnerName sole authorized signatory escrow release"
-    $probeText = "$matterName acceptance probe $probe. Partner $partnerName is the sole authorized signatory for its engagement letter and escrow release."
+    # THE MATTER NAME MUST BE A DURABLE FACT, NOT A PROBE LABEL (2026-12-07).
+    #
+    # The previous wording was "<Matter> acceptance probe <TOKEN>. Partner X is
+    # the sole authorized signatory ...". The extractor keeps the partner and the
+    # semantic condition but summarizes the matter name away, because a name that
+    # appears only as the label of a test probe is not a fact about the user's
+    # world - and the extraction prompt says so explicitly ("Key Facts & Decisions
+    # records durable facts about the USER'S WORLD - not about the note-taking
+    # process itself").
+    #
+    # Measured on 0.3.16 / OpenViking 0.5.7: the probe wording produced
+    # matter=False partner=True semantic=True on every poll for 420s, so the lane
+    # reported SKIP on a perfectly healthy stack. Restating the same matter as a
+    # fact ("The <Matter> engagement letter names X as the sole authorized
+    # signatory, and the <Matter> escrow release requires that signature")
+    # surfaced all three within 40s. The lane was asserting wording the memory
+    # layer is allowed to summarize away - the same defect class as the opaque
+    # token this gate already stopped asserting.
+    $probeText = "The $matterName engagement letter names $partnerName as the sole authorized signatory, and the $matterName escrow release requires that signature. Reference $probe."
     $recallOk = $false
     $recallWhy = ''
 

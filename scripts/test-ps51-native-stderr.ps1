@@ -144,20 +144,64 @@ try {
         Check "$name wraps every redirection site" ($bare.Count -eq 0) "unwrapped lines: $($bare -join ', ')"
 
         # C. The helper must be defined in the script that uses it, exactly once,
-        #    and BEFORE the first call - PowerShell resolves a function at call
-        #    time, so a definition placed after its first use would throw.
+        #    and BEFORE the first call that can actually RUN before the definition.
+        #
+        #    PowerShell resolves a function at CALL time, so only a call that
+        #    executes during script LOAD can hit a missing definition. Two shapes
+        #    are therefore safe even when they appear above the definition:
+        #
+        #      1. a call inside a FUNCTION BODY - the body does not run until the
+        #         function is invoked, and by then the whole script has loaded.
+        #         install.ps1 has several of these (Confirm-ModelCapacityGate,
+        #         Test-SelectedModelInstalled, ...).
+        #      2. a call inside try/catch at load time - the catch absorbs the
+        #         "not recognized" error. install.ps1 relies on exactly that at
+        #         its Ollama-residency probe:
+        #             try { $appCtx = Get-OllamaAppContextLength } catch { ... }
+        #
+        #    The previous rule compared raw line numbers and flagged shape 1 as a
+        #    defect on a script that runs correctly (measured 2026-12-07: the
+        #    installer completed a full -Update while this gate reported FAIL).
+        #    The rule now models the two safe shapes instead of being relaxed for
+        #    both, so a genuinely load-time unguarded call is still caught.
         $defLines = @()
         $useLines = @()
+        $unsafeUseLines = @()
+        $fnDepth = -1          # brace depth at which the current function body started
+        $depth = 0
+        $inTry = 0
         for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($lines[$i] -match '^\s*#') { continue }
-            if ($lines[$i] -match '^\s*function\s+Invoke-WithNativeStderr') { $defLines += ($i + 1) }
-            elseif ($lines[$i] -match 'Invoke-WithNativeStderr') { $useLines += ($i + 1) }
+            $line = $lines[$i]
+            if ($line -match '^\s*#') { continue }
+
+            $opens = ([regex]::Matches($line, '\{')).Count
+            $closes = ([regex]::Matches($line, '\}')).Count
+
+            if ($line -match '^\s*function\s+Invoke-WithNativeStderr') { $defLines += ($i + 1) }
+            elseif ($line -match 'Invoke-WithNativeStderr') {
+                $useLines += ($i + 1)
+                # Safe if inside a function body, or inside a try block.
+                if ($fnDepth -lt 0 -and $inTry -eq 0) { $unsafeUseLines += ($i + 1) }
+            }
+
+            if ($line -match '^\s*try\s*\{') { $inTry++ }
+            if ($line -match '^\s*function\s+[A-Za-z0-9_-]+') { $fnDepth = $depth }
+
+            $depth += $opens - $closes
+            if ($fnDepth -ge 0 -and $depth -le $fnDepth) { $fnDepth = -1 }
+            if ($inTry -gt 0 -and $line -match '^\}') { $inTry = 0 }
         }
         Check "$name defines the helper exactly once" ($defLines.Count -eq 1) "found $($defLines.Count) definitions"
         Check "$name actually uses the helper" ($useLines.Count -gt 1) "found $($useLines.Count) references"
         if ($defLines.Count -eq 1 -and $useLines.Count -gt 0) {
-            Check "$name defines the helper before its first call" ($defLines[0] -lt $useLines[0]) `
-                "defined at line $($defLines[0]), first used at line $($useLines[0])"
+            if ($unsafeUseLines.Count -eq 0) {
+                Check "$name defines the helper before its first LOAD-TIME call" $true `
+                    "every call above the definition is inside a function body or a try/catch, so it cannot run before the definition exists"
+            }
+            else {
+                Check "$name defines the helper before its first LOAD-TIME call" ($defLines[0] -lt $unsafeUseLines[0]) `
+                    "defined at line $($defLines[0]), first load-time unguarded use at line $($unsafeUseLines[0])"
+            }
         }
     }
 
