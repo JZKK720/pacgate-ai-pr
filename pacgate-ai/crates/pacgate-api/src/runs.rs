@@ -19,13 +19,16 @@ use crate::{
     run_events::open_url_action_draft,
     run_store::{RunStore, RunStoreError},
     run_types::{
-        CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun, CreateRunInput,
-        CreateRunResponse, RunActor, RunRecord, RunScope,
+        AgentEngine, CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun,
+        CreateRunInput, CreateRunResponse, EngineEventBatch, EngineRunRegistration,
+        EngineRunResponse, EngineStateInput, EngineStateResponse, RunActor, RunEventDraft,
+        RunEventRedaction, RunEventSource, RunRecord, RunScope, StoredRunEvent,
     },
     state::AppState,
 };
 
 const MAX_OPEN_URL_BYTES: usize = 8192;
+const MAX_ENGINE_EVENT_BATCH: usize = 128;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RunScopeQuery {
@@ -114,6 +117,180 @@ pub async fn create_run(
         .await
         .map_err(map_store_error)?;
     Ok((StatusCode::CREATED, Json(record.response())))
+}
+
+pub async fn register_engine_run(
+    State(state): State<AppState>,
+    principal: MatterPrincipal,
+    input: Result<Json<EngineRunRegistration>, JsonRejection>,
+) -> Result<(StatusCode, Json<EngineRunResponse>), ApiError> {
+    let Json(input) = input.map_err(|rejection| {
+        ApiError::bad_request(format!(
+            "invalid engine registration request: {}",
+            rejection.body_text()
+        ))
+    })?;
+    let tenant_id = principal.tenant()?;
+    principal
+        .ensure_matter(&input.matter_id)
+        .map_err(|_| ApiError::not_found("run not found"))?;
+    state
+        .matter_store
+        .get(&tenant_id, &input.matter_id)
+        .await
+        .map_err(|_| ApiError::not_found("matter not found"))?;
+    let actor = run_actor(&principal)?;
+    let scope = run_scope(&tenant_id, input.matter_id.clone(), &actor);
+    let (record, created) = state
+        .run_store
+        .register_engine_run(input, scope, actor)
+        .await
+        .map_err(map_store_error)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(engine_run_response(&record)?)))
+}
+
+pub async fn get_engine_run(
+    State(state): State<AppState>,
+    principal: MatterPrincipal,
+    Path((engine, engine_run_id)): Path<(String, String)>,
+    Query(query): Query<RunScopeQuery>,
+) -> Result<Json<EngineRunResponse>, ApiError> {
+    let engine = AgentEngine::parse(&engine).ok_or_else(|| ApiError::not_found("run not found"))?;
+    validate_engine_lookup_id(&engine_run_id)?;
+    let record = locate_scoped_engine_run(
+        &state.run_store,
+        &principal,
+        engine,
+        &engine_run_id,
+        query.matter_id.as_deref(),
+    )
+    .await?;
+    Ok(Json(engine_run_response(&record)?))
+}
+
+pub async fn append_engine_events(
+    State(state): State<AppState>,
+    principal: MatterPrincipal,
+    Path(run_id): Path<String>,
+    Query(query): Query<RunScopeQuery>,
+    input: Result<Json<EngineEventBatch>, JsonRejection>,
+) -> Result<Json<Vec<StoredRunEvent>>, ApiError> {
+    let run_id = parse_run_id(&run_id)?;
+    let record = locate_scoped_run(
+        &state.run_store,
+        &principal,
+        run_id,
+        query.matter_id.as_deref(),
+    )
+    .await?;
+    ensure_projected_engine_run(&record)?;
+    let Json(input) = input.map_err(|rejection| {
+        ApiError::bad_request(format!(
+            "invalid engine event batch: {}",
+            rejection.body_text()
+        ))
+    })?;
+    if input.events.is_empty() {
+        return Err(ApiError::bad_request("events must not be empty"));
+    }
+    if input.events.len() > MAX_ENGINE_EVENT_BATCH {
+        return Err(ApiError::bad_request(format!(
+            "events must not contain more than {MAX_ENGINE_EVENT_BATCH} entries"
+        )));
+    }
+    let drafts = input
+        .events
+        .into_iter()
+        .map(|event| RunEventDraft {
+            run_id,
+            scope: record.scope(),
+            kind: event.event_type,
+            payload: event.payload,
+            engine_event_id: Some(event.engine_event_id),
+            operation_id: event.operation_id,
+            event_source: RunEventSource::Engine,
+            redaction_class: RunEventRedaction::Safe,
+        })
+        .collect();
+    let events = state
+        .run_store
+        .append_batch(drafts)
+        .await
+        .map_err(map_store_error)?;
+    Ok(Json(events))
+}
+
+pub async fn update_engine_state(
+    State(state): State<AppState>,
+    principal: MatterPrincipal,
+    Path(run_id): Path<String>,
+    Query(query): Query<RunScopeQuery>,
+    input: Result<Json<EngineStateInput>, JsonRejection>,
+) -> Result<Json<EngineStateResponse>, ApiError> {
+    engine_state_response(
+        &state,
+        &principal,
+        &run_id,
+        query.matter_id.as_deref(),
+        input,
+        false,
+    )
+    .await
+}
+
+pub async fn acknowledge_engine_cancel(
+    State(state): State<AppState>,
+    principal: MatterPrincipal,
+    Path(run_id): Path<String>,
+    Query(query): Query<RunScopeQuery>,
+    input: Result<Json<EngineStateInput>, JsonRejection>,
+) -> Result<Json<EngineStateResponse>, ApiError> {
+    engine_state_response(
+        &state,
+        &principal,
+        &run_id,
+        query.matter_id.as_deref(),
+        input,
+        true,
+    )
+    .await
+}
+
+async fn engine_state_response(
+    state: &AppState,
+    principal: &MatterPrincipal,
+    raw_run_id: &str,
+    matter_id: Option<&str>,
+    input: Result<Json<EngineStateInput>, JsonRejection>,
+    cancel_acknowledgement: bool,
+) -> Result<Json<EngineStateResponse>, ApiError> {
+    let run_id = parse_run_id(raw_run_id)?;
+    let record = locate_scoped_run(&state.run_store, principal, run_id, matter_id).await?;
+    ensure_projected_engine_run(&record)?;
+    let Json(input) = input.map_err(|rejection| {
+        ApiError::bad_request(format!(
+            "invalid engine state request: {}",
+            rejection.body_text()
+        ))
+    })?;
+    let observed = state
+        .run_store
+        .record_engine_state(run_id, &record.scope(), &input, cancel_acknowledgement)
+        .await
+        .map_err(map_store_error)?;
+    Ok(Json(EngineStateResponse {
+        public_status: observed.status,
+        engine_status: observed
+            .engine_status
+            .unwrap_or_else(|| input.status.clone()),
+        checkpoint_id: observed.engine_checkpoint_id,
+        mismatch_recorded: false,
+    }))
 }
 
 pub async fn get_run(
@@ -385,6 +562,78 @@ pub(crate) async fn locate_scoped_run(
             .map_err(map_store_error)?
     };
     Ok(record)
+}
+
+async fn locate_scoped_engine_run(
+    store: &RunStore,
+    principal: &MatterPrincipal,
+    engine: AgentEngine,
+    engine_run_id: &str,
+    requested_matter_id: Option<&str>,
+) -> Result<RunRecord, ApiError> {
+    let tenant_id = principal.tenant()?;
+    let actor = run_actor(principal)?;
+    let record = if let Some(requested) = requested_matter_id {
+        let matter_id = parse_matter_id(requested)?;
+        principal
+            .ensure_matter(&matter_id)
+            .map_err(|_| ApiError::not_found("run not found"))?;
+        let scope = run_scope(&tenant_id, matter_id, &actor);
+        store
+            .get_engine_scoped(engine, engine_run_id, &scope)
+            .await
+            .map_err(map_store_error)?
+    } else {
+        let located = store
+            .get_engine_tenant_scoped(
+                engine,
+                engine_run_id,
+                &tenant_id,
+                &actor.principal_kind,
+                &actor.principal_id,
+                &actor.actor_user_id,
+            )
+            .await
+            .map_err(map_store_error)?;
+        principal
+            .ensure_matter(&located.matter_id)
+            .map_err(|_| ApiError::not_found("run not found"))?;
+        store
+            .get_engine_scoped(engine, engine_run_id, &located.scope())
+            .await
+            .map_err(map_store_error)?
+    };
+    Ok(record)
+}
+
+fn ensure_projected_engine_run(record: &RunRecord) -> Result<AgentEngine, ApiError> {
+    if record.engine_run_id.is_none() {
+        return Err(ApiError::not_found("run not found"));
+    }
+    AgentEngine::parse(&record.engine).ok_or_else(|| ApiError::not_found("run not found"))
+}
+
+fn engine_run_response(record: &RunRecord) -> Result<EngineRunResponse, ApiError> {
+    let engine = AgentEngine::parse(&record.engine)
+        .ok_or_else(|| ApiError::internal("stored run engine is inconsistent"))?;
+    let engine_run_id = record
+        .engine_run_id
+        .clone()
+        .ok_or_else(|| ApiError::not_found("run not found"))?;
+    Ok(EngineRunResponse {
+        run_id: record.run_id,
+        engine,
+        engine_run_id,
+        authority_source: record.authority_source.clone(),
+        status: record.status,
+    })
+}
+
+fn validate_engine_lookup_id(value: &str) -> Result<(), ApiError> {
+    if value.trim().is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+        return Err(ApiError::not_found("run not found"));
+    }
+    Ok(())
 }
 
 pub(crate) fn run_actor(principal: &MatterPrincipal) -> Result<RunActor, ApiError> {

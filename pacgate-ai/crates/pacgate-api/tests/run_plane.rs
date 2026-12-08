@@ -304,11 +304,10 @@ async fn fresh_core_schema_migrates_without_rag_tables_or_pgvector_dependency() 
     .fetch_one(&pool)
     .await
     .expect("inspect isolated RAG tables");
-    let vector_type: Option<String> =
-        sqlx::query_scalar("SELECT to_regtype('vector')::text")
-            .fetch_one(&pool)
-            .await
-            .expect("inspect pgvector visibility");
+    let vector_type: Option<String> = sqlx::query_scalar("SELECT to_regtype('vector')::text")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect pgvector visibility");
 
     assert_eq!(run_plane_tables, 3);
     assert_eq!(rag_tables, 0);
@@ -1152,6 +1151,23 @@ fn lifecycle_body(matter_id: Uuid, thread_id: &str, client_run_key: &str) -> ser
         "modelId": "test-model",
         "input": { "prompt": "lifecycle test input" },
         "forwardedProps": { "safe": true }
+    })
+}
+
+fn deerflow_engine_registration_body(matter_id: Uuid, engine_run_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "engine": "deerflow",
+        "engineRunId": engine_run_id,
+        "threadId": "deerflow-thread-123",
+        "matterId": matter_id,
+        "parentRunId": null,
+        "continuationActionId": null,
+        "modelId": "deerflow-model",
+        "checkpointId": "checkpoint-before-registration",
+        "metadata": {
+            "adapterVersion": "1",
+            "journalGeneration": "2"
+        }
     })
 }
 
@@ -9333,6 +9349,489 @@ async fn pruned_terminal_reconnect_finishes_after_replay_audit() {
     .expect("pruned authority must still end SSE after a second pass")
     .expect("read SSE after second retention pass");
     assert!(sse_event_ids(&after_second_prune_body).is_empty());
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_registration_is_idempotent_and_server_owned() {
+    let fixture = run_plane_fixture().await;
+    let body = deerflow_engine_registration_body(fixture.matter_a, "deerflow-run-123");
+
+    let created = lifecycle_request(&fixture, "POST", "/api/runs/engine", Some(body.clone())).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("public run id")).expect("run UUID");
+    assert_eq!(created["engine"], "deerflow");
+    assert_eq!(created["engineRunId"], "deerflow-run-123");
+    assert_eq!(created["authoritySource"], "deerflow");
+    assert_eq!(created["status"], "running");
+
+    let wrong_actor = lifecycle_request_with_token(
+        &fixture,
+        &fixture.second_human_token,
+        "POST",
+        "/api/runs/engine",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(wrong_actor.status(), StatusCode::NOT_FOUND);
+
+    let recovered = lifecycle_request(&fixture, "POST", "/api/runs/engine", Some(body)).await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let recovered = response_json(recovered).await;
+    assert_eq!(recovered, created);
+
+    let lookup = lifecycle_request(
+        &fixture,
+        "GET",
+        &format!(
+            "/api/runs/by-engine/deerflow/deerflow-run-123?matter_id={}",
+            fixture.matter_a
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(lookup.status(), StatusCode::OK);
+    let lookup = response_json(lookup).await;
+    assert_eq!(lookup, created);
+
+    let stored = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("load projected engine run");
+    assert_eq!(stored.run_id, run_id);
+    assert_eq!(stored.engine, "deerflow");
+    assert_eq!(stored.engine_run_id.as_deref(), Some("deerflow-run-123"));
+    assert_eq!(stored.authority_source, "deerflow");
+    assert_eq!(stored.status, pacgate_api::RunStatus::Running);
+    assert!(stored.started_at.is_some());
+    assert!(stored.client_run_key.is_none());
+    assert_eq!(
+        stored.engine_checkpoint_id.as_deref(),
+        Some("checkpoint-before-registration")
+    );
+
+    let run_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_runs
+         WHERE engine = 'deerflow'
+           AND engine_run_id = 'deerflow-run-123'",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count source-bound public runs");
+    assert_eq!(run_count, 1);
+    let events = fixture
+        .store
+        .list_events(run_id, &fixture.primary_scope(fixture.matter_a), 0)
+        .await
+        .expect("list registration events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "RUN_STARTED");
+    assert_eq!(events[0].event_source, pacgate_api::RunEventSource::Engine);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_registration_rejects_unknown_contract_fields() {
+    let fixture = run_plane_fixture().await;
+
+    let mut unknown_engine =
+        deerflow_engine_registration_body(fixture.matter_a, "deerflow-unknown-engine");
+    unknown_engine["engine"] = serde_json::json!("other-engine");
+    let rejected =
+        lifecycle_request(&fixture, "POST", "/api/runs/engine", Some(unknown_engine)).await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    let mut unknown_metadata =
+        deerflow_engine_registration_body(fixture.matter_a, "deerflow-unknown-metadata");
+    unknown_metadata["metadata"]["rawPrompt"] =
+        serde_json::json!("must never be accepted as source metadata");
+    let rejected =
+        lifecycle_request(&fixture, "POST", "/api/runs/engine", Some(unknown_metadata)).await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    let mut client_owned_id =
+        deerflow_engine_registration_body(fixture.matter_a, "deerflow-client-run-id");
+    client_owned_id["runId"] = serde_json::json!(Uuid::new_v4());
+    let rejected =
+        lifecycle_request(&fixture, "POST", "/api/runs/engine", Some(client_owned_id)).await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_events_allocate_sequences_and_deduplicate_by_source() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-events-1",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let notifier = fixture.store.subscribe_run_events(run_id);
+    let notified = notifier.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    let batch = serde_json::json!({
+        "events": [
+            {
+                "engineEventId": "deerflow:deerflow-events-1:step-1",
+                "type": "STEP_STARTED",
+                "payload": { "stepName": "research" }
+            },
+            {
+                "engineEventId": "deerflow:deerflow-events-1:step-2",
+                "type": "STEP_FINISHED",
+                "payload": { "stepName": "research" },
+                "operationId": "deerflow-operation-2"
+            }
+        ]
+    });
+    let accepted = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(batch.clone()),
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+        .await
+        .expect("event append must notify replay subscribers");
+
+    let repeated = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(batch),
+    )
+    .await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+
+    let events = fixture
+        .store
+        .list_events(run_id, &fixture.primary_scope(fixture.matter_a), 0)
+        .await
+        .expect("list source events");
+    assert_eq!(
+        events.len(),
+        3,
+        "registration plus two unique source events"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert!(events.iter().all(|event| {
+        event.event_source == pacgate_api::RunEventSource::Engine
+            && event.redaction_class == pacgate_api::RunEventRedaction::Safe
+    }));
+
+    let rejected = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(serde_json::json!({
+            "events": [{
+                "engineEventId": "deerflow:deerflow-events-1:forged-sequence",
+                "type": "CUSTOM",
+                "payload": { "name": "forbidden" },
+                "sequence": 1
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_state_and_cancel_ack_only_project_source_observations() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-state-1",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let uri = format!(
+        "/api/runs/{run_id}/engine-state?matter_id={}",
+        fixture.matter_a
+    );
+
+    let state_body = serde_json::json!({
+        "status": "running",
+        "checkpointId": "checkpoint-live",
+        "leaseOwner": "deerflow-worker-7",
+        "receiptId": "receipt-live"
+    });
+    let state = lifecycle_request(&fixture, "POST", &uri, Some(state_body.clone())).await;
+    assert_eq!(state.status(), StatusCode::OK);
+    let state = response_json(state).await;
+    assert_eq!(state["publicStatus"], "running");
+    assert_eq!(state["engineStatus"], "running");
+    assert_eq!(state["checkpointId"], "checkpoint-live");
+    assert_eq!(state["mismatchRecorded"], false);
+
+    let repeated = lifecycle_request(&fixture, "POST", &uri, Some(state_body)).await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+
+    let acknowledged = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-cancel-ack?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(serde_json::json!({
+            "outcome": "cancelled",
+            "checkpointId": "checkpoint-cancelled",
+            "receiptId": "cancel-receipt-1"
+        })),
+    )
+    .await;
+    assert_eq!(acknowledged.status(), StatusCode::OK);
+    let acknowledged = response_json(acknowledged).await;
+    assert_eq!(acknowledged["publicStatus"], "running");
+    assert_eq!(acknowledged["engineStatus"], "cancelled");
+    assert_eq!(acknowledged["mismatchRecorded"], false);
+
+    let stored = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("load observed engine state");
+    assert_eq!(
+        stored.status,
+        pacgate_api::RunStatus::Running,
+        "Task 1 records source acknowledgement without terminating the run"
+    );
+    assert_eq!(stored.engine_status.as_deref(), Some("cancelled"));
+    assert_eq!(
+        stored.engine_checkpoint_id.as_deref(),
+        Some("checkpoint-cancelled")
+    );
+    let events = fixture
+        .store
+        .list_events(run_id, &fixture.primary_scope(fixture.matter_a), 0)
+        .await
+        .expect("list source state events");
+    assert_eq!(events.len(), 3);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == "RUN_FINISHED" || event.kind == "RUN_ERROR"),
+        "cancel acknowledgement must not replay or infer a terminal Pacgate event"
+    );
+    assert!(events.iter().any(|event| {
+        event.kind == "CUSTOM"
+            && event.payload["name"] == "engine_cancel_ack"
+            && event.event_source == pacgate_api::RunEventSource::Engine
+    }));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_source_routes_hide_wrong_scope() {
+    let fixture = run_plane_fixture().await;
+    let registration = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-scoped-1",
+        )),
+    )
+    .await;
+    let registration = response_json(registration).await;
+    let run_id = registration["runId"].as_str().expect("public run id");
+
+    let wrong_matter_lookup = lifecycle_request(
+        &fixture,
+        "GET",
+        &format!(
+            "/api/runs/by-engine/deerflow/deerflow-scoped-1?matter_id={}",
+            fixture.matter_b
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(wrong_matter_lookup.status(), StatusCode::NOT_FOUND);
+
+    let wrong_actor_lookup = lifecycle_request_with_token(
+        &fixture,
+        &fixture.second_human_token,
+        "GET",
+        &format!(
+            "/api/runs/by-engine/deerflow/deerflow-scoped-1?matter_id={}",
+            fixture.matter_a
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(wrong_actor_lookup.status(), StatusCode::NOT_FOUND);
+
+    let source_routes = [
+        (
+            format!(
+                "/api/runs/{run_id}/engine-events?matter_id={}",
+                fixture.matter_a
+            ),
+            serde_json::json!({
+                "events": [{
+                    "engineEventId": "deerflow:forbidden:event",
+                    "type": "CUSTOM",
+                    "payload": { "name": "forbidden" }
+                }]
+            }),
+        ),
+        (
+            format!(
+                "/api/runs/{run_id}/engine-state?matter_id={}",
+                fixture.matter_a
+            ),
+            serde_json::json!({ "status": "running" }),
+        ),
+        (
+            format!(
+                "/api/runs/{run_id}/engine-cancel-ack?matter_id={}",
+                fixture.matter_a
+            ),
+            serde_json::json!({ "outcome": "cancelled" }),
+        ),
+    ];
+    for (uri, body) in source_routes {
+        for token in [&fixture.second_human_token, &fixture.second_service_token] {
+            let refused =
+                lifecycle_request_with_token(&fixture, token, "POST", &uri, Some(body.clone()))
+                    .await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::NOT_FOUND,
+                "wrong actor must not discover source route {uri}"
+            );
+        }
+        let wrong_matter = lifecycle_request(
+            &fixture,
+            "POST",
+            &uri.replace(&fixture.matter_a.to_string(), &fixture.matter_b.to_string()),
+            Some(body),
+        )
+        .await;
+        assert_eq!(wrong_matter.status(), StatusCode::NOT_FOUND);
+    }
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1",
+    )
+    .bind(Uuid::parse_str(run_id).expect("run UUID"))
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count source events after refused requests");
+    assert_eq!(event_count, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_migration_enforces_global_source_binding_idempotently() {
+    let pool = migrated_pool().await;
+    pacgate_tenant::run_migrations(&pool)
+        .await
+        .expect("migration 012 rerun must be idempotent");
+
+    let index_definition: String = sqlx::query_scalar(
+        "SELECT indexdef
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND indexname = 'agent_runs_unique_engine_run'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("source binding unique index");
+    assert!(index_definition.contains("ON public.agent_runs USING btree (engine, engine_run_id)"));
+    assert!(index_definition.contains("WHERE (engine_run_id IS NOT NULL)"));
+
+    let fixture = run_plane_fixture().await;
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-global-binding",
+        )),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+
+    let collision = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_b,
+            "deerflow-global-binding",
+        )),
+    )
+    .await;
+    assert_eq!(
+        collision.status(),
+        StatusCode::NOT_FOUND,
+        "the global binding must not reveal a row outside the caller's requested scope"
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_runs
+         WHERE engine = 'deerflow' AND engine_run_id = 'deerflow-global-binding'",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count globally unique engine binding");
+    assert_eq!(rows, 1);
 
     cleanup_fixture(&fixture).await;
 }

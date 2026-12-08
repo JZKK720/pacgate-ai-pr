@@ -11,19 +11,28 @@ use std::{
 
 use pacgate_core::{MatterId, TenantId, ToolResult, UserId};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::{pool::PoolConnection, Connection, PgPool, Postgres, Row, Transaction};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::run_types::{
-    transition_run_status, CancelRun, ContinueRun, CreateRun, CreateRunArtifact,
-    RunArtifactReference, RunEventDraft, RunEventRedaction, RunEventSource, RunRecord, RunScope,
-    RunStatus, RunTransitionError, StoredRunEvent,
+    transition_run_status, AgentEngine, CancelRun, ContinueRun, CreateRun, CreateRunArtifact,
+    EngineRunRegistration, EngineStateInput, RunArtifactReference, RunEventDraft,
+    RunEventRedaction, RunEventSource, RunRecord, RunScope, RunStatus, RunTransitionError,
+    StoredRunEvent,
 };
 
 const DISPATCH_FENCE_RETRY_DELAY: Duration = Duration::from_millis(10);
 pub(crate) const MAX_RUN_EVENT_PAGE_SIZE: usize = 64;
 pub const RUN_EVENT_RETENTION_BATCH_RUNS: usize = 100;
+const ENGINE_METADATA_ALLOWLIST: &[&str] = &[
+    "adapterVersion",
+    "engineVersion",
+    "graphId",
+    "journalGeneration",
+    "streamMode",
+];
 
 const RUN_COLUMNS: &str = "
     id, tenant_id, matter_id, principal_kind, principal_id, actor_user_id,
@@ -507,6 +516,141 @@ impl RunStore {
         Ok(record)
     }
 
+    pub async fn register_engine_run(
+        &self,
+        input: EngineRunRegistration,
+        scope: RunScope,
+        actor: crate::run_types::RunActor,
+    ) -> Result<(RunRecord, bool), RunStoreError> {
+        validate_scope_actor(&scope, &actor)?;
+        if input.matter_id != scope.matter_id {
+            return Err(RunStoreError::InvalidInput(
+                "registration matter does not match the acting scope".into(),
+            ));
+        }
+        validate_safe_text("thread_id", &input.thread_id, 512)?;
+        validate_safe_text("engine_run_id", &input.engine_run_id, 512)?;
+        validate_optional_safe_text(
+            "continuation_action_id",
+            input.continuation_action_id.as_deref(),
+            512,
+        )?;
+        validate_optional_safe_text("model_id", input.model_id.as_deref(), 256)?;
+        validate_optional_safe_text("checkpoint_id", input.checkpoint_id.as_deref(), 512)?;
+        if input.metadata.len() > ENGINE_METADATA_ALLOWLIST.len() {
+            return Err(RunStoreError::InvalidInput(
+                "engine metadata contains unsupported fields".into(),
+            ));
+        }
+        for (key, value) in &input.metadata {
+            if !ENGINE_METADATA_ALLOWLIST.contains(&key.as_str()) {
+                return Err(RunStoreError::InvalidInput(format!(
+                    "unsupported engine metadata key: {key}"
+                )));
+            }
+            validate_safe_text("engine metadata key", key, 64)?;
+            validate_safe_text("engine metadata value", value, 512)?;
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        lock_engine_run_binding(&mut transaction, input.engine, &input.engine_run_id).await?;
+
+        if let Some(existing) =
+            fetch_engine_run_for_update(&mut transaction, input.engine, &input.engine_run_id)
+                .await?
+        {
+            if existing.scope() != scope {
+                return Err(RunStoreError::NotFound);
+            }
+            transaction.commit().await?;
+            return Ok((existing, false));
+        }
+
+        if let Some(parent_run_id) = input.parent_run_id {
+            fetch_scoped_run_for_update(&mut transaction, parent_run_id, &scope).await?;
+        }
+
+        let run_id = Uuid::new_v4();
+        let actor_user_id = scope.actor_user_id.as_ref().map(|id| id.0);
+        let registration_event_id = format!("run:{run_id}:engine-registration");
+        let input_payload = serde_json::json!({
+            "engineRunId": input.engine_run_id,
+            "continuationActionId": input.continuation_action_id,
+            "checkpointId": input.checkpoint_id,
+            "metadata": input.metadata,
+        });
+        let dispatch_context = serde_json::json!({
+            "tenantId": scope.tenant_id.as_str(),
+            "matterId": scope.matter_id.as_str(),
+            "principalKind": scope.principal_kind,
+            "principalId": scope.principal_id,
+            "engine": input.engine.as_str(),
+            "engineRunId": input.engine_run_id,
+            "parentRunId": input.parent_run_id,
+            "metadata": input.metadata,
+        });
+
+        sqlx::query(
+            "INSERT INTO agent_runs (
+                id, tenant_id, matter_id, principal_kind, principal_id,
+                actor_user_id, thread_id, parent_run_id, engine, engine_run_id,
+                engine_checkpoint_id, authority_source, status, engine_status,
+                model_id, input_event_id, input_payload, dispatch_context,
+                started_at
+             ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9, $10,
+                $11, $12, 'running', 'running',
+                $13, $14, $15, $16,
+                NOW()
+             )",
+        )
+        .bind(run_id)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(actor_user_id)
+        .bind(&input.thread_id)
+        .bind(input.parent_run_id)
+        .bind(input.engine.as_str())
+        .bind(&input.engine_run_id)
+        .bind(&input.checkpoint_id)
+        .bind(input.engine.as_str())
+        .bind(&input.model_id)
+        .bind(&registration_event_id)
+        .bind(input_payload)
+        .bind(dispatch_context)
+        .execute(&mut *transaction)
+        .await?;
+
+        append_in_transaction(
+            &mut transaction,
+            RunEventDraft {
+                run_id,
+                scope: scope.clone(),
+                kind: "RUN_STARTED".to_string(),
+                payload: serde_json::json!({
+                    "runId": run_id,
+                    "threadId": input.thread_id,
+                    "engine": input.engine.as_str(),
+                    "engineRunId": input.engine_run_id,
+                    "authoritySource": input.engine.as_str(),
+                }),
+                engine_event_id: Some(registration_event_id),
+                operation_id: None,
+                event_source: RunEventSource::Engine,
+                redaction_class: RunEventRedaction::Safe,
+            },
+        )
+        .await?;
+
+        let record = fetch_scoped_run(&mut transaction, run_id, &scope).await?;
+        transaction.commit().await?;
+        self.notify_run_events(run_id);
+        Ok((record, true))
+    }
+
     pub async fn continue_run(&self, input: ContinueRun) -> Result<RunRecord, RunStoreError> {
         validate_safe_text("thread_id", &input.thread_id, 512)?;
         validate_safe_text("action_id", &input.action_id, 512)?;
@@ -624,6 +768,203 @@ impl RunStore {
             .map(row_to_run)
             .transpose()?
             .ok_or(RunStoreError::NotFound)
+    }
+
+    pub async fn get_engine_scoped(
+        &self,
+        engine: AgentEngine,
+        engine_run_id: &str,
+        scope: &RunScope,
+    ) -> Result<RunRecord, RunStoreError> {
+        validate_safe_text("engine_run_id", engine_run_id, 512)?;
+        let query = format!(
+            "SELECT {RUN_COLUMNS}
+             FROM agent_runs
+             WHERE engine = $1
+               AND engine_run_id = $2
+               AND tenant_id = $3
+               AND matter_id = $4
+               AND principal_kind = $5
+               AND principal_id = $6
+               AND actor_user_id IS NOT DISTINCT FROM $7"
+        );
+        sqlx::query(&query)
+            .bind(engine.as_str())
+            .bind(engine_run_id)
+            .bind(scope.tenant_id.0)
+            .bind(scope.matter_id.0)
+            .bind(&scope.principal_kind)
+            .bind(&scope.principal_id)
+            .bind(scope.actor_user_id.as_ref().map(|id| id.0))
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row_to_run)
+            .transpose()?
+            .ok_or(RunStoreError::NotFound)
+    }
+
+    pub async fn get_engine_tenant_scoped(
+        &self,
+        engine: AgentEngine,
+        engine_run_id: &str,
+        tenant_id: &TenantId,
+        principal_kind: &str,
+        principal_id: &str,
+        actor_user_id: &Option<UserId>,
+    ) -> Result<RunRecord, RunStoreError> {
+        validate_safe_text("engine_run_id", engine_run_id, 512)?;
+        let query = format!(
+            "SELECT {RUN_COLUMNS}
+             FROM agent_runs
+             WHERE engine = $1
+               AND engine_run_id = $2
+               AND tenant_id = $3
+               AND principal_kind = $4
+               AND principal_id = $5
+               AND actor_user_id IS NOT DISTINCT FROM $6"
+        );
+        sqlx::query(&query)
+            .bind(engine.as_str())
+            .bind(engine_run_id)
+            .bind(tenant_id.0)
+            .bind(principal_kind)
+            .bind(principal_id)
+            .bind(actor_user_id.as_ref().map(|id| id.0))
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row_to_run)
+            .transpose()?
+            .ok_or(RunStoreError::NotFound)
+    }
+
+    pub async fn record_engine_state(
+        &self,
+        run_id: Uuid,
+        scope: &RunScope,
+        input: &EngineStateInput,
+        cancel_acknowledgement: bool,
+    ) -> Result<RunRecord, RunStoreError> {
+        validate_safe_text("engine status", &input.status, 128)?;
+        validate_optional_safe_text("checkpoint_id", input.checkpoint_id.as_deref(), 512)?;
+        validate_optional_safe_text("lease_owner", input.lease_owner.as_deref(), 256)?;
+        validate_optional_safe_text("receipt_id", input.receipt_id.as_deref(), 512)?;
+        validate_optional_safe_text("error_code", input.error_code.as_deref(), 128)?;
+        if let Some(error_message) = input.error_message.as_deref() {
+            validate_safe_text("error_message", error_message, 4096)?;
+        }
+        if cancel_acknowledgement
+            && !matches!(input.status.as_str(), "cancelled" | "interrupted_unknown")
+        {
+            return Err(RunStoreError::InvalidInput(
+                "cancel acknowledgement status must be cancelled or interrupted_unknown".into(),
+            ));
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        let current = fetch_scoped_run_for_update(&mut transaction, run_id, scope).await?;
+        if current.engine_run_id.is_none() {
+            return Err(RunStoreError::NotFound);
+        }
+        let new_checkpoint_id = input
+            .checkpoint_id
+            .clone()
+            .or_else(|| current.engine_checkpoint_id.clone());
+        let new_lease_owner = input
+            .lease_owner
+            .clone()
+            .or_else(|| current.lease_owner.clone());
+        let source_error_status = match input.status.as_str() {
+            "cancelled" | "interrupted" => Some(RunStatus::Cancelled),
+            "interrupted_unknown" => Some(RunStatus::InterruptedUnknown),
+            "failed" | "error" => Some(RunStatus::Failed),
+            _ => None,
+        };
+        let safe_error_code = source_error_status
+            .and_then(|status| normalize_public_error_code(input.error_code.as_deref(), status));
+        let safe_error_message =
+            source_error_status.and_then(|status| public_error_message(safe_error_code, status));
+        let event_id = engine_state_event_id(
+            run_id,
+            input,
+            cancel_acknowledgement,
+            safe_error_code,
+            safe_error_message,
+        )?;
+
+        sqlx::query(
+            "UPDATE agent_runs
+             SET engine_status = $2,
+                 engine_checkpoint_id = $3,
+                 lease_owner = $4,
+                 updated_at = NOW()
+             WHERE id = $1
+               AND tenant_id = $5
+               AND matter_id = $6
+               AND principal_kind = $7
+               AND principal_id = $8
+               AND actor_user_id IS NOT DISTINCT FROM $9",
+        )
+        .bind(run_id)
+        .bind(&input.status)
+        .bind(&new_checkpoint_id)
+        .bind(&new_lease_owner)
+        .bind(scope.tenant_id.0)
+        .bind(scope.matter_id.0)
+        .bind(&scope.principal_kind)
+        .bind(&scope.principal_id)
+        .bind(scope.actor_user_id.as_ref().map(|id| id.0))
+        .execute(&mut *transaction)
+        .await?;
+
+        let projection = serde_json::json!({
+            "engine": current.engine,
+            "engineRunId": current.engine_run_id,
+            "status": input.status,
+            "checkpointId": new_checkpoint_id,
+            "leaseOwner": new_lease_owner,
+            "receiptId": input.receipt_id,
+            "errorCode": safe_error_code,
+            "errorMessage": safe_error_message,
+        });
+        let (kind, payload) = if cancel_acknowledgement {
+            (
+                "CUSTOM",
+                serde_json::json!({
+                    "name": "engine_cancel_ack",
+                    "runId": run_id,
+                    "value": projection,
+                }),
+            )
+        } else {
+            (
+                "STATE_SNAPSHOT",
+                serde_json::json!({
+                    "runId": run_id,
+                    "snapshot": projection,
+                }),
+            )
+        };
+        let before_sequence = current.last_event_sequence;
+        let stored = append_in_transaction(
+            &mut transaction,
+            RunEventDraft {
+                run_id,
+                scope: scope.clone(),
+                kind: kind.to_string(),
+                payload,
+                engine_event_id: Some(event_id),
+                operation_id: input.receipt_id.clone(),
+                event_source: RunEventSource::Engine,
+                redaction_class: RunEventRedaction::Safe,
+            },
+        )
+        .await?;
+        let record = fetch_scoped_run(&mut transaction, run_id, scope).await?;
+        transaction.commit().await?;
+        if stored.sequence > before_sequence {
+            self.notify_run_events(run_id);
+        }
+        Ok(record)
     }
 
     /// Resolve the immutable matter only within the caller's principal identity.
@@ -1929,6 +2270,42 @@ async fn fetch_scoped_run_for_update(
         .ok_or(RunStoreError::NotFound)
 }
 
+async fn lock_engine_run_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    engine: AgentEngine,
+    engine_run_id: &str,
+) -> Result<(), RunStoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+        .bind(format!(
+            "engine-binding:{}:{engine_run_id}",
+            engine.as_str()
+        ))
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+async fn fetch_engine_run_for_update(
+    transaction: &mut Transaction<'_, Postgres>,
+    engine: AgentEngine,
+    engine_run_id: &str,
+) -> Result<Option<RunRecord>, RunStoreError> {
+    let query = format!(
+        "SELECT {RUN_COLUMNS}
+         FROM agent_runs
+         WHERE engine = $1
+           AND engine_run_id = $2
+         FOR UPDATE"
+    );
+    sqlx::query(&query)
+        .bind(engine.as_str())
+        .bind(engine_run_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .map(row_to_run)
+        .transpose()
+}
+
 async fn fetch_scoped_run(
     transaction: &mut Transaction<'_, Postgres>,
     run_id: Uuid,
@@ -2632,6 +3009,45 @@ fn validate_safe_text(label: &str, value: &str, max_bytes: usize) -> Result<(), 
         )));
     }
     Ok(())
+}
+
+fn validate_optional_safe_text(
+    label: &str,
+    value: Option<&str>,
+    max_bytes: usize,
+) -> Result<(), RunStoreError> {
+    if let Some(value) = value {
+        validate_safe_text(label, value, max_bytes)?;
+    }
+    Ok(())
+}
+
+fn engine_state_event_id(
+    run_id: Uuid,
+    input: &EngineStateInput,
+    cancel_acknowledgement: bool,
+    safe_error_code: Option<&str>,
+    safe_error_message: Option<&str>,
+) -> Result<String, RunStoreError> {
+    let serialized = serde_json::to_vec(&serde_json::json!({
+        "status": input.status,
+        "checkpointId": input.checkpoint_id,
+        "leaseOwner": input.lease_owner,
+        "receiptId": input.receipt_id,
+        "errorCode": safe_error_code,
+        "errorMessage": safe_error_message,
+    }))
+    .map_err(|error| {
+        RunStoreError::InvalidInput(format!("engine state could not be serialized: {error}"))
+    })?;
+    let mut digest = Sha256::new();
+    digest.update(serialized);
+    let prefix = if cancel_acknowledgement {
+        "engine-cancel-ack"
+    } else {
+        "engine-state"
+    };
+    Ok(format!("run:{run_id}:{prefix}:{:x}", digest.finalize()))
 }
 
 fn validate_replay_id(value: &str) -> Result<(), RunStoreError> {

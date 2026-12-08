@@ -1,8 +1,111 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use pacgate_core::{MatterId, TenantId, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentEngine {
+    Pacgate,
+    Deerflow,
+    Qm,
+}
+
+impl AgentEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pacgate => "pacgate",
+            Self::Deerflow => "deerflow",
+            Self::Qm => "qm",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pacgate" => Some(Self::Pacgate),
+            "deerflow" => Some(Self::Deerflow),
+            "qm" => Some(Self::Qm),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineRunRegistration {
+    pub engine: AgentEngine,
+    pub engine_run_id: String,
+    pub thread_id: String,
+    pub matter_id: MatterId,
+    #[serde(default)]
+    pub parent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub continuation_action_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRunResponse {
+    pub run_id: Uuid,
+    pub engine: AgentEngine,
+    pub engine_run_id: String,
+    pub authority_source: String,
+    pub status: RunStatus,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineEventInput {
+    #[serde(alias = "eventId", alias = "id")]
+    pub engine_event_id: String,
+    #[serde(rename = "type", alias = "eventType", alias = "kind")]
+    pub event_type: String,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub operation_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineEventBatch {
+    pub events: Vec<EngineEventInput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineStateInput {
+    #[serde(alias = "outcome")]
+    pub status: String,
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub lease_owner: Option<String>,
+    #[serde(default)]
+    pub receipt_id: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStateResponse {
+    pub public_status: RunStatus,
+    pub engine_status: String,
+    pub checkpoint_id: Option<String>,
+    pub mismatch_recorded: bool,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

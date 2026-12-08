@@ -149,6 +149,12 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), TenantError> {
             .await
             .map_err(|e| TenantError::Migration(e.to_string()))?;
 
+        let deerflow_run_plane = include_str!("../../../migrations/012_deerflow_run_plane.sql");
+        sqlx::raw_sql(deerflow_run_plane)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| TenantError::Migration(e.to_string()))?;
+
         Ok::<(), TenantError>(())
     }
     .await;
