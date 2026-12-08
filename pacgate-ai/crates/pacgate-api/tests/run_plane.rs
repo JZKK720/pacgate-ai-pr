@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 use axum::{
     body::Body,
@@ -161,6 +161,163 @@ async fn migration_creates_run_plane_tables() {
             "interrupted_unknown"
         ]
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn migration_011_guards_destructive_repair_on_startup_rerun() {
+    let pool = migrated_pool().await;
+    let marker = "011_agent_run_plane_destructive_v1";
+    let first_applied_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT applied_at
+         FROM pacgate_core_migrations
+         WHERE migration_id = $1",
+    )
+    .bind(marker)
+    .fetch_one(&pool)
+    .await
+    .expect("migration 011 must record its destructive repair");
+    let first_oids: Vec<(String, String)> = sqlx::query_as(
+        "SELECT object_name, object_oid
+         FROM (
+             SELECT indexrelid::regclass::text AS object_name,
+                    indexrelid::text AS object_oid
+               FROM pg_index
+              WHERE indexrelid IN (
+                  'agent_runs_client_run_key_unique'::regclass,
+                  'idx_agent_runs_scope_status'::regclass,
+                  'idx_agent_runs_terminal_event_retention'::regclass,
+                  'agent_run_events_engine_event_unique'::regclass
+              )
+             UNION ALL
+             SELECT conname, oid::text
+               FROM pg_constraint
+              WHERE conrelid = 'agent_runs'::regclass
+                AND conname = 'agent_runs_actor_scope_fk'
+         ) guarded_objects
+         ORDER BY object_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("load migration 011 guarded DDL object identities");
+    assert_eq!(first_oids.len(), 5);
+
+    pacgate_tenant::run_migrations(&pool)
+        .await
+        .expect("rerun core migrations");
+    let second_applied_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT applied_at
+         FROM pacgate_core_migrations
+         WHERE migration_id = $1",
+    )
+    .bind(marker)
+    .fetch_one(&pool)
+    .await
+    .expect("destructive migration marker must remain queryable");
+    let second_oids: Vec<(String, String)> = sqlx::query_as(
+        "SELECT object_name, object_oid
+         FROM (
+             SELECT indexrelid::regclass::text AS object_name,
+                    indexrelid::text AS object_oid
+               FROM pg_index
+              WHERE indexrelid IN (
+                  'agent_runs_client_run_key_unique'::regclass,
+                  'idx_agent_runs_scope_status'::regclass,
+                  'idx_agent_runs_terminal_event_retention'::regclass,
+                  'agent_run_events_engine_event_unique'::regclass
+              )
+             UNION ALL
+             SELECT conname, oid::text
+               FROM pg_constraint
+              WHERE conrelid = 'agent_runs'::regclass
+                AND conname = 'agent_runs_actor_scope_fk'
+         ) guarded_objects
+         ORDER BY object_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("reload migration 011 guarded DDL object identities");
+
+    assert_eq!(
+        second_applied_at, first_applied_at,
+        "a rerun must not execute the versioned repair twice"
+    );
+    assert_eq!(
+        second_oids, first_oids,
+        "startup rerun replaced an index or constraint guarded by migration 011"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn fresh_core_schema_migrates_without_rag_tables_or_pgvector_dependency() {
+    let admin_pool = migrated_pool().await;
+    let schema = format!("pacgate_core_fresh_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated fresh core schema");
+    sqlx::query(&format!(
+        "CREATE FUNCTION {schema}.uuid_generate_v4()
+         RETURNS UUID
+         LANGUAGE SQL
+         IMMUTABLE
+         AS $$ SELECT public.uuid_generate_v4() $$"
+    ))
+    .execute(&admin_pool)
+    .await
+    .expect("bridge the installed UUID helper into the isolated schema");
+    let search_path = format!("{schema}, pg_catalog");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query(&format!("SET search_path = {search_path}"))
+                    .execute(&mut *connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&test_db_url())
+        .await
+        .expect("connect to isolated fresh core schema");
+
+    pacgate_tenant::run_migrations(&pool)
+        .await
+        .expect("fresh core schema must migrate without running the RAG migrator");
+    let run_plane_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM information_schema.tables
+         WHERE table_schema = current_schema()
+           AND table_name IN ('agent_runs', 'agent_run_events', 'agent_run_artifacts')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect isolated run-plane tables");
+    let rag_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM information_schema.tables
+         WHERE table_schema = current_schema()
+           AND table_name IN ('kb_documents', 'kb_chunks')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect isolated RAG tables");
+    let vector_type: Option<String> =
+        sqlx::query_scalar("SELECT to_regtype('vector')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("inspect pgvector visibility");
+
+    assert_eq!(run_plane_tables, 3);
+    assert_eq!(rag_tables, 0);
+    assert_eq!(vector_type, None);
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin_pool)
+        .await
+        .expect("drop isolated fresh core schema");
 }
 
 #[tokio::test]
@@ -1216,6 +1373,92 @@ async fn open_url_records_only_safe_origin_path_and_digest() {
     assert!(!serialized.contains(exact_url));
     assert!(!serialized.contains("ticket=private-token"));
     assert!(!serialized.contains("review-section"));
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn sse_ends_when_run_disappears_after_admission() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let run_id = insert_retention_run(
+        &fixture,
+        "sse-missing-after-admission",
+        "running",
+        None,
+        &["RUN_STARTED"],
+    )
+    .await;
+    let response = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &format!("/api/runs/{run_id}/events"),
+        None,
+        &[(header::ACCEPT.as_str(), "text/event-stream")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    sqlx::query("DELETE FROM agent_runs WHERE id = $1")
+        .bind(run_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("delete admitted run before stream polling");
+
+    let body = tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("missing scoped run must permanently end the SSE stream")
+    .expect("read missing-run SSE stream");
+    assert!(sse_event_ids(&body).is_empty());
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn sse_ends_on_corrupt_terminal_event_data() {
+    let _enabled = AguiEnabledGuard::set("1");
+    let fixture = run_plane_fixture().await;
+    let run_id = insert_retention_run(
+        &fixture,
+        "sse-corrupt-terminal",
+        "completed",
+        Some(chrono::Utc::now() - chrono::Duration::minutes(5)),
+        &["RUN_FINISHED"],
+    )
+    .await;
+    let response = lifecycle_request_with_headers(
+        &fixture,
+        &fixture.token,
+        "GET",
+        &format!("/api/runs/{run_id}/events"),
+        None,
+        &[(header::ACCEPT.as_str(), "text/event-stream")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    sqlx::query(
+        "UPDATE agent_run_events
+         SET event_source = 'corrupt'
+         WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("corrupt terminal event source after stream admission");
+
+    let body = tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("invalid stored data must permanently end the SSE stream")
+    .expect("read corrupt terminal SSE stream");
+    assert!(sse_event_ids(&body).is_empty());
 
     cleanup_fixture(&fixture).await;
 }
@@ -4112,6 +4355,23 @@ fn fenced_mutating_dispatch_events(
     ]
 }
 
+fn fenced_mutating_completion_event(
+    context: &pacgate_agent::AgentRunContext,
+    call: &pacgate_core::ToolCall,
+) -> pacgate_agent::AgentEventEnvelope {
+    pacgate_agent::AgentEventEnvelope {
+        engine_event_id: format!("{}:{}:end", context.run_id, call.id),
+        matter_id: context.matter_id.clone(),
+        round_id: "round-fence".to_string(),
+        tool_call_id: Some(call.id.clone()),
+        tool_name: Some(call.tool_name.clone()),
+        operation_id: Some(context.operation_id("round-fence", &call.tool_name, &call.arguments)),
+        argument_digest: Some("fenced-argument-digest".to_string()),
+        result_digest: None,
+        kind: pacgate_agent::AgentEventKind::ToolEnd { is_error: false },
+    }
+}
+
 struct CompletingExecutor {
     executions: Arc<AtomicUsize>,
 }
@@ -4129,6 +4389,86 @@ impl pacgate_api::RunWorkerExecutor for CompletingExecutor {
         self.executions.fetch_add(1, Ordering::SeqCst);
         let (result, event) = final_agent_event(&context, "durable worker answer");
         match sink.append(event).await {
+            Ok(()) => pacgate_api::RunExecutionOutcome::Completed(result),
+            Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
+        }
+    }
+}
+
+struct ArtifactLifecycleExecutor {
+    dispatcher: Arc<pacgate_agent::ToolDispatcher>,
+    generated_document_id: Uuid,
+}
+
+#[async_trait::async_trait]
+impl pacgate_api::RunWorkerExecutor for ArtifactLifecycleExecutor {
+    async fn execute(
+        &self,
+        _router: Arc<pacgate_llm::LlmRouter>,
+        _input: pacgate_api::PacgateRunInput,
+        context: pacgate_agent::AgentRunContext,
+        sink: Arc<dyn pacgate_agent::AgentEventSink>,
+        _cancellation: Arc<dyn pacgate_agent::RunCancellation>,
+    ) -> pacgate_api::RunExecutionOutcome {
+        let calls = [
+            pacgate_core::ToolCall {
+                id: "artifact-generate".to_string(),
+                tool_name: "generate_docx".to_string(),
+                arguments: serde_json::json!({
+                    "matter_id": context.matter_id,
+                    "filename": "generated-artifact.docx",
+                    "structure": { "title": "Generated artifact" }
+                }),
+            },
+            pacgate_core::ToolCall {
+                id: "artifact-edit".to_string(),
+                tool_name: "edit_document".to_string(),
+                arguments: serde_json::json!({
+                    "document_id": self.generated_document_id,
+                    "find": "draft",
+                    "replace": "final"
+                }),
+            },
+            pacgate_core::ToolCall {
+                id: "artifact-replicate".to_string(),
+                tool_name: "replicate_document".to_string(),
+                arguments: serde_json::json!({
+                    "document_id": self.generated_document_id,
+                    "count": 1
+                }),
+            },
+        ];
+
+        for call in calls {
+            let operation_id =
+                context.operation_id("round-fence", &call.tool_name, &call.arguments);
+            let dispatch_context = pacgate_agent::ToolDispatchContext {
+                run_id: context.run_id,
+                matter_id: context.matter_id.clone(),
+                operation_id: operation_id.clone(),
+            };
+            let result = match sink
+                .dispatch_tool(
+                    self.dispatcher.as_ref(),
+                    &call,
+                    &dispatch_context,
+                    fenced_mutating_dispatch_events(&context, &call),
+                    fenced_mutating_completion_event(&context, &call),
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => return pacgate_api::RunExecutionOutcome::Failed(error),
+            };
+            assert_eq!(
+                result.tool_call_id, call.id,
+                "the owned dispatch must preserve model tool-call identity"
+            );
+        }
+
+        let (result, final_event) =
+            final_agent_event(&context, "Generated and edited artifacts are ready.");
+        match sink.append(final_event).await {
             Ok(()) => pacgate_api::RunExecutionOutcome::Completed(result),
             Err(error) => pacgate_api::RunExecutionOutcome::Failed(error),
         }
@@ -4957,7 +5297,13 @@ impl pacgate_api::RunWorkerExecutor for FencedMutatingExecutor {
         };
         let dispatch_events = fenced_mutating_dispatch_events(&context, &call);
         match sink
-            .dispatch_tool(&self.dispatcher, &call, &dispatch_context, dispatch_events)
+            .dispatch_tool(
+                &self.dispatcher,
+                &call,
+                &dispatch_context,
+                dispatch_events,
+                fenced_mutating_completion_event(&context, &call),
+            )
             .await
         {
             Ok(_) => {
@@ -5173,6 +5519,160 @@ impl pacgate_core::KbStore for BoundaryDispatchStore {
     }
 }
 
+struct LifecycleDocumentStore {
+    matter_id: pacgate_core::MatterId,
+    generated: pacgate_core::Document,
+    edited: pacgate_core::Document,
+    creates: Arc<AtomicUsize>,
+    edits: Arc<AtomicUsize>,
+}
+
+impl LifecycleDocumentStore {
+    fn dispatcher(self: Arc<Self>) -> Arc<pacgate_agent::ToolDispatcher> {
+        Arc::new(pacgate_agent::ToolDispatcher::new(
+            self.clone(),
+            self.clone(),
+            self,
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl pacgate_core::DocumentStore for LifecycleDocumentStore {
+    async fn matter_for_document(
+        &self,
+        _: &pacgate_core::DocumentId,
+    ) -> pacgate_core::Result<Option<pacgate_core::MatterId>> {
+        Ok(Some(self.matter_id.clone()))
+    }
+
+    async fn read(&self, _: &pacgate_core::DocumentId) -> pacgate_core::Result<String> {
+        Ok(String::new())
+    }
+
+    async fn read_version(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: u32,
+    ) -> pacgate_core::Result<String> {
+        Ok(String::new())
+    }
+
+    async fn list_for_matter(
+        &self,
+        _: &pacgate_core::MatterId,
+    ) -> pacgate_core::Result<Vec<pacgate_core::Document>> {
+        Ok(Vec::new())
+    }
+
+    async fn find_in(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: &str,
+    ) -> pacgate_core::Result<Vec<pacgate_core::FindResult>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_from_structure(
+        &self,
+        _: &pacgate_core::MatterId,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> pacgate_core::Result<pacgate_core::Document> {
+        self.creates.fetch_add(1, Ordering::SeqCst);
+        Ok(self.generated.clone())
+    }
+
+    async fn apply_edit(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> pacgate_core::Result<pacgate_core::Document> {
+        self.edits.fetch_add(1, Ordering::SeqCst);
+        Ok(self.edited.clone())
+    }
+
+    async fn replicate(
+        &self,
+        _: &pacgate_core::DocumentId,
+        _: u32,
+    ) -> pacgate_core::Result<Vec<pacgate_core::Document>> {
+        Ok(vec![self.edited.clone()])
+    }
+}
+
+#[async_trait::async_trait]
+impl pacgate_core::WorkflowStore for LifecycleDocumentStore {
+    async fn get_prompt(&self, _: &str) -> pacgate_core::Result<String> {
+        Ok(String::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl pacgate_core::KbStore for LifecycleDocumentStore {
+    async fn sanitised_text(
+        &self,
+        _: &pacgate_core::DocumentId,
+    ) -> pacgate_core::Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn search(
+        &self,
+        _: &pacgate_core::MatterId,
+        _: &str,
+        _: u32,
+    ) -> pacgate_core::Result<Vec<pacgate_core::KbChunk>> {
+        Ok(Vec::new())
+    }
+}
+
+async fn insert_lifecycle_document(
+    fixture: &RunPlaneFixture,
+    name: &str,
+    version: u32,
+) -> pacgate_core::Document {
+    let document_id = Uuid::new_v4();
+    let storage_path = format!(
+        "tenants/{}/matters/{}/docs/{name}_v{version}.docx",
+        fixture.tenant_id, fixture.matter_a
+    );
+    let now = chrono::Utc::now();
+    sqlx::query(
+        "INSERT INTO documents (
+            id, matter_id, tenant_id, name, format, version,
+            storage_path, owner_id, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, 'docx', $5, $6, $7, $8, $8)",
+    )
+    .bind(document_id)
+    .bind(fixture.matter_a)
+    .bind(fixture.tenant_id)
+    .bind(name)
+    .bind(i32::try_from(version).expect("test document version fits i32"))
+    .bind(&storage_path)
+    .bind(fixture.user_id)
+    .bind(now)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert lifecycle document");
+
+    pacgate_core::Document {
+        id: pacgate_core::DocumentId(document_id),
+        matter_id: pacgate_core::MatterId(fixture.matter_a),
+        tenant_id: pacgate_core::TenantId(fixture.tenant_id),
+        name: name.to_string(),
+        format: pacgate_core::DocumentFormat::Docx,
+        version,
+        storage_path,
+        created_at: now,
+        updated_at: now,
+        owner_id: pacgate_core::UserId(fixture.user_id),
+    }
+}
+
 struct GatedToolStartSink {
     inner: pacgate_api::RunEventSink,
     entered: Arc<Notify>,
@@ -5272,6 +5772,278 @@ fn boundary_test_router(base_url: &str) -> pacgate_llm::LlmRouter {
         ],
         std::collections::HashMap::new(),
     )
+}
+
+fn spawn_duplicate_generate_server(matter_id: Uuid) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind duplicate generate server");
+    let port = listener
+        .local_addr()
+        .expect("duplicate server address")
+        .port();
+    let handle = std::thread::spawn(move || {
+        let arguments = serde_json::json!({
+            "matter_id": matter_id,
+            "filename": "duplicate.docx",
+            "structure": { "title": "Duplicate operation" }
+        })
+        .to_string();
+        for request_index in 0..2 {
+            let (mut stream, _) = listener
+                .accept()
+                .expect("accept duplicate generate request");
+            let mut request = [0u8; 65536];
+            let _ = stream.read(&mut request);
+            let body = if request_index == 0 {
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [
+                                {
+                                    "id": "duplicate-generate-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "generate_docx",
+                                        "arguments": arguments
+                                    }
+                                },
+                                {
+                                    "id": "duplicate-generate-2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "generate_docx",
+                                        "arguments": arguments
+                                    }
+                                }
+                            ]
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "The duplicate operation was handled."
+                        }
+                    }]
+                })
+                .to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write duplicate generate response");
+            stream.flush().expect("flush duplicate generate response");
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), handle)
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn duplicate_mutating_calls_in_one_provider_response_dispatch_once() {
+    let fixture = run_plane_fixture().await;
+    let generated = insert_lifecycle_document(&fixture, "generated-once.docx", 1).await;
+    let edited = insert_lifecycle_document(&fixture, "edited-once.docx", 1).await;
+    let creates = Arc::new(AtomicUsize::new(0));
+    let edits = Arc::new(AtomicUsize::new(0));
+    let lifecycle_store = Arc::new(LifecycleDocumentStore {
+        matter_id: pacgate_core::MatterId(fixture.matter_a),
+        generated,
+        edited,
+        creates: creates.clone(),
+        edits: edits.clone(),
+    });
+    let dispatcher = lifecycle_store.clone().dispatcher();
+    let run_id = create_worker_run(
+        &fixture,
+        "duplicate-provider-mutations",
+        "pacgate",
+        worker_input("generate the document exactly once"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+    let owner_id = "duplicate-provider-owner";
+    let owner = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        owner_id,
+        std::time::Duration::from_secs(30),
+    );
+    let claimed = owner
+        .claim_next()
+        .await
+        .expect("claim duplicate provider run")
+        .expect("duplicate provider run");
+    let context = pacgate_agent::AgentRunContext {
+        run_id,
+        matter_id: claimed.matter_id.clone(),
+    };
+    let sink: Arc<dyn pacgate_agent::AgentEventSink> = Arc::new(pacgate_api::RunEventSink::owned(
+        run_id,
+        fixture.store.clone(),
+        owner_id.to_string(),
+    ));
+    let cancellation: Arc<dyn pacgate_agent::RunCancellation> = Arc::new(
+        pacgate_api::RunStoreCancellation::new(fixture.store.clone(), &claimed, owner_id),
+    );
+    let (base_url, server) = spawn_duplicate_generate_server(fixture.matter_a);
+    let router = Arc::new(boundary_test_router(&base_url));
+    let agent = pacgate_agent::AgentLoop::new(router.clone(), dispatcher);
+
+    agent
+        .run_with_router_and_control(
+            &router,
+            Vec::new(),
+            "Generate one document.",
+            None,
+            &context,
+            sink.as_ref(),
+            cancellation.as_ref(),
+        )
+        .await
+        .expect("complete duplicate-provider run");
+    server.join().expect("duplicate model server");
+
+    assert_eq!(
+        creates.load(Ordering::SeqCst),
+        1,
+        "identical mutating calls from one provider response share one operation"
+    );
+    assert_eq!(edits.load(Ordering::SeqCst), 0);
+    let events = fixture
+        .store
+        .list_events(run_id, &claimed.scope(), 0)
+        .await
+        .expect("load duplicate operation events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "TOOL_CALL_END")
+            .count(),
+        2,
+        "both model calls must receive a terminal tool result"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn worker_commits_generated_and_edited_artifacts_before_retention() {
+    let fixture = run_plane_fixture().await;
+    let generated = insert_lifecycle_document(&fixture, "worker-generated.docx", 1).await;
+    let edited = insert_lifecycle_document(&fixture, "worker-edited.docx", 2).await;
+    let lifecycle_store = Arc::new(LifecycleDocumentStore {
+        matter_id: pacgate_core::MatterId(fixture.matter_a),
+        generated: generated.clone(),
+        edited: edited.clone(),
+        creates: Arc::new(AtomicUsize::new(0)),
+        edits: Arc::new(AtomicUsize::new(0)),
+    });
+    let run_id = create_worker_run(
+        &fixture,
+        "artifact-lifecycle",
+        "pacgate",
+        worker_input("generate and edit the artifact"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "artifact-lifecycle-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(ArtifactLifecycleExecutor {
+        dispatcher: lifecycle_store.dispatcher(),
+        generated_document_id: generated.id.0,
+    }));
+
+    assert!(worker
+        .run_once()
+        .await
+        .expect("run artifact lifecycle worker"));
+    let completed = fixture
+        .store
+        .get_scoped(run_id, &fixture.primary_scope(fixture.matter_a))
+        .await
+        .expect("load artifact lifecycle completion");
+    assert_eq!(completed.status, pacgate_api::RunStatus::Completed);
+
+    let artifacts: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT document_id, purpose, state
+         FROM agent_run_artifacts
+         WHERE run_id = $1
+         ORDER BY purpose",
+    )
+    .bind(run_id)
+    .fetch_all(fixture.store.pool())
+    .await
+    .expect("load generated and edited artifact references");
+    assert_eq!(
+        artifacts,
+        vec![
+            (edited.id.0, "edited".to_string(), "completed".to_string()),
+            (
+                generated.id.0,
+                "generated".to_string(),
+                "completed".to_string()
+            ),
+            (
+                edited.id.0,
+                "replicated".to_string(),
+                "completed".to_string()
+            ),
+        ]
+    );
+    let artifact_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1
+           AND type = 'CUSTOM'
+           AND payload ->> 'name' = 'artifact'",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count artifact replay events");
+    assert_eq!(artifact_events, 3);
+
+    sqlx::query(
+        "UPDATE agent_runs
+         SET finished_at = NOW() - INTERVAL '60 days'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("age artifact lifecycle run for retention");
+    fixture
+        .store
+        .prune_terminal_events(chrono::Utc::now() - chrono::Duration::days(30))
+        .await
+        .expect("prune completed run events");
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_artifacts
+         WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count retained artifact references");
+    assert_eq!(
+        retained, 3,
+        "artifact references must survive event retention"
+    );
+
+    cleanup_fixture(&fixture).await;
 }
 
 #[tokio::test]
@@ -5974,7 +6746,7 @@ async fn shutdown_waits_for_inflight_claim_then_releases_resulting_lease() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
-async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
+async fn blocked_mutating_dispatch_persists_cancel_without_waiting() {
     let fixture = run_plane_fixture().await;
     let run_id = create_worker_run(
         &fixture,
@@ -6043,6 +6815,7 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
                 &call,
                 &dispatch_context,
                 dispatch_events,
+                fenced_mutating_completion_event(&agent_context, &call),
             )
             .await
         })
@@ -6064,24 +6837,37 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
         "START must commit before the fenced external side effect begins"
     );
 
-    let cancel_store = fixture.store.clone();
-    let cancel_scope = scope.clone();
-    let cancel_actor = pacgate_api::RunActor {
-        principal_id: fixture.user_id.to_string(),
-        principal_kind: "user".to_string(),
-        actor_user_id: Some(pacgate_core::UserId(fixture.user_id)),
-        subject: fixture.user_id.to_string(),
-        role: "attorney".to_string(),
-    };
-    let cancel_task = tokio::spawn(async move {
-        cancel_store
-            .request_cancel(pacgate_api::CancelRun {
-                run_id,
-                scope: cancel_scope,
-                actor: cancel_actor,
-            })
-            .await
-    });
+    let cancel_response = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        lifecycle_request(
+            &fixture,
+            "POST",
+            &format!("/api/runs/{run_id}/cancel"),
+            None,
+        ),
+    )
+    .await
+    .expect("cancellation must commit without waiting for the external operation");
+    assert_eq!(cancel_response.status(), StatusCode::OK);
+    let cancel_body = response_json(cancel_response).await;
+    assert_eq!(cancel_body["status"], "cancelling");
+    drop(cancel_body);
+
+    let (cancel_status, cancel_requested_at): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as(
+            "SELECT status, cancel_requested_at
+             FROM agent_runs
+             WHERE id = $1",
+        )
+        .bind(run_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("load durable cancellation marker after the client response");
+    assert_eq!(cancel_status, "cancelling");
+    assert!(
+        cancel_requested_at.is_some(),
+        "the cancellation request must remain durable after client disconnect"
+    );
 
     sqlx::query(
         "UPDATE agent_runs
@@ -6132,10 +6918,6 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
 
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert!(
-        !cancel_task.is_finished(),
-        "cancellation must wait for the mutating fence"
-    );
-    assert!(
         claim_task.is_finished(),
         "replacement claims must skip a candidate while its mutating fence is held"
     );
@@ -6183,10 +6965,6 @@ async fn mutating_dispatch_fence_blocks_cancel_and_replacement_until_return() {
     assert!(dispatch_result.is_error);
     assert_eq!(edits.load(Ordering::SeqCst), 1);
 
-    cancel_task
-        .await
-        .expect("fenced cancellation task")
-        .expect("cancellation after external return");
     assert!(matches!(
         stale_terminal_task.await.expect("stale terminal task"),
         Err(pacgate_api::RunStoreError::LeaseLost)
@@ -7399,6 +8177,13 @@ async fn retention_migration_backfills_legacy_pruned_run_without_events() {
     .await;
     let last_event_sequence = 5;
     mark_retention_run_as_legacy_pruned(&fixture, run_id, last_event_sequence, 0).await;
+    sqlx::query(
+        "DELETE FROM pacgate_core_migrations
+         WHERE migration_id = '011_agent_run_plane_destructive_v1'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("make versioned repair eligible for isolated test");
 
     pacgate_tenant::run_migrations(fixture.store.pool())
         .await
@@ -7461,6 +8246,13 @@ async fn retention_migration_backfills_legacy_pruned_run_with_retained_audit() {
     .await
     .expect("emulate migration 011's initial zero watermark");
     assert_eq!(legacy.rows_affected(), 1);
+    sqlx::query(
+        "DELETE FROM pacgate_core_migrations
+         WHERE migration_id = '011_agent_run_plane_destructive_v1'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("make retained-audit repair eligible for isolated test");
 
     pacgate_tenant::run_migrations(fixture.store.pool())
         .await
@@ -7525,6 +8317,13 @@ async fn retention_migration_backfill_is_idempotent_and_preserves_positive_water
     .await;
     mark_retention_run_as_legacy_pruned(&fixture, backfilled_run, 4, 0).await;
     mark_retention_run_as_legacy_pruned(&fixture, positive_run, 4, 2).await;
+    sqlx::query(
+        "DELETE FROM pacgate_core_migrations
+         WHERE migration_id = '011_agent_run_plane_destructive_v1'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("make idempotent repair eligible for isolated test");
 
     pacgate_tenant::run_migrations(fixture.store.pool())
         .await
@@ -7744,6 +8543,66 @@ async fn retention_preserves_status_and_artifact_references() {
                 "source": "retention-test"
             })
         )
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn worker_retention_cycle_catches_up_past_one_batch() {
+    let fixture = run_plane_fixture().await;
+    let run_limit = pacgate_api::run_store::RUN_EVENT_RETENTION_BATCH_RUNS;
+    let mut run_ids = Vec::with_capacity(run_limit + 1);
+    for index in 0..=run_limit {
+        run_ids.push(
+            insert_retention_run(
+                &fixture,
+                &format!("worker-catch-up-{index}"),
+                "completed",
+                Some(chrono::Utc::now() - chrono::Duration::days(60)),
+                &["RUN_FINISHED"],
+            )
+            .await,
+        );
+    }
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "retention-catch-up-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_poll_interval(std::time::Duration::from_millis(10));
+    let (shutdown, receiver) = watch::channel(false);
+    let worker_task = tokio::spawn(async move { worker.run_until_shutdown(receiver).await });
+    let started = std::time::Instant::now();
+    let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)
+                 FROM agent_run_events
+                 WHERE run_id = ANY($1::uuid[])",
+            )
+            .bind(&run_ids)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("count worker retention backlog");
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    shutdown.send(true).expect("stop retention worker");
+    worker_task
+        .await
+        .expect("join retention worker")
+        .expect("retention worker clean shutdown");
+
+    drained.expect("one worker retention cycle must drain a bounded multi-batch backlog");
+    assert!(
+        started.elapsed() <= std::time::Duration::from_secs(5),
+        "worker retention cycle exceeded its finite catch-up budget"
     );
 
     cleanup_fixture(&fixture).await;

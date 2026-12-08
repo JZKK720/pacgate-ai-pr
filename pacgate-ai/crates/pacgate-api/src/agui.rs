@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    run_store::{RunStore, MAX_RUN_EVENT_PAGE_SIZE},
+    run_store::{RunStore, RunStoreError, MAX_RUN_EVENT_PAGE_SIZE},
     run_types::{
         CreateRun, RunEventDraft, RunEventRedaction, RunEventSource, RunRecord, StoredRunEvent,
     },
@@ -228,6 +228,13 @@ fn queue_bounded_page(pending: &mut VecDeque<StoredRunEvent>, events: Vec<Stored
     pending.extend(events);
 }
 
+fn permanent_stream_error(error: &RunStoreError) -> bool {
+    matches!(
+        error,
+        RunStoreError::NotFound | RunStoreError::InvalidData(_)
+    )
+}
+
 pub(crate) async fn stream_persisted_run(
     store: Arc<RunStore>,
     record: RunRecord,
@@ -273,6 +280,14 @@ pub(crate) async fn stream_persisted_run(
                 {
                     Ok(record) => record,
                     Err(error) => {
+                        if permanent_stream_error(&error) {
+                            tracing::warn!(
+                                run_id = %state.record.run_id,
+                                %error,
+                                "ending persisted AG-UI stream after permanent scoped failure"
+                            );
+                            return None;
+                        }
                         tracing::error!(
                             run_id = %state.record.run_id,
                             %error,
@@ -293,6 +308,14 @@ pub(crate) async fn stream_persisted_run(
                     {
                         Ok(sequence) => sequence,
                         Err(error) => {
+                            if permanent_stream_error(&error) {
+                                tracing::warn!(
+                                    run_id = %state.record.run_id,
+                                    %error,
+                                    "ending persisted AG-UI stream after permanent terminal-state failure"
+                                );
+                                return None;
+                            }
                             tracing::error!(
                                 run_id = %state.record.run_id,
                                 %error,
@@ -319,6 +342,14 @@ pub(crate) async fn stream_persisted_run(
                 {
                     Ok(events) => events,
                     Err(error) => {
+                        if permanent_stream_error(&error) {
+                            tracing::warn!(
+                                run_id = %state.record.run_id,
+                                %error,
+                                "ending persisted AG-UI stream after permanent stored-data failure"
+                            );
+                            return None;
+                        }
                         tracing::error!(
                             run_id = %state.record.run_id,
                             %error,

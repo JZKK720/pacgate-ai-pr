@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use pacgate_core::{MatterId, TenantId, UserId};
+use pacgate_core::{MatterId, TenantId, ToolResult, UserId};
 use serde_json::Value;
 use sqlx::{pool::PoolConnection, Connection, PgPool, Postgres, Row, Transaction};
 use tokio::sync::Notify;
@@ -30,7 +30,7 @@ const RUN_COLUMNS: &str = "
     thread_id, parent_run_id, client_run_key, engine, engine_run_id,
     engine_checkpoint_id, authority_source, status, engine_status, model_id,
     input_event_id, input_payload, dispatch_context, lease_owner,
-    lease_expires_at, last_event_sequence, error_code, error_message,
+    lease_expires_at, cancel_requested_at, last_event_sequence, error_code, error_message,
     created_at, started_at, finished_at, events_pruned_at,
     events_pruned_through_sequence, updated_at
 ";
@@ -87,6 +87,11 @@ impl RunStoreError {
 pub(crate) struct RunClientActionReceipt {
     pub(crate) audit_ref: Uuid,
     pub(crate) created: bool,
+}
+
+pub(crate) struct OwnedDispatchCompletion {
+    pub(crate) events: Vec<RunEventDraft>,
+    pub(crate) artifacts: Vec<CreateRunArtifact>,
 }
 
 #[derive(Clone)]
@@ -969,11 +974,147 @@ impl RunStore {
         let first = events
             .first()
             .ok_or_else(|| RunStoreError::InvalidInput("event batch must not be empty".into()))?;
+        let run_id = first.run_id;
         validate_event_batch(&events)?;
-        let mut fence = self.acquire_dispatch_fence(first.run_id).await?;
+        let mut fence = self.acquire_dispatch_fence(run_id).await?;
         self.append_batch_owned_on_connection(&mut fence, events, worker_id)
             .await?;
         let result = dispatch().await;
+        fence.release().await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn append_batch_dispatch_and_complete_owned<F, Fut, C>(
+        &self,
+        events: Vec<RunEventDraft>,
+        worker_id: &str,
+        dispatch: F,
+        complete: C,
+    ) -> Result<ToolResult, RunStoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ToolResult>,
+        C: FnOnce(&ToolResult) -> Result<OwnedDispatchCompletion, RunStoreError>,
+    {
+        validate_safe_text("worker_id", worker_id, 256)?;
+        validate_event_batch(&events)?;
+        let first = events
+            .first()
+            .ok_or_else(|| RunStoreError::InvalidInput("event batch must not be empty".into()))?;
+        let run_id = first.run_id;
+        let scope = first.scope.clone();
+        let start = events
+            .iter()
+            .find(|event| event.kind == "TOOL_CALL_START")
+            .ok_or_else(|| {
+                RunStoreError::InvalidInput(
+                    "mutating dispatch requires one TOOL_CALL_START event".into(),
+                )
+            })?;
+        if events
+            .iter()
+            .filter(|event| event.kind == "TOOL_CALL_START")
+            .count()
+            != 1
+        {
+            return Err(RunStoreError::InvalidInput(
+                "mutating dispatch requires exactly one TOOL_CALL_START event".into(),
+            ));
+        }
+        let operation_id = start
+            .operation_id
+            .as_deref()
+            .ok_or_else(|| {
+                RunStoreError::InvalidInput(
+                    "mutating TOOL_CALL_START is missing operation_id".into(),
+                )
+            })?
+            .to_string();
+        let tool_call_id = start
+            .payload
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RunStoreError::InvalidInput("mutating TOOL_CALL_START is missing toolCallId".into())
+            })?
+            .to_string();
+
+        let mut fence = self.acquire_dispatch_fence(run_id).await?;
+        let duplicate = {
+            let connection = fence.connection.as_mut().ok_or_else(|| {
+                RunStoreError::InvalidData("dispatch fence connection is unavailable".into())
+            })?;
+            let mut transaction = connection.begin().await?;
+            let current = fetch_scoped_run_for_update(&mut transaction, run_id, &scope).await?;
+            ensure_owned_dispatch_start(&current, worker_id)?;
+            let already_claimed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1
+                      FROM agent_run_events
+                     WHERE run_id = $1
+                       AND tenant_id = $2
+                       AND matter_id = $3
+                       AND type = 'TOOL_CALL_START'
+                       AND operation_id = $4
+                )",
+            )
+            .bind(run_id)
+            .bind(scope.tenant_id.0)
+            .bind(scope.matter_id.0)
+            .bind(&operation_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            for event in events {
+                append_in_transaction(&mut transaction, event).await?;
+            }
+            transaction.commit().await?;
+            self.notify_run_events(run_id);
+            already_claimed
+        };
+
+        let result = if duplicate {
+            ToolResult {
+                tool_call_id,
+                content: serde_json::json!({
+                    "error": "duplicate mutating operation was not dispatched"
+                }),
+                is_error: true,
+            }
+        } else {
+            dispatch().await
+        };
+        let completion = complete(&result)?;
+        if completion
+            .events
+            .iter()
+            .any(|event| event.run_id != run_id || event.scope != scope)
+            || completion
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.run_id != run_id || artifact.scope != scope)
+        {
+            return Err(RunStoreError::InvalidInput(
+                "mutating dispatch completion must remain within one run scope".into(),
+            ));
+        }
+
+        {
+            let connection = fence.connection.as_mut().ok_or_else(|| {
+                RunStoreError::InvalidData("dispatch fence connection is unavailable".into())
+            })?;
+            let mut transaction = connection.begin().await?;
+            let current = fetch_scoped_run_for_update(&mut transaction, run_id, &scope).await?;
+            ensure_owned_dispatch_completion(&current, worker_id)?;
+            for event in completion.events {
+                append_in_transaction(&mut transaction, event).await?;
+            }
+            for artifact in completion.artifacts {
+                record_artifact_in_transaction(&mut transaction, artifact).await?;
+            }
+            transaction.commit().await?;
+            self.notify_run_events(run_id);
+        }
+
         fence.release().await?;
         Ok(result)
     }
@@ -1082,49 +1223,62 @@ impl RunStore {
 
     pub async fn request_cancel(&self, input: CancelRun) -> Result<RunRecord, RunStoreError> {
         validate_scope_actor(&input.scope, &input.actor)?;
-        loop {
-            let mut transaction = self.pool.begin().await?;
-            if !try_lock_dispatch_fence(&mut transaction, input.run_id).await? {
-                transaction.rollback().await?;
-                tokio::time::sleep(DISPATCH_FENCE_RETRY_DELAY).await;
-                continue;
-            }
-            let current =
-                fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
-
-            let queued_cancelled = current.status == RunStatus::Queued;
-            if !current.status.is_terminal() && current.status != RunStatus::Cancelling {
-                let target = if current.status == RunStatus::Running {
-                    RunStatus::Cancelling
-                } else {
-                    RunStatus::Cancelled
-                };
-                transition_status_in_transaction(&mut transaction, &current, target, None, None)
-                    .await?;
-            }
-
-            append_in_transaction(
-                &mut transaction,
-                audit_event(
-                    input.run_id,
-                    &input.scope,
-                    "cancel",
-                    &input.actor.subject,
-                    &input.actor.role,
-                    None,
-                    None,
-                ),
-            )
-            .await?;
-
-            let record = fetch_scoped_run(&mut transaction, input.run_id, &input.scope).await?;
-            if queued_cancelled && record.status == RunStatus::Cancelled {
-                append_in_transaction(&mut transaction, terminal_event(&record)).await?;
-            }
-            transaction.commit().await?;
-            self.notify_run_events(input.run_id);
-            return Ok(record);
+        let mut transaction = self.pool.begin().await?;
+        let current =
+            fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
+        let queued_cancelled = current.status == RunStatus::Queued;
+        if !current.status.is_terminal() && current.status != RunStatus::Cancelling {
+            let target = if current.status == RunStatus::Running {
+                RunStatus::Cancelling
+            } else {
+                RunStatus::Cancelled
+            };
+            transition_status_in_transaction(&mut transaction, &current, target, None, None)
+                .await?;
         }
+        if !current.status.is_terminal() {
+            sqlx::query(
+                "UPDATE agent_runs
+                 SET cancel_requested_at = COALESCE(cancel_requested_at, NOW()),
+                     updated_at = NOW()
+                 WHERE id = $1
+                   AND tenant_id = $2
+                   AND matter_id = $3
+                   AND principal_kind = $4
+                   AND principal_id = $5
+                   AND actor_user_id IS NOT DISTINCT FROM $6",
+            )
+            .bind(input.run_id)
+            .bind(input.scope.tenant_id.0)
+            .bind(input.scope.matter_id.0)
+            .bind(&input.scope.principal_kind)
+            .bind(&input.scope.principal_id)
+            .bind(input.scope.actor_user_id.as_ref().map(|id| id.0))
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        append_in_transaction(
+            &mut transaction,
+            audit_event(
+                input.run_id,
+                &input.scope,
+                "cancel",
+                &input.actor.subject,
+                &input.actor.role,
+                None,
+                None,
+            ),
+        )
+        .await?;
+
+        let record = fetch_scoped_run(&mut transaction, input.run_id, &input.scope).await?;
+        if queued_cancelled && record.status == RunStatus::Cancelled {
+            append_in_transaction(&mut transaction, terminal_event(&record)).await?;
+        }
+        transaction.commit().await?;
+        self.notify_run_events(input.run_id);
+        Ok(record)
     }
 
     pub async fn transition_status(
@@ -1501,8 +1655,8 @@ impl RunStore {
         run_id: Uuid,
         scope: &RunScope,
     ) -> Result<bool, RunStoreError> {
-        let status: Option<String> = sqlx::query_scalar(
-            "SELECT status
+        let current: Option<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT status, cancel_requested_at
              FROM agent_runs
              WHERE id = $1
                AND tenant_id = $2
@@ -1519,10 +1673,10 @@ impl RunStore {
         .bind(scope.actor_user_id.as_ref().map(|id| id.0))
         .fetch_optional(&self.pool)
         .await?;
-        let Some(status) = status else {
+        let Some((status, cancel_requested_at)) = current else {
             return Err(RunStoreError::NotFound);
         };
-        Ok(RunStatus::parse(&status)?.is_cancellation_requested())
+        Ok(cancel_requested_at.is_some() || RunStatus::parse(&status)?.is_cancellation_requested())
     }
 
     pub async fn committed_operation_result(
@@ -1530,6 +1684,7 @@ impl RunStore {
         run_id: Uuid,
         scope: &RunScope,
         operation_id: &str,
+        tool_call_id: &str,
     ) -> Result<Option<Value>, RunStoreError> {
         Ok(sqlx::query_scalar(
             "SELECT e.payload
@@ -1546,6 +1701,7 @@ impl RunStore {
                AND r.actor_user_id IS NOT DISTINCT FROM $6
                AND e.operation_id = $7
                AND e.type = 'TOOL_CALL_END'
+               AND e.payload ->> 'toolCallId' = $8
                AND e.redaction_class <> 'internal'
              ORDER BY e.sequence DESC
              LIMIT 1",
@@ -1557,6 +1713,7 @@ impl RunStore {
         .bind(&scope.principal_id)
         .bind(scope.actor_user_id.as_ref().map(|id| id.0))
         .bind(operation_id)
+        .bind(tool_call_id)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -1565,91 +1722,97 @@ impl RunStore {
         &self,
         input: CreateRunArtifact,
     ) -> Result<RunArtifactReference, RunStoreError> {
-        validate_scope(&input.scope)?;
-        if input.document_id.is_none() && input.artifact_uri.is_none() {
-            return Err(RunStoreError::InvalidInput(
-                "an artifact reference requires document_id or artifact_uri".into(),
-            ));
-        }
-        validate_safe_text("purpose", &input.purpose, 128)?;
-        validate_safe_text("state", &input.state, 128)?;
-        if let Some(source_ref_id) = &input.source_ref_id {
-            validate_safe_text("source_ref_id", source_ref_id, 512)?;
-        }
-
         let mut transaction = self.pool.begin().await?;
-        fetch_scoped_run_for_update(&mut transaction, input.run_id, &input.scope).await?;
+        let artifact = record_artifact_in_transaction(&mut transaction, input).await?;
+        transaction.commit().await?;
+        Ok(artifact)
+    }
+}
 
-        let inserted = if input.source_ref_id.is_some() {
+async fn record_artifact_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    input: CreateRunArtifact,
+) -> Result<RunArtifactReference, RunStoreError> {
+    validate_scope(&input.scope)?;
+    if input.document_id.is_none() && input.artifact_uri.is_none() {
+        return Err(RunStoreError::InvalidInput(
+            "an artifact reference requires document_id or artifact_uri".into(),
+        ));
+    }
+    validate_safe_text("purpose", &input.purpose, 128)?;
+    validate_safe_text("state", &input.state, 128)?;
+    if let Some(source_ref_id) = &input.source_ref_id {
+        validate_safe_text("source_ref_id", source_ref_id, 512)?;
+    }
+    fetch_scoped_run_for_update(transaction, input.run_id, &input.scope).await?;
+
+    let inserted = if input.source_ref_id.is_some() {
+        sqlx::query(
+            "INSERT INTO agent_run_artifacts (
+                run_id, tenant_id, matter_id, source_ref_id, document_id,
+                artifact_uri, purpose, state, lineage
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (run_id, source_ref_id)
+             WHERE source_ref_id IS NOT NULL
+             DO NOTHING
+             RETURNING run_id, tenant_id, matter_id, source_ref_id,
+                       document_id, artifact_uri, purpose, state, lineage",
+        )
+        .bind(input.run_id)
+        .bind(input.scope.tenant_id.0)
+        .bind(input.scope.matter_id.0)
+        .bind(&input.source_ref_id)
+        .bind(input.document_id)
+        .bind(&input.artifact_uri)
+        .bind(&input.purpose)
+        .bind(&input.state)
+        .bind(&input.lineage)
+        .fetch_optional(&mut **transaction)
+        .await?
+    } else {
+        Some(
             sqlx::query(
                 "INSERT INTO agent_run_artifacts (
                     run_id, tenant_id, matter_id, source_ref_id, document_id,
                     artifact_uri, purpose, state, lineage
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (run_id, source_ref_id)
-                 WHERE source_ref_id IS NOT NULL
-                 DO NOTHING
+                 ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)
                  RETURNING run_id, tenant_id, matter_id, source_ref_id,
                            document_id, artifact_uri, purpose, state, lineage",
             )
             .bind(input.run_id)
             .bind(input.scope.tenant_id.0)
             .bind(input.scope.matter_id.0)
-            .bind(&input.source_ref_id)
             .bind(input.document_id)
             .bind(&input.artifact_uri)
             .bind(&input.purpose)
             .bind(&input.state)
             .bind(&input.lineage)
-            .fetch_optional(&mut *transaction)
-            .await?
-        } else {
-            Some(
-                sqlx::query(
-                    "INSERT INTO agent_run_artifacts (
-                        run_id, tenant_id, matter_id, source_ref_id, document_id,
-                        artifact_uri, purpose, state, lineage
-                     ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)
-                     RETURNING run_id, tenant_id, matter_id, source_ref_id,
-                               document_id, artifact_uri, purpose, state, lineage",
-                )
-                .bind(input.run_id)
-                .bind(input.scope.tenant_id.0)
-                .bind(input.scope.matter_id.0)
-                .bind(input.document_id)
-                .bind(&input.artifact_uri)
-                .bind(&input.purpose)
-                .bind(&input.state)
-                .bind(&input.lineage)
-                .fetch_one(&mut *transaction)
-                .await?,
-            )
-        };
+            .fetch_one(&mut **transaction)
+            .await?,
+        )
+    };
 
-        let row = if let Some(row) = inserted {
-            row
-        } else {
-            sqlx::query(
-                "SELECT run_id, tenant_id, matter_id, source_ref_id,
-                        document_id, artifact_uri, purpose, state, lineage
-                 FROM agent_run_artifacts
-                 WHERE run_id = $1
-                   AND tenant_id = $3
-                   AND matter_id = $4
-                   AND source_ref_id = $2
-                 LIMIT 1",
-            )
-            .bind(input.run_id)
-            .bind(&input.source_ref_id)
-            .bind(input.scope.tenant_id.0)
-            .bind(input.scope.matter_id.0)
-            .fetch_one(&mut *transaction)
-            .await?
-        };
-        let artifact = row_to_artifact(row)?;
-        transaction.commit().await?;
-        Ok(artifact)
-    }
+    let row = if let Some(row) = inserted {
+        row
+    } else {
+        sqlx::query(
+            "SELECT run_id, tenant_id, matter_id, source_ref_id,
+                    document_id, artifact_uri, purpose, state, lineage
+             FROM agent_run_artifacts
+             WHERE run_id = $1
+               AND tenant_id = $3
+               AND matter_id = $4
+               AND source_ref_id = $2
+             LIMIT 1",
+        )
+        .bind(input.run_id)
+        .bind(&input.source_ref_id)
+        .bind(input.scope.tenant_id.0)
+        .bind(input.scope.matter_id.0)
+        .fetch_one(&mut **transaction)
+        .await?
+    };
+    row_to_artifact(row)
 }
 
 async fn lock_client_run_key(
@@ -2122,9 +2285,30 @@ fn ensure_owned_lease(current: &RunRecord, worker_id: &str) -> Result<(), RunSto
 
 fn ensure_owned_event_append(current: &RunRecord, worker_id: &str) -> Result<(), RunStoreError> {
     ensure_owned_lease(current, worker_id)?;
+    if current.cancel_requested_at.is_some() {
+        return Err(RunStoreError::CancellationRequested);
+    }
     match current.status {
         RunStatus::Running => Ok(()),
         RunStatus::Cancelling | RunStatus::Cancelled => Err(RunStoreError::CancellationRequested),
+        status => Err(RunStoreError::Inactive(status.as_str().to_string())),
+    }
+}
+
+fn ensure_owned_dispatch_start(current: &RunRecord, worker_id: &str) -> Result<(), RunStoreError> {
+    ensure_owned_event_append(current, worker_id)
+}
+
+fn ensure_owned_dispatch_completion(
+    current: &RunRecord,
+    worker_id: &str,
+) -> Result<(), RunStoreError> {
+    if current.lease_owner.as_deref() != Some(worker_id) {
+        return Err(RunStoreError::LeaseLost);
+    }
+    match current.status {
+        RunStatus::Running | RunStatus::Cancelling => Ok(()),
+        RunStatus::Cancelled => Err(RunStoreError::CancellationRequested),
         status => Err(RunStoreError::Inactive(status.as_str().to_string())),
     }
 }
@@ -2269,6 +2453,9 @@ fn row_to_run(row: sqlx::postgres::PgRow) -> Result<RunRecord, RunStoreError> {
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
         lease_expires_at: row
             .try_get("lease_expires_at")
+            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
+        cancel_requested_at: row
+            .try_get("cancel_requested_at")
             .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
         last_event_sequence: row
             .try_get("last_event_sequence")

@@ -336,9 +336,7 @@ impl ToolDispatcher {
 
     fn parse_document_id(value: &serde_json::Value, field: &str) -> Result<DocumentId> {
         let raw_id = value.as_str().ok_or_else(|| {
-            PacgateError::ValidationError(format!(
-                "invalid {field}: expected a UUID string"
-            ))
+            PacgateError::ValidationError(format!("invalid {field}: expected a UUID string"))
         })?;
         raw_id
             .parse()
@@ -832,6 +830,16 @@ pub struct AgentEventEnvelope {
     pub kind: AgentEventKind,
 }
 
+impl AgentEventEnvelope {
+    pub fn complete_tool_result(mut self, result: &ToolResult) -> Self {
+        self.kind = AgentEventKind::ToolEnd {
+            is_error: result.is_error,
+        };
+        self.result_digest = Some(json_digest(&result.content));
+        self
+    }
+}
+
 #[async_trait]
 pub trait AgentEventSink: Send + Sync {
     async fn append(&self, event: AgentEventEnvelope) -> Result<()>;
@@ -849,9 +857,13 @@ pub trait AgentEventSink: Send + Sync {
         call: &ToolCall,
         context: &ToolDispatchContext,
         dispatch_events: Vec<AgentEventEnvelope>,
+        completion_event: AgentEventEnvelope,
     ) -> Result<ToolResult> {
         self.append_many(dispatch_events).await?;
-        Ok(dispatcher.dispatch_in_run(call, context).await)
+        let result = dispatcher.dispatch_in_run(call, context).await;
+        self.append(completion_event.complete_tool_result(&result))
+            .await?;
+        Ok(result)
     }
 }
 
@@ -951,9 +963,7 @@ fn tool_event_envelope(
         _ => unreachable!("tool event envelopes only carry tool event kinds"),
     };
     let result_digest = match &kind {
-        AgentEventKind::ToolEnd { is_error } => {
-            Some(json_digest(&serde_json::json!({ "ok": !is_error })))
-        }
+        AgentEventKind::ToolEnd { .. } => None,
         _ => None,
     };
 
@@ -1027,21 +1037,6 @@ impl AgentLoop {
             } else {
                 control.sink.append(event).await?;
             }
-        }
-        Ok(())
-    }
-
-    async fn append_tool_event(
-        control: Option<&DurableRunControl<'_>>,
-        round_id: &str,
-        call: &ToolCall,
-        kind: AgentEventKind,
-    ) -> Result<()> {
-        if let Some(control) = control {
-            control
-                .sink
-                .append(tool_event_envelope(control.context, round_id, call, kind))
-                .await?;
         }
         Ok(())
     }
@@ -1206,12 +1201,8 @@ impl AgentLoop {
         for round in 0..self.max_rounds {
             let round_id = format!("round-{round}");
             Self::ensure_run_active(control).await?;
-            Self::append_round_event(
-                control,
-                &round_id,
-                AgentEventKind::RoundStart { round },
-            )
-            .await?;
+            Self::append_round_event(control, &round_id, AgentEventKind::RoundStart { round })
+                .await?;
             rounds_started += 1;
             if let Some(emit) = progress {
                 emit(AgentEvent::RoundStart { round });
@@ -1435,10 +1426,22 @@ impl AgentLoop {
                             },
                         ),
                     ];
+                    let completion_event = tool_event_envelope(
+                        control.context,
+                        &round_id,
+                        tc,
+                        AgentEventKind::ToolEnd { is_error: false },
+                    );
                     if is_mutating_tool(&tc.tool_name) {
                         control
                             .sink
-                            .dispatch_tool(&self.dispatcher, tc, &dispatch_context, dispatch_events)
+                            .dispatch_tool(
+                                &self.dispatcher,
+                                tc,
+                                &dispatch_context,
+                                dispatch_events,
+                                completion_event,
+                            )
                             .await?
                     } else {
                         control.sink.append_many(dispatch_events).await?;
@@ -1446,7 +1449,12 @@ impl AgentLoop {
                         // fence, so retain the boundary cancellation check
                         // between journaling and dispatch.
                         Self::ensure_run_active(Some(control)).await?;
-                        self.dispatcher.dispatch_in_run(tc, &dispatch_context).await
+                        let result = self.dispatcher.dispatch_in_run(tc, &dispatch_context).await;
+                        control
+                            .sink
+                            .append(completion_event.complete_tool_result(&result))
+                            .await?;
+                        result
                     }
                 } else {
                     self.dispatcher.dispatch(tc).await
@@ -1455,13 +1463,6 @@ impl AgentLoop {
                 if is_error {
                     round_had_error = true;
                 }
-                Self::append_tool_event(
-                    control,
-                    &round_id,
-                    tc,
-                    AgentEventKind::ToolEnd { is_error },
-                )
-                .await?;
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolEnd {
                         name: tc.tool_name.clone(),
@@ -1866,12 +1867,10 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_other_matter_id_is_refused() {
-        let run_matter = MatterId(
-            uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
-        );
-        let other_matter = MatterId(
-            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
-        );
+        let run_matter =
+            MatterId(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
+        let other_matter =
+            MatterId(uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap());
         let (dispatcher, reads, edits) = scope_tracking_dispatcher(run_matter.clone());
         let call = ToolCall {
             id: "call-explicit-matter".into(),
@@ -1893,7 +1892,10 @@ mod tests {
 
         assert!(result.is_error);
         assert!(
-            result.content.to_string().contains("matter scope violation"),
+            result
+                .content
+                .to_string()
+                .contains("matter scope violation"),
             "unexpected refusal: {}",
             result.content
         );
@@ -1903,12 +1905,10 @@ mod tests {
 
     #[tokio::test]
     async fn document_from_other_matter_is_refused_before_store_read() {
-        let run_matter = MatterId(
-            uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
-        );
-        let other_matter = MatterId(
-            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
-        );
+        let run_matter =
+            MatterId(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
+        let other_matter =
+            MatterId(uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap());
         let (dispatcher, reads, edits) = scope_tracking_dispatcher(other_matter);
         let call = ToolCall {
             id: "call-other-document".into(),
@@ -1928,7 +1928,10 @@ mod tests {
 
         assert!(result.is_error);
         assert!(
-            result.content.to_string().contains("matter scope violation"),
+            result
+                .content
+                .to_string()
+                .contains("matter scope violation"),
             "unexpected refusal: {}",
             result.content
         );
@@ -1938,9 +1941,8 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_or_missing_document_uuid_is_not_a_scope_bypass() {
-        let run_matter = MatterId(
-            uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
-        );
+        let run_matter =
+            MatterId(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
         let (dispatcher, reads, edits) = scope_tracking_dispatcher(run_matter.clone());
         let context = ToolDispatchContext {
             run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
@@ -2051,6 +2053,231 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn durable_tool_end_digests_track_distinct_result_content() {
+        struct DistinctReadStore {
+            matter_id: MatterId,
+        }
+
+        #[async_trait::async_trait]
+        impl DocumentStore for DistinctReadStore {
+            async fn matter_for_document(&self, _: &DocumentId) -> Result<Option<MatterId>> {
+                Ok(Some(self.matter_id.clone()))
+            }
+
+            async fn read(&self, id: &DocumentId) -> Result<String> {
+                Ok(format!("document content for {id}"))
+            }
+
+            async fn read_version(&self, id: &DocumentId, version: u32) -> Result<String> {
+                Ok(format!("document content for {id} version {version}"))
+            }
+
+            async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
+                Ok(Vec::new())
+            }
+
+            async fn find_in(
+                &self,
+                _: &DocumentId,
+                _: &str,
+            ) -> Result<Vec<pacgate_core::FindResult>> {
+                Ok(Vec::new())
+            }
+
+            async fn create_from_structure(
+                &self,
+                _: &MatterId,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<pacgate_core::Document> {
+                Err(PacgateError::StorageError("not used".into()))
+            }
+
+            async fn apply_edit(
+                &self,
+                _: &DocumentId,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<pacgate_core::Document> {
+                Err(PacgateError::StorageError("not used".into()))
+            }
+
+            async fn replicate(
+                &self,
+                _: &DocumentId,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::Document>> {
+                Ok(Vec::new())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl WorkflowStore for DistinctReadStore {
+            async fn get_prompt(&self, _: &str) -> Result<String> {
+                Ok(String::new())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl KbStore for DistinctReadStore {
+            async fn sanitised_text(&self, _: &DocumentId) -> Result<Option<String>> {
+                Ok(None)
+            }
+
+            async fn search(
+                &self,
+                _: &MatterId,
+                _: &str,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::KbChunk>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct RecordingSink {
+            events: std::sync::Mutex<Vec<AgentEventEnvelope>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentEventSink for RecordingSink {
+            async fn append(&self, event: AgentEventEnvelope) -> Result<()> {
+                self.events.lock().unwrap().push(event);
+                Ok(())
+            }
+        }
+
+        struct ActiveRun;
+
+        #[async_trait::async_trait]
+        impl RunCancellation for ActiveRun {
+            async fn stop_requested(&self) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind digest model server");
+        let port = listener.local_addr().unwrap().port();
+        let first_document =
+            DocumentId(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
+        let second_document =
+            DocumentId(uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap());
+        std::thread::spawn(move || {
+            for request_index in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept digest model request");
+                let mut request = [0u8; 65536];
+                let _ = stream.read(&mut request);
+                let body = if request_index == 0 {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "digest-call-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_document",
+                                            "arguments": serde_json::json!({
+                                                "document_id": first_document,
+                                                "version": 1
+                                            }).to_string()
+                                        }
+                                    },
+                                    {
+                                        "id": "digest-call-2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_document",
+                                            "arguments": serde_json::json!({
+                                                "document_id": second_document,
+                                                "version": 1
+                                            }).to_string()
+                                        }
+                                    }
+                                ]
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "The distinct document results were compared."
+                            }
+                        }]
+                    })
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write digest model response");
+                stream.flush().expect("flush digest model response");
+            }
+        });
+
+        let matter_id =
+            MatterId(uuid::Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap());
+        let store = Arc::new(DistinctReadStore {
+            matter_id: matter_id.clone(),
+        });
+        let dispatcher = Arc::new(ToolDispatcher::new(store.clone(), store.clone(), store));
+        let router = Arc::new(test_router(&format!("http://127.0.0.1:{port}")));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher,
+            tier: LlmTier::Main,
+            max_rounds: 3,
+        };
+        let context = AgentRunContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id,
+        };
+        let sink = RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+
+        agent
+            .run_with_router_and_control(
+                &router,
+                Vec::new(),
+                "compare the two documents",
+                None,
+                &context,
+                &sink,
+                &ActiveRun,
+            )
+            .await
+            .expect("complete distinct-result digest run");
+
+        let events = sink.events.lock().unwrap();
+        let digests = events
+            .iter()
+            .filter(|event| matches!(event.kind, AgentEventKind::ToolEnd { .. }))
+            .map(|event| {
+                event
+                    .result_digest
+                    .clone()
+                    .expect("ToolEnd must carry a result digest")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(digests.len(), 2);
+        assert_ne!(
+            digests[0], digests[1],
+            "successful results with distinct content must not share a digest"
+        );
+    }
+
     #[test]
     fn system_prompt_includes_matter_context() {
         let matter_id =
@@ -2142,11 +2369,7 @@ mod tests {
             temperature: 0.1,
         };
         LlmRouter::new(
-            vec![
-                cfg(LlmTier::Main),
-                cfg(LlmTier::Mid),
-                cfg(LlmTier::Low),
-            ],
+            vec![cfg(LlmTier::Main), cfg(LlmTier::Mid), cfg(LlmTier::Low)],
             std::collections::HashMap::new(),
         )
     }
@@ -2193,9 +2416,8 @@ mod tests {
             }
         }
 
-        let matter_id = MatterId(
-            uuid::Uuid::parse_str("bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa").unwrap(),
-        );
+        let matter_id =
+            MatterId(uuid::Uuid::parse_str("bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa").unwrap());
         let (dispatcher, dispatches, _) = scope_tracking_dispatcher(matter_id.clone());
         let (base, _hits) = spawn_tool_calling_server();
         let router = Arc::new(test_router(&base));
@@ -2251,16 +2473,28 @@ mod tests {
         #[async_trait::async_trait]
         impl pacgate_core::DocumentStore for NoStore {
             async fn read(&self, _: &DocumentId) -> Result<String> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
             async fn read_version(&self, _: &DocumentId, _: u32) -> Result<String> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
             async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
-            async fn find_in(&self, _: &DocumentId, _: &str) -> Result<Vec<pacgate_core::FindResult>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+            async fn find_in(
+                &self,
+                _: &DocumentId,
+                _: &str,
+            ) -> Result<Vec<pacgate_core::FindResult>> {
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
             async fn create_from_structure(
                 &self,
@@ -2268,7 +2502,9 @@ mod tests {
                 _: &str,
                 _: &serde_json::Value,
             ) -> Result<pacgate_core::Document> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
             async fn apply_edit(
                 &self,
@@ -2278,25 +2514,34 @@ mod tests {
                 _: Option<&str>,
                 _: Option<&str>,
             ) -> Result<pacgate_core::Document> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
-            async fn replicate(&self, _: &DocumentId, _: u32) -> Result<Vec<pacgate_core::Document>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+            async fn replicate(
+                &self,
+                _: &DocumentId,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::Document>> {
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
         }
         #[async_trait::async_trait]
         impl pacgate_core::WorkflowStore for NoStore {
             async fn get_prompt(&self, _: &str) -> Result<String> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
         }
         #[async_trait::async_trait]
         impl pacgate_core::KbStore for NoStore {
-            async fn sanitised_text(
-                &self,
-                _: &pacgate_core::DocumentId,
-            ) -> Result<Option<String>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+            async fn sanitised_text(&self, _: &pacgate_core::DocumentId) -> Result<Option<String>> {
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
 
             async fn search(
@@ -2305,7 +2550,9 @@ mod tests {
                 _: &str,
                 _: u32,
             ) -> Result<Vec<pacgate_core::KbChunk>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
         }
         Arc::new(ToolDispatcher::new(
@@ -2332,7 +2579,11 @@ mod tests {
             async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
                 Ok(Vec::new())
             }
-            async fn find_in(&self, _: &DocumentId, _: &str) -> Result<Vec<pacgate_core::FindResult>> {
+            async fn find_in(
+                &self,
+                _: &DocumentId,
+                _: &str,
+            ) -> Result<Vec<pacgate_core::FindResult>> {
                 Ok(Vec::new())
             }
             async fn create_from_structure(
@@ -2353,7 +2604,11 @@ mod tests {
             ) -> Result<pacgate_core::Document> {
                 Err(PacgateError::StorageError("test double".into()))
             }
-            async fn replicate(&self, _: &DocumentId, _: u32) -> Result<Vec<pacgate_core::Document>> {
+            async fn replicate(
+                &self,
+                _: &DocumentId,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::Document>> {
                 Ok(Vec::new())
             }
         }
@@ -2401,7 +2656,11 @@ mod tests {
             async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
                 Err(PacgateError::StorageError(REFUSAL.into()))
             }
-            async fn find_in(&self, _: &DocumentId, _: &str) -> Result<Vec<pacgate_core::FindResult>> {
+            async fn find_in(
+                &self,
+                _: &DocumentId,
+                _: &str,
+            ) -> Result<Vec<pacgate_core::FindResult>> {
                 Err(PacgateError::StorageError(REFUSAL.into()))
             }
             async fn create_from_structure(
@@ -2422,7 +2681,11 @@ mod tests {
             ) -> Result<pacgate_core::Document> {
                 Err(PacgateError::StorageError(REFUSAL.into()))
             }
-            async fn replicate(&self, _: &DocumentId, _: u32) -> Result<Vec<pacgate_core::Document>> {
+            async fn replicate(
+                &self,
+                _: &DocumentId,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::Document>> {
                 Err(PacgateError::StorageError(REFUSAL.into()))
             }
         }
@@ -2482,14 +2745,7 @@ mod tests {
         };
 
         let _ = agent
-            .run_with_router_and_progress(
-                &router,
-                vec![],
-                "do the thing",
-                None,
-                None,
-                Some(&emit),
-            )
+            .run_with_router_and_progress(&router, vec![], "do the thing", None, None, Some(&emit))
             .await;
 
         let log = seen.lock().unwrap().clone();
@@ -2508,7 +2764,10 @@ mod tests {
         let starts = log.iter().filter(|s| s.starts_with("start:")).count();
         let ends = log.iter().filter(|s| s.starts_with("end:")).count();
         assert!(starts > 0, "the test server returns tool calls: {log:?}");
-        assert_eq!(starts, ends, "an unbalanced tool event leaves the UI spinning: {log:?}");
+        assert_eq!(
+            starts, ends,
+            "an unbalanced tool event leaves the UI spinning: {log:?}"
+        );
     }
 
     /// Measured 2026-11-03, the user's own question. Reading a `pending` document is
@@ -2549,7 +2808,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hitting_max_rounds_returns_the_turn_instead_of_discarding_it() {        let (base, _hits) = spawn_tool_calling_server();
+    async fn hitting_max_rounds_returns_the_turn_instead_of_discarding_it() {
+        let (base, _hits) = spawn_tool_calling_server();
         let router = Arc::new(test_router(&base));
 
         let agent = AgentLoop {
@@ -2610,7 +2870,10 @@ mod tests {
                     .get(served)
                     .or_else(|| bodies.last())
                     .cloned()
-                    .unwrap_or_else(|| r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#.to_string());
+                    .unwrap_or_else(|| {
+                        r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#
+                            .to_string()
+                    });
                 served += 1;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2648,7 +2911,10 @@ mod tests {
             .await
             .expect("a looping model must not become an error");
 
-        assert!(turn.max_rounds_reached, "the caller must know the loop was cut short");
+        assert!(
+            turn.max_rounds_reached,
+            "the caller must know the loop was cut short"
+        );
         assert!(
             turn.tool_calls_made.len() < 5,
             "identical calls must stop the loop early, not consume the whole cap; made {} calls",
@@ -2681,7 +2947,11 @@ mod tests {
 
         assert!(!turn.max_rounds_reached, "distinct calls are not a loop");
         assert_eq!(turn.content.as_deref(), Some("finished"));
-        assert_eq!(turn.tool_calls_made.len(), 3, "all three calls should have run");
+        assert_eq!(
+            turn.tool_calls_made.len(),
+            3,
+            "all three calls should have run"
+        );
     }
 
     #[tokio::test]

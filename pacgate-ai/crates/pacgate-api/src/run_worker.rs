@@ -30,6 +30,18 @@ use crate::{
 pub const DEFAULT_RUN_WORKER_POLL_MS: u64 = 250;
 pub const DEFAULT_RUN_WORKER_LEASE_TTL: Duration = Duration::from_secs(30);
 const RUN_EVENT_RETENTION_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const RUN_EVENT_RETENTION_MAX_CATCHUP_BATCHES: usize = 64;
+/// One retention cycle may catch up through at most 64 bounded batches, but it
+/// must also relinquish the worker on this finite elapsed-time budget.
+pub const RUN_EVENT_RETENTION_CATCHUP_DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RunRetentionCycleResult {
+    pub batches_run: u64,
+    pub runs_examined: u64,
+    pub events_deleted: u64,
+    pub budget_exhausted: bool,
+}
 
 struct AbortOnDrop<T> {
     handle: JoinHandle<T>,
@@ -302,7 +314,7 @@ impl RunCancellation for RunStoreCancellation {
                 "durable run lease is no longer owned by this worker".into(),
             ));
         }
-        Ok(run.status.is_cancellation_requested())
+        Ok(run.cancel_requested_at.is_some() || run.status.is_cancellation_requested())
     }
 }
 
@@ -501,14 +513,13 @@ impl RunWorker {
 
     async fn run_retention_pass(&self) {
         let started = Instant::now();
-        let days = i64::try_from(self.retention_days)
-            .expect("validated retention days must fit chrono's signed range");
-        let before = chrono::Utc::now() - chrono::Duration::days(days);
-        match self.state.run_store.prune_terminal_events(before).await {
+        match self.run_retention_cycle().await {
             Ok(result) => {
                 tracing::info!(
+                    batches_run = result.batches_run,
                     runs_examined = result.runs_examined,
                     events_deleted = result.events_deleted,
+                    budget_exhausted = result.budget_exhausted,
                     duration_ms = started.elapsed().as_millis() as u64,
                     "Pacgate run-event retention pass completed"
                 );
@@ -520,6 +531,43 @@ impl RunWorker {
                 );
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub async fn run_retention_cycle(
+        &self,
+    ) -> Result<RunRetentionCycleResult, crate::RunStoreError> {
+        let started = Instant::now();
+        let days = i64::try_from(self.retention_days)
+            .expect("validated retention days must fit chrono's signed range");
+        let before = chrono::Utc::now() - chrono::Duration::days(days);
+        let batch_limit =
+            u64::try_from(crate::run_store::RUN_EVENT_RETENTION_BATCH_RUNS).map_err(|_| {
+                crate::RunStoreError::InvalidData("retention batch limit is too large".into())
+            })?;
+        let max_batches = u64::try_from(RUN_EVENT_RETENTION_MAX_CATCHUP_BATCHES).map_err(|_| {
+            crate::RunStoreError::InvalidData("retention catch-up batch limit is too large".into())
+        })?;
+        let mut result = RunRetentionCycleResult::default();
+
+        while result.batches_run < max_batches
+            && started.elapsed() < RUN_EVENT_RETENTION_CATCHUP_DEADLINE
+        {
+            let batch = self.state.run_store.prune_terminal_events(before).await?;
+            result.batches_run += 1;
+            result.runs_examined += batch.runs_examined;
+            result.events_deleted += batch.events_deleted;
+
+            if batch.runs_examined == 0
+                || batch.events_deleted == 0
+                || batch.runs_examined < batch_limit
+            {
+                return Ok(result);
+            }
+        }
+
+        result.budget_exhausted = true;
+        Ok(result)
     }
 
     async fn release_on_shutdown(&self, run: &RunRecord) -> anyhow::Result<()> {
@@ -550,7 +598,7 @@ impl RunWorker {
             ));
         }
 
-        if run.status.is_cancellation_requested() {
+        if run.cancel_requested_at.is_some() || run.status.is_cancellation_requested() {
             self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
                 .await?;
             return Ok(());
@@ -647,7 +695,9 @@ impl RunWorker {
                         "run lease is no longer owned before terminal completion"
                     ));
                 }
-                if current.status.is_cancellation_requested() {
+                if current.cancel_requested_at.is_some()
+                    || current.status.is_cancellation_requested()
+                {
                     self.finalize_cancellation(&run).await?;
                     return Ok(());
                 }
@@ -681,8 +731,18 @@ impl RunWorker {
                         "run lease is no longer owned before terminal failure"
                     ));
                 }
-                if current.status.is_cancellation_requested() {
+                if current.cancel_requested_at.is_some()
+                    || current.status.is_cancellation_requested()
+                {
                     self.finalize_cancellation(&run).await?;
+                } else if self.has_unresolved_mutating_start(&run).await? {
+                    self.finalize(
+                        &run,
+                        RunStatus::InterruptedUnknown,
+                        Some("interrupted_unknown"),
+                        None,
+                    )
+                    .await?;
                 } else {
                     self.fail_with(&run, error_code(&error), &error.to_string())
                         .await?;
@@ -784,10 +844,13 @@ impl RunWorker {
             let Some(operation_id) = start.operation_id.as_deref() else {
                 return Ok(true);
             };
+            let Some(tool_call_id) = start.payload.get("toolCallId").and_then(Value::as_str) else {
+                return Ok(true);
+            };
             if self
                 .state
                 .run_store
-                .committed_operation_result(run.run_id, &run.scope(), operation_id)
+                .committed_operation_result(run.run_id, &run.scope(), operation_id, tool_call_id)
                 .await?
                 .is_none()
             {

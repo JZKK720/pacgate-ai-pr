@@ -5,14 +5,15 @@ use pacgate_agent::{
     is_mutating_tool, AgentEventEnvelope, AgentEventKind, AgentEventSink, ToolDispatchContext,
     ToolDispatcher,
 };
-use pacgate_core::{PacgateError, Result};
+use pacgate_core::{PacgateError, Result, ToolResult};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::{
-    run_store::RunStore,
+    run_store::{OwnedDispatchCompletion, RunStore},
     run_types::{
-        RunActor, RunEventDraft as StoreRunEventDraft, RunEventRedaction, RunEventSource, RunScope,
+        CreateRunArtifact, RunActor, RunEventDraft as StoreRunEventDraft, RunEventRedaction,
+        RunEventSource, RunScope,
     },
     runs::ValidatedOpenUrl,
 };
@@ -255,20 +256,45 @@ impl AgentEventSink for RunEventSink {
         call: &pacgate_core::ToolCall,
         context: &ToolDispatchContext,
         dispatch_events: Vec<AgentEventEnvelope>,
+        completion_event: AgentEventEnvelope,
     ) -> Result<pacgate_core::ToolResult> {
         if !is_mutating_tool(&call.tool_name) || self.lease_owner.is_none() {
             self.append_many(dispatch_events).await?;
-            return Ok(dispatcher.dispatch_in_run(call, context).await);
+            let result = dispatcher.dispatch_in_run(call, context).await;
+            self.append(completion_event.complete_tool_result(&result))
+                .await?;
+            return Ok(result);
         }
 
-        let drafts = self.map_events(dispatch_events).await?;
+        let scope = self
+            .store
+            .event_scope(self.run_id)
+            .await
+            .map_err(|_| durable_sink_error())?;
+        let drafts = Self::map_events_in_scope(self.run_id, dispatch_events, &scope)?;
+        let completion_scope = scope.clone();
         self.store
-            .append_batch_and_dispatch_owned(
+            .append_batch_dispatch_and_complete_owned(
                 drafts,
                 self.lease_owner
                     .as_deref()
                     .expect("owned dispatch checked lease_owner above"),
                 || dispatcher.dispatch_in_run(call, context),
+                |result| {
+                    dispatch_completion(
+                        self.run_id,
+                        &completion_scope,
+                        call,
+                        context,
+                        completion_event,
+                        result,
+                    )
+                    .map_err(|_| {
+                        crate::RunStoreError::InvalidData(
+                            "mutating tool completion could not be mapped safely".into(),
+                        )
+                    })
+                },
             )
             .await
             .map_err(durable_sink_store_error)
@@ -282,7 +308,14 @@ impl RunEventSink {
             .event_scope(self.run_id)
             .await
             .map_err(|_| durable_sink_error())?;
+        Self::map_events_in_scope(self.run_id, events, &scope)
+    }
 
+    fn map_events_in_scope(
+        run_id: Uuid,
+        events: Vec<AgentEventEnvelope>,
+        scope: &RunScope,
+    ) -> Result<Vec<StoreRunEventDraft>> {
         let mut drafts = Vec::new();
         for event in events {
             if scope.matter_id != event.matter_id {
@@ -291,7 +324,7 @@ impl RunEventSink {
                 ));
             }
             drafts.extend(
-                RunEventDraft::from_agent_event(self.run_id, &event)?
+                RunEventDraft::from_agent_event(run_id, &event)?
                     .into_iter()
                     .map(|draft| StoreRunEventDraft {
                         run_id: draft.run_id,
@@ -306,6 +339,159 @@ impl RunEventSink {
             );
         }
         Ok(drafts)
+    }
+}
+
+fn dispatch_completion(
+    run_id: Uuid,
+    scope: &RunScope,
+    call: &pacgate_core::ToolCall,
+    context: &ToolDispatchContext,
+    completion_event: AgentEventEnvelope,
+    result: &ToolResult,
+) -> Result<OwnedDispatchCompletion> {
+    let mut events = RunEventSink::map_events_in_scope(
+        run_id,
+        vec![completion_event.complete_tool_result(result)],
+        scope,
+    )?;
+    if result.is_error {
+        return Ok(OwnedDispatchCompletion {
+            events,
+            artifacts: Vec::new(),
+        });
+    }
+
+    let mut artifacts = Vec::new();
+    for candidate in artifact_candidates(&call.tool_name, &result.content)? {
+        let source_ref_id = format!(
+            "{}:{}:{}",
+            context.operation_id, candidate.purpose, candidate.document_id
+        );
+        let mut lineage = serde_json::json!({
+            "engine": "pacgate",
+            "toolCallId": call.id,
+            "toolCallName": call.tool_name,
+            "operationId": context.operation_id
+        });
+        if let Some(version) = candidate.version {
+            lineage["version"] = json!(version);
+        }
+        if let Some(source_document_id) = call
+            .arguments
+            .get("document_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+        {
+            lineage["sourceDocumentId"] = json!(source_document_id);
+        }
+
+        let artifact = CreateRunArtifact {
+            run_id,
+            scope: scope.clone(),
+            source_ref_id: Some(source_ref_id.clone()),
+            document_id: Some(candidate.document_id),
+            artifact_uri: None,
+            purpose: candidate.purpose.clone(),
+            state: "completed".to_string(),
+            lineage: lineage.clone(),
+        };
+        let payload = json!({
+            "name": "artifact",
+            "runId": run_id,
+            "matterId": scope.matter_id,
+            "sourceRefId": source_ref_id.clone(),
+            "documentId": candidate.document_id,
+            "purpose": candidate.purpose,
+            "state": "completed",
+            "lineage": lineage
+        });
+        events.push(StoreRunEventDraft {
+            run_id,
+            scope: scope.clone(),
+            kind: "CUSTOM".to_string(),
+            payload,
+            engine_event_id: Some(format!("{run_id}:artifact:{source_ref_id}")),
+            operation_id: Some(context.operation_id.clone()),
+            event_source: RunEventSource::Engine,
+            redaction_class: RunEventRedaction::Safe,
+        });
+        artifacts.push(artifact);
+    }
+
+    Ok(OwnedDispatchCompletion { events, artifacts })
+}
+
+struct ArtifactCandidate {
+    document_id: Uuid,
+    purpose: String,
+    version: Option<u64>,
+}
+
+fn artifact_candidates(tool_name: &str, content: &Value) -> Result<Vec<ArtifactCandidate>> {
+    match tool_name {
+        "generate_docx" | "edit_document" => {
+            let document_id = content
+                .get("document_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    PacgateError::ValidationError(format!(
+                        "successful {tool_name} result is missing document_id"
+                    ))
+                })?;
+            let document_id = Uuid::parse_str(document_id).map_err(|error| {
+                PacgateError::ValidationError(format!(
+                    "successful {tool_name} result has invalid document_id: {error}"
+                ))
+            })?;
+            let version = content
+                .get(if tool_name == "generate_docx" {
+                    "version"
+                } else {
+                    "new_version"
+                })
+                .and_then(Value::as_u64);
+            Ok(vec![ArtifactCandidate {
+                document_id,
+                purpose: if tool_name == "generate_docx" {
+                    "generated".to_string()
+                } else {
+                    "edited".to_string()
+                },
+                version,
+            }])
+        }
+        "replicate_document" => {
+            let copies = content
+                .get("copies")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    PacgateError::ValidationError(
+                        "successful replicate_document result is missing copies".to_string(),
+                    )
+                })?;
+            copies
+                .iter()
+                .enumerate()
+                .map(|(index, copy)| {
+                    let raw_id = copy.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        PacgateError::ValidationError(format!(
+                            "replicated copy {index} is missing document id"
+                        ))
+                    })?;
+                    Ok(ArtifactCandidate {
+                        document_id: Uuid::parse_str(raw_id).map_err(|error| {
+                            PacgateError::ValidationError(format!(
+                                "replicated copy {index} has invalid document id: {error}"
+                            ))
+                        })?,
+                        purpose: "replicated".to_string(),
+                        version: copy.get("version").and_then(Value::as_u64),
+                    })
+                })
+                .collect()
+        }
+        _ => Ok(Vec::new()),
     }
 }
 

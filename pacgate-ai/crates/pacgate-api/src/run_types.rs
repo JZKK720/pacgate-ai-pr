@@ -220,6 +220,8 @@ pub struct RunRecord {
     pub dispatch_context: Value,
     pub lease_owner: Option<String>,
     pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing)]
+    pub cancel_requested_at: Option<DateTime<Utc>>,
     pub last_event_sequence: i64,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
