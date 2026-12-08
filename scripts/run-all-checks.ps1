@@ -333,6 +333,14 @@ $gates = @(    'scripts/test-install-render.ps1'
     # passed only when a human typed the command. Discovery is checked too, so a
     # moved suite fails loudly instead of reporting a vacuous green.
     'scripts/test-adapter-python.ps1'
+    # Gates the DeerFlow -> Pacgate run-plane adapter (pacgate-run-plane.py):
+    # explicit matter scope from the server-pinned pacgate_run_plane context
+    # block (never inferred from thread/project names), deterministic source
+    # locators, in-process replay suppression, and registration idempotency.
+    # A regression here means a DeerFlow run either binds to the wrong matter or
+    # double-publishes events into the run plane - both silent. Stdlib-only
+    # unittest, like the adapter suite above.
+    'scripts/test-deerflow-run-plane-adapter.ps1'
     # Gates the pacgate-mcp 401-retry behaviour test. Same gap again, and it
     # matters more here: the defect this guards is INVISIBLE until pacgate-api's
     # 24-hour JWT expires. A regression would not appear in any smoke test, any
