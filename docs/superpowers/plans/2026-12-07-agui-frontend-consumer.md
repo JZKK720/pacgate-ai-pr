@@ -1,5 +1,18 @@
 # AG-UI Frontend Consumer Implementation Plan
 
+> **Status: SUPERSEDED — do not execute.** (2026-12-08)
+>
+> Decision: AG-UI is a Pacgate backend run-plane contract only. Pacgate does not
+> grow a browser-side AG-UI consumer, and OpenUI remains the only presentation
+> grammar in the DeerFlow chat surface. The DeerFlow stream stays primary; the
+> run plane is consumed by `pacgate-api`, the DeerFlow adapter, and future
+> server-to-server clients.
+>
+> Tasks 1-7 below are retained for reference only. Any revival requires an
+> explicit product decision that a second browser transport is wanted, recorded
+> as a new spec superseding
+> `2026-12-07-ag-ui-background-run-plane-design.md`, not as an edit to this file.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add an optional Pacgate run-plane client to the existing DeerFlow frontend so background runs can be inspected, replayed after reconnect, shown honestly, and continued/audited through OpenUI without replacing the working DeerFlow stream or moving OpenUI into AG-UI.
