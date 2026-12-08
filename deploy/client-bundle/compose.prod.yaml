@@ -223,6 +223,11 @@ services:
       PACGATE_API_EMAIL: ${PACGATE_API_EMAIL}
       PACGATE_API_PASSWORD: ${PACGATE_API_PASSWORD}
       PACGATE_MATTER_ID: ${PACGATE_MATTER_ID}
+      # Run-plane bridge. Default shadow: bind runs, record gaps, never block
+      # the graph. Set PACGATE_RUN_PLANE_MODE=required only once a deployment
+      # is known to reach pacgate-api from deer-flow.
+      PACGATE_RUN_PLANE_MODE: ${PACGATE_RUN_PLANE_MODE:-shadow}
+      PACGATE_RUN_PLANE_CANCEL_POLL_MS: ${PACGATE_RUN_PLANE_CANCEL_POLL_MS:-1000}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       DEER_FLOW_EXTENSIONS_CONFIG_PATH: /app/deer-flow-extensions-config.json
       # Allow the browser (via the frontend proxy) to call auth routes. The

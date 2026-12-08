@@ -102,6 +102,51 @@ $b = ($perLane['compose.bundle.yaml'].Keys | Sort-Object) -join ','
 if ($a -eq $b) { Pass "both lanes mount the same adapter modules ($a)" }
 else { Fail "lane mount sets differ: prod=[$a] bundle=[$b]" }
 
+# Run-plane environment must reach deer-flow in both lanes, and must default to
+# shadow. A missing var means silently unmanaged runs; a default of required
+# would fail closed on every upgrade before the operator has verified the path.
+$envKeys = @('PACGATE_RUN_PLANE_MODE', 'PACGATE_RUN_PLANE_CANCEL_POLL_MS')
+foreach ($lane in $lanes) {
+    $laneName = Split-Path $lane -Leaf
+    $text = Get-Content -LiteralPath $lane -Raw
+    foreach ($key in $envKeys) {
+        $pattern = '(?m)^\s*' + [regex]::Escape($key) + '\s*:\s*\$\{' + [regex]::Escape($key) + ':-(?<default>[^}]*)\}'
+        if ($text -match $pattern) {
+            $default = $Matches['default']
+            if ($key -eq 'PACGATE_RUN_PLANE_MODE' -and $default -ne 'shadow') {
+                Fail "$laneName sets $key default to '$default' - must be 'shadow' so an upgrade cannot fail closed unasked"
+            } else {
+                Pass "$laneName wires $key (default $default)"
+            }
+        }
+        else {
+            Fail "$laneName does not pass $key to the deer-flow service - run-plane behaviour would be image-defined, not deployment-defined"
+        }
+    }
+}
+
+# .env.example must document both keys, and the example default must be shadow.
+$envExample = Join-Path $RepoRoot 'deploy/client-bundle/.env.example'
+if (-not (Test-Path -LiteralPath $envExample)) {
+    Fail "missing $envExample - operators have no documented run-plane defaults"
+}
+else {
+    $envText = Get-Content -LiteralPath $envExample -Raw
+    foreach ($key in $envKeys) {
+        if ($envText -match "(?m)^$key=(?<value>.+)$") {
+            $value = $Matches['value'].Trim()
+            if ($key -eq 'PACGATE_RUN_PLANE_MODE' -and $value -ne 'shadow') {
+                Fail ".env.example sets PACGATE_RUN_PLANE_MODE=$value - must be shadow"
+            } else {
+                Pass ".env.example documents $key=$value"
+            }
+        }
+        else {
+            Fail ".env.example does not document $key"
+        }
+    }
+}
+
 Write-Host ''
 if ($script:failures -gt 0) { Write-Host "FAILED: $($script:failures) adapter parity defect(s)" -ForegroundColor Red; exit 1 }
 Write-Host 'PASSED: bind-mounted adapters match the package' -ForegroundColor Green
