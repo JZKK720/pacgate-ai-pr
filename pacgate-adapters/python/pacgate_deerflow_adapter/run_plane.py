@@ -136,6 +136,11 @@ class PacgateRunPlaneAdapter:
     # Identity
     # ------------------------------------------------------------------
     @property
+    def run_id(self) -> str | None:
+        """Pacgate run id once registered; ``None`` before registration."""
+        return self._binding["runId"] if self._binding else None
+
+    @property
     def engine_run_id(self) -> str:
         return str(getattr(self._record, "run_id", "") or "")
 

@@ -2129,15 +2129,17 @@ async def run_agent(
                     if produced_output_paths and record.status == RunStatus.success and not receipt_persisted:
                         await run_manager.set_status(run_id, RunStatus.error, error=_DELIVERY_RECEIPT_FAILED_ERROR, persist=False)
                     # Pacgate run plane: publish artifacts as references only. No
-                    # bytes leave this process; source_ref_id is receipt-scoped so
-                    # redelivery of the same receipt deduplicates downstream.
+                    # bytes leave this process; source_ref_id is stable for the
+                    # (run, output path) pair so redelivery of the same artifact
+                    # deduplicates downstream. Delivery state rides on `state`.
                     if pacgate_session is not None and getattr(pacgate_session, "active", False):
                         try:
                             journal_generation = getattr(journal, "generation", None) or getattr(journal, "journal_generation", None)
                             if isinstance(journal_generation, int):
                                 pacgate_session.adapter.set_journal_generation(journal_generation)
+                            pacgate_run_id = getattr(pacgate_session.adapter, "run_id", None)
                             for output_path in (produced_output_paths or []):
-                                digest = _pacgate_artifact_digest(output_path, receipt_persisted, delivery_content)
+                                digest = _pacgate_artifact_digest(output_path, pacgate_run_id)
                                 pacgate_session.adapter.publish_projected(
                                     [
                                         {
@@ -4074,19 +4076,20 @@ def _build_seq_stamper(event_store: Any, thread_id: str, journal: Any) -> _Messa
     )
 
 
-def _pacgate_artifact_digest(output_path: str, receipt_persisted: bool, delivery_content: Any) -> str:
+def _pacgate_artifact_digest(output_path: str, run_id: str | None = None) -> str:
     """Stable, content-free sourceRefId for a produced artifact.
 
-    Uses the path plus the delivery verdict rather than file bytes: the run
-    plane tracks references, not payloads, and hashing file contents here
-    would force a second read of every output on the hot finalize path.
+    Identity is the run plus the output path: the same file produced by this
+    run always digests the same, so a redelivery after the receipt lands (or
+    after the verdict flips) matches the unique index on
+    agent_run_artifacts(run_id, source_ref_id) instead of inserting a twin.
+    Delivery state belongs on the event's `state` field, not in identity.
+    Hashing file bytes is deliberately avoided: the run plane tracks
+    references, not payloads, and this runs on the finalize hot path.
     """
     import hashlib
 
-    verdict = ""
-    if isinstance(delivery_content, dict):
-        verdict = str(delivery_content.get("stage") or delivery_content.get("satisfied") or "")
-    material = f"{output_path}|{receipt_persisted}|{verdict}".encode("utf-8", "replace")
+    material = f"{run_id or ''}|{output_path}".encode("utf-8", "replace")
     return "sha256:" + hashlib.sha256(material).hexdigest()
 
 
