@@ -67,6 +67,12 @@ except Exception:  # noqa: BLE001 - absence must not break deer-flow boot
     except Exception:
         _pacgate_run_plane = None
 
+# The run-plane scope key the adapter reads. Kept as a module constant so the
+# server-owned allowlist and the pinning helper cannot drift from the adapter's
+# contract. Not an import from the adapter: the constant must resolve even when
+# the adapter is absent.
+PACGATE_RUN_PLANE_CONTEXT_KEY: Final[str] = "pacgate_run_plane"
+
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langgraph.checkpoint.base import empty_checkpoint
@@ -656,6 +662,11 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             "__run_loop_detection_recorder",
             "__run_tool_promotion_recorder",
             "__run_tool_progress_recorder",
+            # Pacgate run-plane scope. The matter binding is the worker's own
+            # deployment fact (PACGATE_MATTER_ID), never a caller claim: a
+            # caller-supplied block naming another matter must not survive the
+            # merge, or the run would be projected into that matter's plane.
+            PACGATE_RUN_PLANE_CONTEXT_KEY,
             # The Gateway pins the run's project snapshot under this key at
             # admission (spec §7.1); a caller-supplied value in
             # ``config['context']`` must never be merged (§12).
@@ -812,6 +823,53 @@ def _pin_admission_project_context(config: dict, runtime_context: dict[str, Any]
     caller_context = config.get("context")
     if isinstance(caller_context, dict) and PROJECT_CONTEXT_KEY in caller_context:
         runtime_context[PROJECT_CONTEXT_KEY] = caller_context[PROJECT_CONTEXT_KEY]
+
+
+def _pin_matter_run_plane(runtime_context: dict[str, Any]) -> None:
+    """Mirror the deployment-pinned scope into the runtime context."""
+    scope = _pinned_run_plane_scope()
+    if scope is None:
+        runtime_context.pop(PACGATE_RUN_PLANE_CONTEXT_KEY, None)
+        return
+    runtime_context[PACGATE_RUN_PLANE_CONTEXT_KEY] = dict(scope)
+
+
+def _pin_matter_run_plane_in_config(config: dict[str, Any]) -> None:
+    """Pin the run-plane scope into the raw ``config['context']``.
+
+    The run-plane adapter binds from the raw config context at the top of
+    ``run_agent`` — before the runtime context is built — and the gateway does
+    not strip unknown caller keys, so the pin has to happen here, before any
+    read of the config, or a caller-supplied scope would win. ``None`` erases
+    the key entirely so the adapter stays inactive for this deployment.
+    """
+    context = config.get("context")
+    if not isinstance(context, dict):
+        context = {}
+        config["context"] = context
+    scope = _pinned_run_plane_scope()
+    if scope is None:
+        context.pop(PACGATE_RUN_PLANE_CONTEXT_KEY, None)
+        return
+    context[PACGATE_RUN_PLANE_CONTEXT_KEY] = dict(scope)
+
+
+def _pinned_run_plane_scope() -> dict[str, str] | None:
+    """Return the deployment-pinned scope, or ``None`` when the plane is off.
+
+    The DeerFlow worker is dedicated to one matter per deployment
+    (``PACGATE_MATTER_ID``). The scope is a deployment fact: the run is bound to
+    the matter this worker serves, and nothing a client sends can widen or
+    redirect it.
+    """
+    matter_id = (os.environ.get("PACGATE_MATTER_ID") or "").strip()
+    if not matter_id:
+        return None
+    scope = {"matterId": matter_id}
+    model_id = (os.environ.get("PACGATE_MODEL_MAIN") or "").strip()
+    if model_id:
+        scope["modelId"] = model_id
+    return scope
 
 
 @dataclass(frozen=True)
@@ -1109,6 +1167,11 @@ async def run_agent(
 ) -> None:
     """Execute an agent in the background, publishing events to *bridge*."""
 
+    # Bind the run-plane scope before anything reads ``config``: overwrite any
+    # caller-supplied ``pacgate_run_plane`` with the deployment-pinned matter.
+    # Gateway preserves unknown caller keys, so without this a caller could
+    # impersonate a matter the moment the adapter reads the context.
+    _pin_matter_run_plane_in_config(config)
     # Unpack infrastructure dependencies from RunContext.
     checkpointer = ctx.checkpointer
     store = ctx.store
@@ -1496,6 +1559,7 @@ async def run_agent(
             config["metadata"] = checkpoint_metadata
         checkpoint_metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] = DEFAULT_AGENT_NAME_METADATA_VALUE if checkpoint_agent_name is None else checkpoint_agent_name
         _pin_admission_project_context(config, runtime_ctx)
+        _pin_matter_run_plane(runtime_ctx)
         if knowledge_scope is not None:
             runtime_ctx[KNOWLEDGE_SCOPE_RUNTIME_KEY] = execution_scope(knowledge_scope)
         deerflow_trace_id = _bind_trace_id(config, runtime_ctx)
