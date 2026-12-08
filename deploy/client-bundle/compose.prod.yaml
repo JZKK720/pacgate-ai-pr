@@ -481,6 +481,11 @@ services:
       # byte; scripts/test-adapter-mount-parity.ps1 enforces that. The package
       # copy is pacgate-adapters/python/pacgate_deerflow_adapter/virtual_path_interceptor.py.
       - ./patches/pacgate-adapter-virtual-path-interceptor.py:/app/adapters/pacgate_deerflow_adapter/virtual_path_interceptor.py:ro
+      # Pacgate 2026-12-08: run-plane adapter (PacgateRunPlaneAdapter). The
+      # worker imports it lazily and only binds runs whose server-pinned
+      # context carries pacgate_run_plane; unmounted, the worker logs and runs
+      # natively. Same parity contract as the sibling mounts above.
+      - ./patches/pacgate-adapter-run-plane.py:/app/adapters/pacgate_deerflow_adapter/run_plane.py:ro
       # Extension package, on PYTHONPATH next to the adapters. Registered from
       # the `plugins:` list in deer-flow-config.yaml; see
       # deploy/extensions/pacgate-health/ for what it does (nothing but prove the

@@ -62,7 +62,7 @@ if "httpx" not in sys.modules:
 
 
 adapter_client = load_module("pacgate_adapter_client", "pacgate-adapter-client.py")
-run_plane = load_module("pacgate_run_plane", "pacgate-run-plane.py")
+run_plane = load_module("pacgate_run_plane", "pacgate-adapter-run-plane.py")
 PacgateRunPlaneAdapter = run_plane.PacgateRunPlaneAdapter
 
 
@@ -313,7 +313,7 @@ class PublishTests(unittest.TestCase):
 class AbortTests(unittest.TestCase):
     def test_should_abort_reflects_cancel_state(self):
         client = FakePacgateClient()
-        client.add("GET", "/api/runs/pacgate-run-1", FakeResponse(200, {"cancelRequestedAt": "2026-12-08T00:00:00Z"}))
+        client.add("GET", "/api/runs/pacgate-run-1", FakeResponse(200, {"status": "cancelling"}))
         client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
         adapter = PacgateRunPlaneAdapter.from_context(
             config={"context": context_with(matterId="matter-123")},
@@ -324,5 +324,218 @@ class AbortTests(unittest.TestCase):
         self.assertTrue(adapter.should_abort())
 
 
+# ---------------------------------------------------------------------------
+# Task 4: registration + cancellation lifecycle
+# ---------------------------------------------------------------------------
+
+import asyncio
+
+
+def _abort_record(**over):
+    import threading
+    rec = make_record()
+    rec.abort_event = threading.Event()
+    rec.abort_action = "interrupt"
+    rec.status = "interrupted"
+    for k, v in over.items():
+        setattr(rec, k, v)
+    return rec
+
+
+class RequiredModeTests(unittest.TestCase):
+    def test_required_mode_registration_failure_aborts_run(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(500, {"error": "boom"}))
+        with self.assertRaises(run_plane.RunPlaneRequiredError) as ctx:
+            run_plane.open_session(
+                config={"context": context_with(matterId="matter-123")},
+                record=make_record(),
+                client=client,
+                env={"PACGATE_RUN_PLANE_MODE": "required"},
+            )
+        self.assertIn("registration failed", str(ctx.exception))
+
+    def test_required_mode_scope_error_aborts_before_http(self):
+        client = FakePacgateClient()
+        with self.assertRaises(run_plane.RunPlaneRequiredError):
+            run_plane.open_session(
+                config={"context": {"pacgate_run_plane": {"nope": "x"}}},
+                record=make_record(),
+                client=client,
+                env={"PACGATE_RUN_PLANE_MODE": "required"},
+            )
+        self.assertEqual(client.calls, [])
+
+    def test_required_mode_success_returns_active_session(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        session = run_plane.open_session(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+            env={"PACGATE_RUN_PLANE_MODE": "required"},
+        )
+        self.assertIsNotNone(session)
+        self.assertTrue(session.active)
+        self.assertEqual(session.mode, "required")
+
+
+class ShadowModeTests(unittest.TestCase):
+    def test_shadow_mode_registration_failure_records_gap(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(503, {}))
+        warnings = []
+
+        class Log:
+            def warning(self, msg, *args):
+                warnings.append(msg % args if args else msg)
+
+        session = run_plane.open_session(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+            env={"PACGATE_RUN_PLANE_MODE": "shadow"},
+            logger=Log(),
+        )
+        self.assertIsNotNone(session)
+        self.assertFalse(session.active)
+        self.assertIn("registration failed", session.gap_reason)
+        self.assertTrue(any("shadow gap" in w for w in warnings))
+
+    def test_unmanaged_run_returns_none(self):
+        session = run_plane.open_session(
+            config={"context": {}},
+            record=make_record(),
+            client=FakePacgateClient(),
+            env={"PACGATE_RUN_PLANE_MODE": "required"},
+        )
+        self.assertIsNone(session)
+
+    def test_off_mode_never_calls_out(self):
+        client = FakePacgateClient()
+        session = run_plane.open_session(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+            env={"PACGATE_RUN_PLANE_MODE": "off"},
+        )
+        self.assertIsNone(session)
+        self.assertEqual(client.calls, [])
+
+    def test_unknown_mode_fails_closed_to_shadow(self):
+        self.assertEqual(run_plane.run_plane_mode({"PACGATE_RUN_PLANE_MODE": "yolo"}), "shadow")
+
+
+class CancellationWatchTests(unittest.TestCase):
+    def test_cancelling_projection_sets_abort_event(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        client.add("GET", "/api/runs/pacgate-run-1",
+                   FakeResponse(200, {"status": "cancelling"}))
+        adapter = PacgateRunPlaneAdapter.from_context(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+        )
+        adapter.register_run()
+        record = _abort_record()
+        requested = asyncio.run(
+            run_plane.watch_for_cancellation(
+                adapter, record, interval_seconds=0, sleep=lambda _s: asyncio.sleep(0), max_polls=1
+            )
+        )
+        self.assertTrue(requested)
+        self.assertTrue(record.abort_event.is_set())
+        self.assertEqual(record.abort_action, "interrupt")
+
+    def test_poll_failure_does_not_abort_the_run(self):
+        class ExplodingClient(FakePacgateClient):
+            def get(self, path, headers=None):
+                raise RuntimeError("network down")
+
+        client = ExplodingClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        adapter = PacgateRunPlaneAdapter.from_context(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+        )
+        adapter.register_run()
+        record = _abort_record()
+        requested = asyncio.run(
+            run_plane.watch_for_cancellation(
+                adapter, record, interval_seconds=0, sleep=lambda _s: asyncio.sleep(0), max_polls=2
+            )
+        )
+        self.assertFalse(requested)
+        self.assertFalse(record.abort_event.is_set())
+
+
+class AckTerminalOutcomeTests(unittest.TestCase):
+    def test_ack_cancel_reports_cancelled(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-cancel-ack", FakeResponse(200, {"status": "cancelled"}))
+        session = run_plane.open_session(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+            env={"PACGATE_RUN_PLANE_MODE": "required"},
+        )
+        record = _abort_record(status="interrupted")
+        record.abort_event.set()
+        outcome = run_plane.ack_terminal_outcome(session, record)
+        self.assertEqual(outcome, "cancelled")
+
+    def test_ack_cancel_reports_unknown_for_unclean_end(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-cancel-ack", FakeResponse(200, {"status": "interrupted_unknown"}))
+        session = run_plane.open_session(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+            env={"PACGATE_RUN_PLANE_MODE": "required"},
+        )
+        record = _abort_record(status="error")
+        record.abort_event.set()
+        outcome = run_plane.ack_terminal_outcome(session, record)
+        self.assertEqual(outcome, "interrupted_unknown")
+
+    def test_ack_cancel_silent_when_run_was_not_aborted(self):
+        client = FakePacgateClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        session = run_plane.open_session(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+            env={"PACGATE_RUN_PLANE_MODE": "required"},
+        )
+        record = _abort_record(status="success")
+        self.assertIsNone(run_plane.ack_terminal_outcome(session, record))
+        acks = [c for c in client.calls if "engine-cancel-ack" in c["path"]]
+        self.assertEqual(acks, [])
+
+    def test_ack_cancel_never_raises(self):
+        class ExplodingClient(FakePacgateClient):
+            def post(self, path, json=None, headers=None):
+                if "engine-cancel-ack" in path:
+                    raise RuntimeError("boom")
+                return super().post(path, json=json, headers=headers)
+
+        client = ExplodingClient()
+        client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
+        session = run_plane.open_session(
+            config={"context": context_with(matterId="matter-123")},
+            record=make_record(),
+            client=client,
+            env={"PACGATE_RUN_PLANE_MODE": "required"},
+        )
+        record = _abort_record(status="interrupted")
+        record.abort_event.set()
+        self.assertIsNone(run_plane.ack_terminal_outcome(session, record))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+

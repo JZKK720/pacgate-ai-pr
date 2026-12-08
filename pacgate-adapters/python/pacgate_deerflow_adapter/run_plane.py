@@ -29,6 +29,7 @@ plane. This module owns exactly three things:
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Mapping, Sequence
 
 ADAPTER_VERSION = "pacgate-run-plane/1"
@@ -258,8 +259,12 @@ class PacgateRunPlaneAdapter:
     def should_abort(self) -> bool:
         """True when Pacgate has recorded a cancellation request for this run.
 
-        Fails open on transport errors: a transient read failure must not kill
-        an in-flight legal run. The worker polls again on its next boundary.
+        The public run record does not serialize `cancel_requested_at`, so the
+        observable signal is the public status: Pacgate flips it to
+        `cancelling` when a cancel is requested and the worker is expected to
+        unwind. Fails open on transport errors: a transient read failure must
+        not kill an in-flight legal run. The worker polls again on the next
+        interval.
         """
         try:
             path = f"{self._run_path()}?{self._matter_query()}"
@@ -267,7 +272,7 @@ class PacgateRunPlaneAdapter:
             body = self._json(response, "run lookup")
         except Exception:
             return False
-        return bool(body.get("cancelRequestedAt"))
+        return str(body.get("status") or "").lower() in ("cancelling", "cancelled", "interrupted_unknown")
 
     def ack_cancel(self, outcome: str) -> dict[str, Any]:
         """Acknowledge a cancellation. `outcome` must be cancelled|interrupted_unknown."""
@@ -278,4 +283,161 @@ class PacgateRunPlaneAdapter:
         return self._json(response, "cancel acknowledgement")
 
 
-__all__ = ["PacgateRunPlaneAdapter", "ADAPTER_VERSION"]
+__all__ = [
+    "PacgateRunPlaneAdapter",
+    "ADAPTER_VERSION",
+    "RunPlaneRequiredError",
+    "RunPlaneSession",
+    "open_session",
+    "run_plane_mode",
+    "watch_for_cancellation",
+    "ack_terminal_outcome",
+]
+
+
+class RunPlaneRequiredError(RuntimeError):
+    """Required mode could not establish the run-plane binding.
+
+    Carries only a safe, secret-free reason. The worker turns this into a
+    terminal run failure before any graph side effect happens.
+    """
+
+
+_VALID_MODES = ("off", "shadow", "required")
+
+
+def run_plane_mode(env: Mapping[str, str] | None = None) -> str:
+    """Resolve the deployment's run-plane mode. Unknown values fail to shadow."""
+    source = env if env is not None else os.environ
+    raw = (source.get("PACGATE_RUN_PLANE_MODE") or "shadow").strip().lower()
+    if raw not in _VALID_MODES:
+        return "shadow"
+    return raw
+
+
+class RunPlaneSession:
+    """Outcome of establishing the run-plane binding for one run."""
+
+    def __init__(self, mode: str, adapter: "PacgateRunPlaneAdapter | None", gap_reason: str | None = None):
+        self.mode = mode
+        self.adapter = adapter
+        self.gap_reason = gap_reason
+
+    @property
+    def active(self) -> bool:
+        return self.adapter is not None
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"RunPlaneSession(mode={self.mode!r}, active={self.active}, gap_reason={self.gap_reason!r})"
+
+
+def open_session(
+    *,
+    config: Mapping[str, Any],
+    record: Any,
+    client: Any | None = None,
+    env: Mapping[str, str] | None = None,
+    logger: Any | None = None,
+) -> RunPlaneSession | None:
+    """Bind this run to the run plane, honouring the deployment mode.
+
+    Returns ``None`` when the run is not Pacgate-managed or the mode is
+    ``off``. In ``shadow`` mode a failure yields a session with
+    ``adapter=None`` and ``gap_reason`` set (native DeerFlow behaviour is
+    preserved and the gap is observable). In ``required`` mode any failure
+    raises :class:`RunPlaneRequiredError` so the run dies before graph
+    execution rather than half-reporting to Pacgate.
+    """
+    log = logger or _NullLogger()
+    mode = run_plane_mode(env)
+    if mode == "off":
+        return None
+    try:
+        adapter = PacgateRunPlaneAdapter.from_context(config=config, record=record, client=client)
+    except Exception as exc:
+        return _session_failure(mode, f"scope rejected: {exc.__class__.__name__}", log)
+    if adapter is None:
+        return None
+    try:
+        adapter.register_run()
+    except Exception as exc:
+        return _session_failure(mode, f"registration failed: {exc.__class__.__name__}", log)
+    return RunPlaneSession(mode, adapter)
+
+
+def _session_failure(mode: str, reason: str, log: Any) -> RunPlaneSession:
+    if mode == "required":
+        raise RunPlaneRequiredError(f"pacgate run plane required but unavailable ({reason})")
+    log.warning("pacgate run plane shadow gap: %s", reason)
+    return RunPlaneSession(mode, None, gap_reason=reason)
+
+
+class _NullLogger:
+    def warning(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+async def watch_for_cancellation(
+    adapter: "PacgateRunPlaneAdapter",
+    record: Any,
+    *,
+    interval_seconds: float = 2.0,
+    sleep: Any = None,
+    max_polls: int | None = None,
+) -> bool:
+    """Poll the run plane until it reports cancellation or the run ends.
+
+    Sets ``record.abort_action = "interrupt"`` and ``record.abort_event`` when
+    Pacgate has recorded a cancellation, so DeerFlow's native abort path runs
+    its normal rollback/receipt finalization. Never touches run status itself.
+    Returns True if it requested the abort.
+    """
+    import asyncio
+
+    sleep_fn = sleep if sleep is not None else asyncio.sleep
+    polls = 0
+    while True:
+        abort_event = getattr(record, "abort_event", None)
+        if abort_event is not None and abort_event.is_set():
+            return False
+        try:
+            requested = await asyncio.to_thread(adapter.should_abort)
+        except Exception:
+            # A transient read failure must never kill a legal run. The next
+            # poll re-reads; final outcome still flows through finalization.
+            requested = False
+        if requested:
+            record.abort_action = "interrupt"
+            if abort_event is not None:
+                abort_event.set()
+            return True
+        polls += 1
+        if max_polls is not None and polls >= max_polls:
+            return False
+        await sleep_fn(interval_seconds)
+
+
+def ack_terminal_outcome(
+    session: "RunPlaneSession | None",
+    record: Any,
+    logger: Any | None = None,
+) -> str | None:
+    """Acknowledge a native cancellation to the run plane.
+
+    Only meaningful when the run actually ended via an abort request; a clean
+    run sends nothing. Best effort: failure is logged, never raised.
+    """
+    log = logger or _NullLogger()
+    if session is None or session.adapter is None:
+        return None
+    abort_event = getattr(record, "abort_event", None)
+    if abort_event is None or not abort_event.is_set():
+        return None
+    status = str(getattr(record, "status", "") or "").lower()
+    outcome = "cancelled" if status in ("interrupted", "cancelled") else "interrupted_unknown"
+    try:
+        session.adapter.ack_cancel(outcome)
+    except Exception as exc:
+        log.warning("pacgate run plane cancel ack failed: %s", exc.__class__.__name__)
+        return None
+    return outcome

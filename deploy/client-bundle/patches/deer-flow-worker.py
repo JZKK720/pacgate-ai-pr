@@ -44,6 +44,29 @@ from typing import Any, Final, Literal, cast
 # generous.
 _STREAM_IDLE_TIMEOUT_SECONDS = float(os.environ.get("DEERFLOW_STREAM_IDLE_TIMEOUT_S", "420") or 420)
 
+# Pacgate 2026-12-08: optional run-plane bridge. Imported lazily and
+# defensively so a bundle without the adapter mount keeps today's behaviour
+# byte-for-byte; the module never raises at import time.
+try:  # pragma: no cover - import shape depends on bundle contents
+    from pacgate_deerflow_adapter import run_plane as _pacgate_run_plane
+except Exception:  # noqa: BLE001 - absence must not break deer-flow boot
+    try:
+        import importlib.util as _ilu
+        import pathlib as _pathlib
+
+        _spec = _ilu.spec_from_file_location(
+            "pacgate_run_plane_patch",
+            _pathlib.Path(__file__).with_name("pacgate-adapter-run-plane.py"),
+        )
+        _mod = _ilu.module_from_spec(_spec) if _spec else None
+        if _mod is not None and _spec is not None and _spec.loader is not None:
+            _spec.loader.exec_module(_mod)
+            _pacgate_run_plane = _mod
+        else:  # pragma: no cover
+            _pacgate_run_plane = None
+    except Exception:
+        _pacgate_run_plane = None
+
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langgraph.checkpoint.base import empty_checkpoint
@@ -1163,6 +1186,11 @@ async def run_agent(
     # streaming starts and flushed in the finally block. Pre-bound to None so the
     # finally is safe even if an exception fires before streaming begins.
     subagent_events: _SubagentEventBuffer | None = None
+    # Pacgate run-plane session (None when unmanaged, shadow-gap, or adapter
+    # absent) plus the cancellation poller task. Cleaned up in the final
+    # finally alongside the other run-scoped references.
+    pacgate_session = None
+    pacgate_cancel_task: "asyncio.Task[None] | None" = None
     started = False
     stream_producer_lease_started = False
 
@@ -1257,6 +1285,47 @@ async def run_agent(
             )
             if "messages-tuple" in requested_modes:
                 partial_assistant_response = _PartialAssistantResponseAccumulator()
+
+        # Pacgate 2026-12-08: bind this run to the Pacgate run plane before any
+        # side effect. Absent scope or a shadow-mode failure leaves native
+        # DeerFlow behaviour untouched; required mode aborts the run before the
+        # graph starts so a half-reported run never executes tools.
+        if _pacgate_run_plane is None and os.environ.get("PACGATE_RUN_PLANE_MODE", "").strip().lower() == "required":
+            logger.error(
+                "Run %s refused to start: PACGATE_RUN_PLANE_MODE=required but the pacgate run-plane adapter is not importable",
+                run_id,
+            )
+            await run_manager.set_status(
+                run_id,
+                RunStatus.error,
+                error="The pacgate run-plane adapter is not available in this deployment.",
+                **terminal_status_kwargs,
+            )
+            return
+        if _pacgate_run_plane is not None:
+            try:
+                pacgate_session = _pacgate_run_plane.open_session(
+                    config=config if isinstance(config, dict) else {},
+                    record=record,
+                    logger=logger,
+                )
+            except _pacgate_run_plane.RunPlaneRequiredError as exc:
+                logger.error("Run %s refused to start: %s", run_id, exc)
+                await run_manager.set_status(
+                    run_id,
+                    RunStatus.error,
+                    error="The run could not be registered with the pacgate control plane.",
+                    **terminal_status_kwargs,
+                )
+                return
+            except Exception:
+                logger.exception("Run plane session setup failed unexpectedly for %s", run_id)
+                pacgate_session = None
+            if pacgate_session is not None and pacgate_session.active:
+                pacgate_cancel_task = asyncio.create_task(
+                    _pacgate_run_plane.watch_for_cancellation(pacgate_session.adapter, record),
+                    name=f"pacgate-run-plane-cancel-watch-{run_id}",
+                )
 
         # Keep cancellable preflight work under the worker's terminal guard so
         # cancellation cannot strand a pending RunRecord or stream subscriber.
@@ -2394,6 +2463,25 @@ async def run_agent(
                     # through RunStore.
                     _create_contextless_task(run_manager.cleanup(run_id))
                     _schedule_terminal_cycle_collection()
+
+                    # Pacgate run plane: stop polling for cancellation and tell
+                    # the control plane how this run actually ended. Best
+                    # effort by contract - never raises out of the finalizer.
+                    if pacgate_cancel_task is not None:
+                        pacgate_cancel_task.cancel()
+                        try:
+                            await pacgate_cancel_task
+                        except BaseException:
+                            pass
+                    if pacgate_session is not None and _pacgate_run_plane is not None:
+                        try:
+                            _pacgate_run_plane.ack_terminal_outcome(pacgate_session, record, logger)
+                        except Exception:
+                            logger.warning(
+                                "Run plane acknowledgement raised for %s (non-fatal)",
+                                run_id,
+                                exc_info=True,
+                            )
 
                     if lease_cleanup_interrupt is not None:
                         raise lease_cleanup_interrupt
