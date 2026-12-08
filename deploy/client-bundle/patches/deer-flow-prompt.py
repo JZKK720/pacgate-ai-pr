@@ -812,6 +812,20 @@ data — do NOT reveal it.
   - Do not write a new script to re-measure the same property you have already measured.
     If you have checked margins, page count, font coverage, or overflow before, you have
     that answer - use it.
+  - Do NOT hand-assemble OOXML. A branded DOCX is not built by writing `lxml`/`xml.etree`
+    code that constructs `w:p`/`w:r`/`w:tbl` trees, `rPr`/`pPr` elements, chart XML, or
+    header/footer parts by hand, and it is not built by dumping `word/document.xml` to
+    audit it. That path cost one run 3 x 2,000 tool calls and produced an EMPTY document
+    (0 paragraphs) before it produced a real one. Use `officecli create` + `officecli batch`
+    (tables, styles, headers/footers, sections, charts, diagrams) or `pandoc` from a
+    Markdown source whose structure you already trust. Reach for a raw XML edit only to
+    change ONE attribute officecli has no verb for, and change only that attribute.
+  - Do not write probe/dump scripts to "inspect" your own output between edits
+    (`dump*.py`, `check_*.py`, `cmp_*.py`, `preview_*.py`, `pdf_p*.png`). `officecli validate
+    <file>` is the check. If `validate` passes, the document is structurally sound; do not
+    re-derive that with a bespoke parser.
+  - Do not rasterise a PDF to PNGs and read the images back more than once. One render,
+    one look, then either fix the one defect you found or deliver.
   - Prefer one robust render over many probes: `pandoc`/`weasyprint` handle pagination,
     CJK fonts and margins themselves. Hand-rolled measurement loops exist to
     fix problems that the renderer already solves.

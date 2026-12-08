@@ -566,6 +566,12 @@ $gates = @(    'scripts/test-install-render.ps1'
     # prompt now teaches officecli batch --input, which puts the selector in a file.
     # Static, plus a live probe of the real validator.
     'scripts/test-prompt-officecli-selectors.ps1'
+    # NO HAND-ASSEMBLED OOXML, registered 2026-12-07. A branded Word deliverable
+    # sent one run through 3 x 2,000 tool calls and an empty first draft because
+    # the agent built word/document.xml by hand and then wrote one-off probe
+    # scripts to inspect its own output. The prompt now forbids that path and
+    # names officecli batch / pandoc as the supported ones; this gate keeps it.
+    'scripts/test-prompt-ooxml-handassembly.ps1'
 
     # An empty `kb_search` must say WHY it is empty. Registered 2026-10-24, after
     # a lawyer asked for the firm's 互联网+/电商合规 material and got `[]` eighteen
