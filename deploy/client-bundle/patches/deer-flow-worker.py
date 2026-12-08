@@ -1322,8 +1322,13 @@ async def run_agent(
                 logger.exception("Run plane session setup failed unexpectedly for %s", run_id)
                 pacgate_session = None
             if pacgate_session is not None and pacgate_session.active:
+                cancel_poll_ms = _pacgate_cancel_poll_ms()
                 pacgate_cancel_task = asyncio.create_task(
-                    _pacgate_run_plane.watch_for_cancellation(pacgate_session.adapter, record),
+                    _pacgate_run_plane.watch_for_cancellation(
+                        pacgate_session.adapter,
+                        record,
+                        interval_seconds=cancel_poll_ms / 1000.0,
+                    ),
                     name=f"pacgate-run-plane-cancel-watch-{run_id}",
                 )
 
@@ -4083,6 +4088,23 @@ def _pacgate_artifact_digest(output_path: str, receipt_persisted: bool, delivery
         verdict = str(delivery_content.get("stage") or delivery_content.get("satisfied") or "")
     material = f"{output_path}|{receipt_persisted}|{verdict}".encode("utf-8", "replace")
     return "sha256:" + hashlib.sha256(material).hexdigest()
+
+
+def _pacgate_cancel_poll_ms() -> float:
+    """Poll interval for the cancellation watcher, in milliseconds.
+
+    Out-of-range or unparsable values fall back to 1000 ms rather than to the
+    adapter's 2 s default, so the env contract the compose files advertise is
+    the one in force. Clamped at 100 ms floor so a typo cannot spin the loop.
+    """
+    raw = os.environ.get("PACGATE_RUN_PLANE_CANCEL_POLL_MS", "").strip()
+    try:
+        value = float(raw) if raw else 1000.0
+    except ValueError:
+        return 1000.0
+    if value < 100.0:
+        return 100.0
+    return value
 
 
 def _pacgate_terminal_state(record: Any, pre_run_checkpoint_id: str | None) -> dict[str, Any]:

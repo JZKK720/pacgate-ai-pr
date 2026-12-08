@@ -317,7 +317,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Build and start the Axum server
     let app = build_router(state);
-    let addr = "0.0.0.0:8080";
+    // Port is env-overridable so a scratch instance can run beside a live stack.
+    let addr = std::env::var("PACGATE_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     tracing::info!("Listening on http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
