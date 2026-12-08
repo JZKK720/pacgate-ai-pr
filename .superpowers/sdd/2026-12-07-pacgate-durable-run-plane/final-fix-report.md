@@ -249,3 +249,56 @@ No Cargo or lockfile update was required.
   evidence before terminalizing.
 - No other concerns found. The shared untracked
   `deploy/frontend-patches/files/node_modules/` directory was not touched.
+
+## Follow-up: recovered cancellation with an abandoned mutation
+
+The early recovery branch in `RunWorker::execute_claimed` now routes every
+durable cancellation request through `finalize_cancellation`. That branch
+checks unresolved mutating START events and preserves `InterruptedUnknown`
+when no matching ToolEnd/operation result exists. Runs with no mutating START
+still terminalize as `Cancelled`.
+
+Focused TDD command:
+
+```powershell
+cargo test -p pacgate-api --test run_plane recovered_cancellation_ --locked -- --ignored --test-threads=1
+```
+
+RED:
+
+```text
+recovered_cancellation_after_abandoned_mutation_is_interrupted_unknown ... FAILED
+left: Cancelled
+right: InterruptedUnknown
+recovered_cancellation_without_mutation_is_cancelled ... ok
+test result: FAILED. 1 passed; 1 failed
+```
+
+GREEN:
+
+```text
+recovered_cancellation_after_abandoned_mutation_is_interrupted_unknown ... ok
+recovered_cancellation_without_mutation_is_cancelled ... ok
+test result: ok. 2 passed; 0 failed
+```
+
+The abandoned-worker test cancels while the backing mutating tool is blocked,
+aborts the original worker before ToolEnd, expires its lease, lets a replacement
+claim, and verifies one START, zero ENDs, one total mutation attempt, and no
+executor redispatch before `InterruptedUnknown` terminalization.
+
+Follow-up verification:
+
+```text
+cargo test -p pacgate-api --test run_plane --locked -- --ignored --test-threads=1
+  87 passed; 0 failed; 0 ignored; 1 filtered
+
+cargo test -p pacgate-agent --locked
+  20 passed; 0 failed; doc-tests 0
+
+cargo test -p pacgate-api --lib --locked
+  175 passed; 0 failed
+
+cargo check -p pacgate-api --all-targets --locked
+  finished successfully
+```

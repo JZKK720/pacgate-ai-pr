@@ -599,8 +599,7 @@ impl RunWorker {
         }
 
         if run.cancel_requested_at.is_some() || run.status.is_cancellation_requested() {
-            self.finalize(&run, RunStatus::Cancelled, Some("cancelled"), None)
-                .await?;
+            self.finalize_cancellation(&run).await?;
             return Ok(());
         }
 

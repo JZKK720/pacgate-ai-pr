@@ -5329,6 +5329,7 @@ struct BlockingMutatingStore {
     matter_id: pacgate_core::MatterId,
     entered: Arc<Notify>,
     resume: Arc<Notify>,
+    attempts: Arc<AtomicUsize>,
     edits: Arc<AtomicUsize>,
 }
 
@@ -5387,6 +5388,7 @@ impl pacgate_core::DocumentStore for BlockingMutatingStore {
         _: Option<&str>,
         _: Option<&str>,
     ) -> pacgate_core::Result<pacgate_core::Document> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         self.resume.notified().await;
         self.edits.fetch_add(1, Ordering::SeqCst);
@@ -6436,6 +6438,7 @@ async fn heartbeat_failure_waits_for_blocked_mutating_executor() {
         matter_id: scope.matter_id.clone(),
         entered: entered.clone(),
         resume: resume.clone(),
+        attempts: Arc::new(AtomicUsize::new(0)),
         edits: edits.clone(),
     });
     let dispatcher = Arc::new(pacgate_agent::ToolDispatcher::new(
@@ -6508,6 +6511,217 @@ async fn heartbeat_failure_waits_for_blocked_mutating_executor() {
         events.iter().all(|event| event.kind != "TOOL_CALL_END"),
         "the stale worker cannot journal END after heartbeat ownership loss"
     );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn recovered_cancellation_after_abandoned_mutation_is_interrupted_unknown() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "abandoned-mutating-cancellation",
+        "pacgate",
+        worker_input("edit the document, then cancel safely"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let edits = Arc::new(AtomicUsize::new(0));
+    let mutating_store = Arc::new(BlockingMutatingStore {
+        matter_id: scope.matter_id.clone(),
+        entered: entered.clone(),
+        resume: resume.clone(),
+        attempts: attempts.clone(),
+        edits: edits.clone(),
+    });
+    let dispatcher = Arc::new(pacgate_agent::ToolDispatcher::new(
+        mutating_store.clone(),
+        mutating_store.clone(),
+        mutating_store,
+    ));
+    let original_worker = Arc::new(
+        pacgate_api::RunWorker::new(
+            fixture.state.clone(),
+            "abandoned-mutating-owner",
+            std::time::Duration::from_secs(30),
+        )
+        .with_executor(Arc::new(FencedMutatingExecutor { dispatcher })),
+    );
+    let original_task = {
+        let worker = original_worker.clone();
+        tokio::spawn(async move { worker.run_once().await })
+    };
+    entered.notified().await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let cancellation = fixture
+        .store
+        .request_cancel(pacgate_api::CancelRun {
+            run_id,
+            scope: scope.clone(),
+            actor: pacgate_api::RunActor {
+                principal_id: fixture.user_id.to_string(),
+                principal_kind: "user".to_string(),
+                actor_user_id: Some(pacgate_core::UserId(fixture.user_id)),
+                subject: fixture.user_id.to_string(),
+                role: "attorney".to_string(),
+            },
+        })
+        .await
+        .expect("persist cancellation while mutation is blocked");
+    assert_eq!(cancellation.status, pacgate_api::RunStatus::Cancelling);
+    assert!(cancellation.cancel_requested_at.is_some());
+
+    original_task.abort();
+    assert!(
+        original_task
+            .await
+            .expect_err("abandoned original worker")
+            .is_cancelled(),
+        "the original worker must be abandoned before ToolEnd"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    sqlx::query(
+        "UPDATE agent_runs
+         SET lease_expires_at = NOW() - INTERVAL '1 second'
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire the abandoned mutating lease");
+
+    let replacement_dispatches = Arc::new(AtomicUsize::new(0));
+    let replacement = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "abandoned-mutation-recovery-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: replacement_dispatches.clone(),
+    }));
+    let reclaimed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if replacement
+                .run_once()
+                .await
+                .expect("replacement recovery attempt")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    reclaimed.expect("replacement must eventually reclaim the expired fenced run");
+
+    let terminal = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load abandoned-mutating cancellation terminal state");
+    assert_eq!(
+        terminal.status,
+        pacgate_api::RunStatus::InterruptedUnknown,
+        "the persisted START has no committed END or operation result"
+    );
+    assert_eq!(terminal.error_code.as_deref(), Some("interrupted_unknown"));
+    assert_eq!(
+        replacement_dispatches.load(Ordering::SeqCst),
+        0,
+        "the replacement worker must not execute the recovered run"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the mutating tool must not be dispatched again"
+    );
+    assert_eq!(
+        edits.load(Ordering::SeqCst),
+        0,
+        "the abandoned external operation must never commit in this test"
+    );
+    let events = fixture
+        .store
+        .list_events(run_id, &scope, 0)
+        .await
+        .expect("load abandoned mutation journal");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "TOOL_CALL_START")
+            .count(),
+        1
+    );
+    assert!(
+        events.iter().all(|event| event.kind != "TOOL_CALL_END"),
+        "the abandoned operation has no durable completion"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn recovered_cancellation_without_mutation_is_cancelled() {
+    let fixture = run_plane_fixture().await;
+    let run_id = create_worker_run(
+        &fixture,
+        "recovered-ordinary-cancellation",
+        "pacgate",
+        worker_input("cancel without any mutating operation"),
+    )
+    .await;
+    isolate_claimable_run(&fixture, run_id).await;
+    expire_worker_run(&fixture, run_id).await;
+    let scope = fixture.primary_scope(fixture.matter_a);
+    fixture
+        .store
+        .request_cancel(pacgate_api::CancelRun {
+            run_id,
+            scope: scope.clone(),
+            actor: pacgate_api::RunActor {
+                principal_id: fixture.user_id.to_string(),
+                principal_kind: "user".to_string(),
+                actor_user_id: Some(pacgate_core::UserId(fixture.user_id)),
+                subject: fixture.user_id.to_string(),
+                role: "attorney".to_string(),
+            },
+        })
+        .await
+        .expect("persist ordinary recovered cancellation");
+
+    let executions = Arc::new(AtomicUsize::new(0));
+    let replacement = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        "ordinary-cancellation-recovery-worker",
+        std::time::Duration::from_secs(30),
+    )
+    .with_executor(Arc::new(CompletingExecutor {
+        executions: executions.clone(),
+    }));
+    assert!(replacement
+        .run_once()
+        .await
+        .expect("recover ordinary cancellation"));
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        0,
+        "recovered cancellation must not invoke the executor"
+    );
+    let terminal = fixture
+        .store
+        .get_scoped(run_id, &scope)
+        .await
+        .expect("load ordinary recovered cancellation");
+    assert_eq!(terminal.status, pacgate_api::RunStatus::Cancelled);
+    assert_eq!(terminal.error_code.as_deref(), Some("cancelled"));
 
     cleanup_fixture(&fixture).await;
 }
@@ -6777,6 +6991,7 @@ async fn blocked_mutating_dispatch_persists_cancel_without_waiting() {
         matter_id: claimed.matter_id.clone(),
         entered: entered.clone(),
         resume: resume.clone(),
+        attempts: Arc::new(AtomicUsize::new(0)),
         edits: edits.clone(),
     });
     let dispatcher = Arc::new(pacgate_agent::ToolDispatcher::new(
