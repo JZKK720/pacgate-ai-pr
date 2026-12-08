@@ -745,8 +745,76 @@ impl AgentLoop {
         matter_id: Option<&MatterId>,
         progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
     ) -> Result<AgentTurnResult> {
+        self.run_with_router_and_progress_restricted(
+            router,
+            history,
+            user_message,
+            persona_prompt,
+            matter_id,
+            progress,
+            None,
+        )
+        .await
+    }
+
+    /// The same turn, with the offered tool set RESTRICTED to one tool.
+    ///
+    /// WHY THIS EXISTS (2026-12-08). A workflow step declares the tool it exists
+    /// to run, but that declaration was enforced only by a sentence in the user
+    /// message. Measured on 项目概况表编制: the model called
+    /// `list_documents, kb_search` and answered in prose instead of calling
+    /// `generate_docx`, on 3 of 6 runs. A corrective retry recovered some but not
+    /// all of them, because the substitute tools were still on the menu - the
+    /// model kept choosing them.
+    ///
+    /// Removing the substitutes is the difference between asking and preventing.
+    /// When `required_tool` is set, the model is offered exactly that tool, so
+    /// "call something else" is not an available action.
+    ///
+    /// `None` keeps the full tool set, which is what every non-workflow caller
+    /// (chat, AG-UI) wants.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_router_and_progress_restricted(
+        &self,
+        router: &Arc<LlmRouter>,
+        history: Vec<AgentMessage>,
+        user_message: &str,
+        persona_prompt: Option<&str>,
+        matter_id: Option<&MatterId>,
+        progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
+        required_tool: Option<&str>,
+    ) -> Result<AgentTurnResult> {
         let llm = router.get(self.tier)?;
-        let tools = tool_definitions();
+        let tools = match required_tool.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(name) => {
+                let all = tool_definitions();
+                let kept: Vec<OaiTool> = all
+                    .into_iter()
+                    .filter(|t| t.function.name == name)
+                    .collect();
+                // A declared tool that is not in the catalogue is a workflow
+                // authoring error, not a model problem. Fail loudly rather than
+                // offering an empty menu, which would make the model answer in
+                // prose and look like the old silent-success defect.
+                if kept.is_empty() {
+                    return Err(pacgate_core::PacgateError::ValidationError(format!(
+                        "workflow step requires tool '{name}', which is not in the agent's \
+                         tool catalogue; the step cannot run"
+                    )));
+                }
+                kept
+            }
+            None => tool_definitions(),
+        };
+
+        // Log what is actually offered. Without this, "the model called a tool
+        // that was not on the menu" is indistinguishable from "the restriction
+        // never applied", and those need opposite fixes.
+        info!(
+            offered = tools.len(),
+            restricted_to = required_tool.unwrap_or("<all>"),
+            "offering tools to the model"
+        );
 
         let mut messages = self.convert_history(&history);
 
@@ -879,7 +947,12 @@ impl AgentLoop {
             }
 
             info!(round, n_tools = tool_calls.len(), "executing tool calls");
-            tool_calls_made.extend(tool_calls.iter().map(|tc| tc.tool_name.clone()));
+            // NOTE: `tool_calls_made` is recorded per call INSIDE the loop below,
+            // and only for calls that were actually offered. Recording the whole
+            // batch here made a REFUSED call look like a used one, which defeated
+            // the step-compliance check that reads this list (measured
+            // 2026-12-08: the guard fired, the tool did not run, and the step was
+            // still reported as having used it).
 
             // Push assistant message with tool calls
             messages.push(ChatMessage {
@@ -910,7 +983,45 @@ impl AgentLoop {
                         name: tc.tool_name.clone(),
                     });
                 }
-                let result = self.dispatcher.dispatch(tc).await;
+
+                // REFUSE A TOOL THAT WAS NOT OFFERED (2026-12-08).
+                //
+                // The model can name a tool that is not in the request's `tools`
+                // array, and nothing checked. Measured on 项目概况表编制 with the
+                // offered set restricted to exactly one tool: the log showed
+                // `offered=1 restricted_to="generate_docx"` and the model still
+                // returned `list_documents`, which the dispatcher then RAN. So
+                // restricting the menu was not enough - the model hallucinated
+                // its way around it.
+                //
+                // A tool call outside the offered set is not a request to run
+                // that tool; it is a malformed response. Reporting it as an
+                // error tells the model what went wrong and keeps the side
+                // effect from happening.
+                let offered_here = tools.iter().any(|t| t.function.name == tc.tool_name);
+                let result = if offered_here {
+                    // Recorded only when the call is actually dispatched, so a
+                    // refused call cannot masquerade as a used one.
+                    tool_calls_made.push(tc.tool_name.clone());
+                    self.dispatcher.dispatch(tc).await
+                } else {
+                    round_had_error = true;
+                    ToolResult {
+                        tool_call_id: tc.id.clone(),
+                        is_error: true,
+                        content: serde_json::json!({
+                            "error": format!(
+                                "tool '{}' was not offered in this request. Available: {}",
+                                tc.tool_name,
+                                tools
+                                    .iter()
+                                    .map(|t| t.function.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }),
+                    }
+                };
                 let is_error = result.content.get("error").is_some();
                 if is_error {
                     round_had_error = true;
@@ -1275,7 +1386,7 @@ mod tests {
         )
     }
 
-    fn dispatcher() -> Arc<ToolDispatcher> {
+    pub(crate) fn dispatcher() -> Arc<ToolDispatcher> {
         // The loop must actually dispatch, because the whole point is that the
         // tools RAN. A dispatcher that refused would test a different path.
         //
