@@ -9664,6 +9664,12 @@ async fn deerflow_engine_event_contract_accepts_canonical_replay_types() {
     let registered = response_json(registered).await;
     let run_id =
         Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let safe_tool_args = serde_json::to_string(&serde_json::json!({
+        "argumentDigest": digest,
+        "argumentsRedacted": true
+    }))
+    .expect("serialize safe tool args projection");
     let batch = serde_json::json!({
         "events": [
             {
@@ -9707,9 +9713,7 @@ async fn deerflow_engine_event_contract_accepts_canonical_replay_types() {
                 "type": "STATE_DELTA",
                 "payload": {
                     "runId": run_id,
-                    "delta": [
-                        { "op": "replace", "path": "/phase", "value": "researching" }
-                    ]
+                    "delta": [{ "op": "replace", "path": "/status", "value": "running" }]
                 }
             },
             {
@@ -9731,7 +9735,7 @@ async fn deerflow_engine_event_contract_accepts_canonical_replay_types() {
                     "toolCallId": "tool-call-1",
                     "toolCallName": "search",
                     "operationId": "operation-1",
-                    "delta": "{\"query\":\"safe\"}"
+                    "delta": safe_tool_args
                 },
                 "operationId": "operation-1"
             },
@@ -9742,7 +9746,8 @@ async fn deerflow_engine_event_contract_accepts_canonical_replay_types() {
                     "runId": run_id,
                     "toolCallId": "tool-call-1",
                     "toolCallName": "search",
-                    "operationId": "operation-1"
+                    "operationId": "operation-1",
+                    "result": { "ok": true, "resultDigest": format!("sha256:{}", "b".repeat(64)) }
                 },
                 "operationId": "operation-1"
             },
@@ -9839,6 +9844,428 @@ async fn deerflow_engine_event_contract_accepts_canonical_replay_types() {
             .await
             .expect("count canonical engine events");
     assert_eq!(event_count, 14, "registration plus thirteen unique events");
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_nested_payload_schemas_accept_safe_references() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-nested-safe",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let document_id = Uuid::new_v4();
+    let digest = format!("sha256:{}", "c".repeat(64));
+    let safe_args = serde_json::to_string(&serde_json::json!({
+        "argumentDigest": digest,
+        "argumentsRedacted": true
+    }))
+    .expect("safe digest-only tool args");
+    let large_openui_source = format!("# OpenUI\n{}", "component".repeat(1_024));
+    assert!(
+        large_openui_source.len() > 8 * 1024,
+        "openui source must exercise its explicit larger string cap"
+    );
+
+    let accepted = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/engine-events?matter_id={}",
+            fixture.matter_a
+        ),
+        Some(serde_json::json!({
+            "events": [
+                {
+                    "engineEventId": "safe-nested-snapshot",
+                    "type": "STATE_SNAPSHOT",
+                    "payload": {
+                        "runId": run_id,
+                        "snapshot": {
+                            "matter": {
+                                "matterId": fixture.matter_a,
+                                "name": "Matter A",
+                                "description": "Safe matter summary",
+                                "externalKey": "SAFE-REF-1"
+                            },
+                            "status": "running",
+                            "threadId": "deerflow-thread-123",
+                            "checkpointReference": "checkpoint-safe-1",
+                            "artifactRefs": [{
+                                "sourceRefId": "receipt-safe-1:artifact-1",
+                                "documentId": document_id,
+                                "purpose": "output",
+                                "state": "completed"
+                            }]
+                        }
+                    }
+                },
+                {
+                    "engineEventId": "safe-nested-delta",
+                    "type": "STATE_DELTA",
+                    "payload": {
+                        "runId": run_id,
+                        "delta": [
+                            {
+                                "op": "replace",
+                                "path": "/checkpointReference",
+                                "value": "checkpoint-safe-2"
+                            },
+                            {
+                                "op": "add",
+                                "path": "/artifactRefs/0",
+                                "value": {
+                                    "sourceRefId": "receipt-safe-2:artifact-1",
+                                    "documentId": document_id,
+                                    "purpose": "output",
+                                    "state": "completed"
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "engineEventId": "safe-digest-args",
+                    "type": "TOOL_CALL_ARGS",
+                    "payload": {
+                        "runId": run_id,
+                        "toolCallId": "tool-safe-args",
+                        "toolCallName": "search",
+                        "operationId": "operation-safe-args",
+                        "delta": safe_args
+                    },
+                    "operationId": "operation-safe-args"
+                },
+                {
+                    "engineEventId": "safe-digest-result",
+                    "type": "TOOL_CALL_END",
+                    "payload": {
+                        "runId": run_id,
+                        "toolCallId": "tool-safe-end",
+                        "toolCallName": "search",
+                        "operationId": "operation-safe-end",
+                        "result": {
+                            "ok": true,
+                            "resultDigest": format!("sha256:{}", "d".repeat(64))
+                        }
+                    },
+                    "operationId": "operation-safe-end"
+                },
+                {
+                    "engineEventId": "safe-custom-openui",
+                    "type": "CUSTOM",
+                    "payload": {
+                        "name": "openui",
+                        "value": {
+                            "source": large_openui_source,
+                            "threadId": "deerflow-thread-123",
+                            "matterId": fixture.matter_a
+                        }
+                    }
+                },
+                {
+                    "engineEventId": "safe-custom-status",
+                    "type": "CUSTOM",
+                    "payload": {
+                        "name": "run_status",
+                        "value": {
+                            "status": "running",
+                            "checkpointId": "checkpoint-safe-2"
+                        }
+                    }
+                },
+                {
+                    "engineEventId": "safe-custom-artifact",
+                    "type": "CUSTOM",
+                    "payload": {
+                        "name": "artifact",
+                        "value": {
+                            "sourceRefId": "receipt-safe-2:artifact-1",
+                            "documentId": document_id,
+                            "artifactUri": "virtual://safe-receipt/artifact-1",
+                            "purpose": "output",
+                            "state": "completed"
+                        }
+                    }
+                },
+                {
+                    "engineEventId": "safe-custom-audit",
+                    "type": "CUSTOM",
+                    "payload": {
+                        "name": "audit_ref",
+                        "value": { "auditRef": "audit-safe-1" }
+                    }
+                },
+                {
+                    "engineEventId": "safe-custom-mismatch",
+                    "type": "CUSTOM",
+                    "payload": {
+                        "name": "source_mismatch",
+                        "value": {
+                            "engineStatus": "running",
+                            "publicStatus": "queued",
+                            "checkpointId": "checkpoint-safe-2",
+                            "reason": "projection lag"
+                        }
+                    }
+                },
+                {
+                    "engineEventId": "safe-custom-gap",
+                    "type": "CUSTOM",
+                    "payload": {
+                        "name": "evidence_gap",
+                        "value": {
+                            "fromSourceEventId": "journal-4",
+                            "toSourceEventId": "journal-8",
+                            "reason": "projection unavailable"
+                        }
+                    }
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let accepted = response_json(accepted).await;
+    assert_eq!(
+        accepted.as_array().expect("nested schema response").len(),
+        10
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn deerflow_engine_nested_payload_schemas_reject_untrusted_shapes() {
+    let fixture = run_plane_fixture().await;
+    let registered = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs/engine",
+        Some(deerflow_engine_registration_body(
+            fixture.matter_a,
+            "deerflow-nested-unsafe",
+        )),
+    )
+    .await;
+    let registered = response_json(registered).await;
+    let run_id =
+        Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
+    let uri = format!(
+        "/api/runs/{run_id}/engine-events?matter_id={}",
+        fixture.matter_a
+    );
+    let digest = format!("sha256:{}", "e".repeat(64));
+    let deep_value = (0..14).fold(
+        serde_json::json!("leaf"),
+        |value, _| serde_json::json!({ "nested": value }),
+    );
+    let rejected_events = vec![
+        serde_json::json!({
+            "engineEventId": "snapshot-hidden-messages",
+            "type": "STATE_SNAPSHOT",
+            "payload": {
+                "snapshot": {
+                    "messages": [{ "role": "user", "content": "hidden prompt" }]
+                }
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "snapshot-arbitrary-matter",
+            "type": "STATE_SNAPSHOT",
+            "payload": {
+                "snapshot": {
+                    "matter": {
+                        "matterId": fixture.matter_a,
+                        "name": "Matter A",
+                        "prompt": "hidden"
+                    }
+                }
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "args-raw-json",
+            "type": "TOOL_CALL_ARGS",
+            "payload": {
+                "toolCallId": "tool-raw-args",
+                "toolCallName": "search",
+                "delta": "{\"query\":\"private raw argument\"}"
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "args-extra-key",
+            "type": "TOOL_CALL_ARGS",
+            "payload": {
+                "toolCallId": "tool-extra-args",
+                "delta": serde_json::to_string(&serde_json::json!({
+                    "argumentDigest": digest,
+                    "argumentsRedacted": true,
+                    "arguments": { "query": "private" }
+                })).expect("serialize extra args")
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "args-not-redacted",
+            "type": "TOOL_CALL_ARGS",
+            "payload": {
+                "toolCallId": "tool-unredacted-args",
+                "delta": serde_json::to_string(&serde_json::json!({
+                    "argumentDigest": digest,
+                    "argumentsRedacted": false
+                })).expect("serialize unredacted args")
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "result-arbitrary",
+            "type": "TOOL_CALL_END",
+            "payload": {
+                "toolCallId": "tool-arbitrary-result",
+                "result": { "ok": true, "content": "raw provider result" }
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "result-extra-key",
+            "type": "TOOL_CALL_END",
+            "payload": {
+                "toolCallId": "tool-result-extra",
+                "result": {
+                    "ok": true,
+                    "resultDigest": digest,
+                    "raw": "not allowed"
+                }
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "delta-hidden-message-path",
+            "type": "STATE_DELTA",
+            "payload": {
+                "delta": [{
+                    "op": "add",
+                    "path": "/messages/-",
+                    "value": { "role": "user", "content": "hidden" }
+                }]
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "delta-extra-operation-key",
+            "type": "STATE_DELTA",
+            "payload": {
+                "delta": [{
+                    "op": "replace",
+                    "path": "/status",
+                    "value": "running",
+                    "provider": "raw"
+                }]
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "custom-openui-extra-key",
+            "type": "CUSTOM",
+            "payload": {
+                "name": "openui",
+                "value": {
+                    "source": "safe source",
+                    "prompt": "hidden prompt"
+                }
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "custom-status-extra-key",
+            "type": "CUSTOM",
+            "payload": {
+                "name": "run_status",
+                "value": {
+                    "status": "running",
+                    "messages": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "custom-artifact-http-uri",
+            "type": "CUSTOM",
+            "payload": {
+                "name": "artifact",
+                "value": {
+                    "artifactUri": "https://example.test/private?token=secret#fragment",
+                    "purpose": "output",
+                    "state": "completed"
+                }
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "custom-mismatch-extra-key",
+            "type": "CUSTOM",
+            "payload": {
+                "name": "source_mismatch",
+                "value": {
+                    "engineStatus": "success",
+                    "publicStatus": "completed",
+                    "rawState": deep_value
+                }
+            }
+        }),
+        serde_json::json!({
+            "engineEventId": "custom-gap-missing-reason",
+            "type": "CUSTOM",
+            "payload": {
+                "name": "evidence_gap",
+                "value": { "fromSourceEventId": "journal-1" }
+            }
+        }),
+    ];
+
+    for event in rejected_events {
+        let response = lifecycle_request(
+            &fixture,
+            "POST",
+            &uri,
+            Some(serde_json::json!({ "events": [event] })),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "nested untrusted engine payload must be rejected"
+        );
+    }
+
+    let too_deep = lifecycle_request(
+        &fixture,
+        "POST",
+        &uri,
+        Some(serde_json::json!({
+            "events": [{
+                "engineEventId": "snapshot-too-deep",
+                "type": "STATE_SNAPSHOT",
+                "payload": { "snapshot": { "checkpointReference": deep_value } }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(too_deep.status(), StatusCode::BAD_REQUEST);
+
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_run_events WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("count events after nested payload rejection");
+    assert_eq!(
+        event_count, 1,
+        "unsafe nested payloads must not be persisted"
+    );
 
     cleanup_fixture(&fixture).await;
 }

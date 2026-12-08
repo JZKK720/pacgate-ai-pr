@@ -32,11 +32,20 @@ const MAX_ENGINE_EVENT_BATCH: usize = 128;
 const MAX_ENGINE_EVENT_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_ENGINE_EVENT_JSON_BYTES: usize = 64 * 1024;
 const MAX_ENGINE_EVENT_STRING_BYTES: usize = 8 * 1024;
-const MAX_ENGINE_EVENT_CUSTOM_VALUE_BYTES: usize = 32 * 1024;
+const MAX_ENGINE_EVENT_LARGE_STRING_BYTES: usize = 64 * 1024;
+const MAX_ENGINE_EVENT_CUSTOM_VALUE_BYTES: usize = 64 * 1024;
 const MAX_ENGINE_EVENT_ID_BYTES: usize = 480;
 const MAX_ENGINE_EVENT_OPERATION_ID_BYTES: usize = 512;
-const MAX_ENGINE_EVENT_COLLECTION_ITEMS: usize = 256;
-const MAX_ENGINE_EVENT_JSON_DEPTH: usize = 16;
+const MAX_ENGINE_EVENT_OBJECT_KEYS: usize = 32;
+const MAX_ENGINE_EVENT_COLLECTION_ITEMS: usize = 128;
+const MAX_ENGINE_EVENT_JSON_DEPTH: usize = 12;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectedToolArguments {
+    argument_digest: String,
+    arguments_redacted: bool,
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RunScopeQuery {
@@ -738,7 +747,10 @@ fn validate_engine_event(event: &EngineEventInput, record: &RunRecord) -> Result
                 &["runId", "matterId", "snapshot"],
                 &["snapshot"],
             )?;
-            require_object_field(payload, "snapshot")?;
+            validate_run_plane_snapshot(
+                payload.get("snapshot").expect("required snapshot"),
+                record,
+            )?;
         }
         "STATE_DELTA" => {
             validate_engine_payload_fields(
@@ -747,7 +759,7 @@ fn validate_engine_event(event: &EngineEventInput, record: &RunRecord) -> Result
                 &["runId", "matterId", "delta"],
                 &["delta"],
             )?;
-            validate_state_delta(payload.get("delta").expect("required delta"))?;
+            validate_state_delta(payload.get("delta").expect("required delta"), record)?;
         }
         "TOOL_CALL_START" => {
             validate_engine_payload_fields(
@@ -783,6 +795,7 @@ fn validate_engine_event(event: &EngineEventInput, record: &RunRecord) -> Result
                 &["toolCallId", "delta"],
             )?;
             validate_engine_tool_fields(payload, event.operation_id.as_deref(), Some("delta"))?;
+            validate_tool_args_delta(payload)?;
         }
         "TOOL_CALL_END" => {
             validate_engine_payload_fields(
@@ -800,7 +813,8 @@ fn validate_engine_event(event: &EngineEventInput, record: &RunRecord) -> Result
                 ],
                 &["toolCallId"],
             )?;
-            validate_engine_tool_fields(payload, event.operation_id.as_deref(), None)?;
+            validate_engine_tool_fields(payload, event.operation_id.as_deref(), Some("result"))?;
+            validate_tool_end_result(payload)?;
         }
         "TEXT_MESSAGE_START" => {
             validate_engine_payload_fields(
@@ -825,7 +839,7 @@ fn validate_engine_event(event: &EngineEventInput, record: &RunRecord) -> Result
                 &["messageId", "delta"],
             )?;
             validate_engine_id_field(payload, "messageId", true, 512)?;
-            require_engine_string(payload, "delta")?;
+            require_engine_bounded_text(payload, "delta", MAX_ENGINE_EVENT_STRING_BYTES)?;
         }
         "TEXT_MESSAGE_END" => {
             validate_engine_payload_fields(
@@ -836,7 +850,7 @@ fn validate_engine_event(event: &EngineEventInput, record: &RunRecord) -> Result
             )?;
             validate_engine_id_field(payload, "messageId", true, 512)?;
         }
-        "CUSTOM" => validate_custom_engine_event(payload)?,
+        "CUSTOM" => validate_custom_engine_event(payload, record)?,
         _ => unreachable!("event type was allowlisted above"),
     }
 
@@ -914,14 +928,165 @@ fn validate_engine_tool_fields(
             )));
         }
         if field == "delta" {
-            require_engine_string(payload, field)?;
+            require_engine_bounded_text(payload, field, MAX_ENGINE_EVENT_STRING_BYTES)?;
         }
     }
     Ok(())
 }
 
+fn validate_tool_args_delta(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    let encoded = require_engine_bounded_text(payload, "delta", MAX_ENGINE_EVENT_STRING_BYTES)?;
+    let decoded: ProjectedToolArguments = serde_json::from_str(encoded)
+        .map_err(|_| ApiError::bad_request("TOOL_CALL_ARGS delta must be a JSON object string"))?;
+    validate_digest_like(&decoded.argument_digest, "argumentDigest")?;
+    if !decoded.arguments_redacted {
+        return Err(ApiError::bad_request(
+            "TOOL_CALL_ARGS argumentsRedacted must be true",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tool_end_result(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    let result = payload
+        .get("result")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| ApiError::bad_request("TOOL_CALL_END result must be an object"))?;
+    validate_engine_payload_fields(
+        result,
+        "TOOL_CALL_END result",
+        &["ok", "resultDigest"],
+        &["ok", "resultDigest"],
+    )?;
+    if !result.get("ok").is_some_and(serde_json::Value::is_boolean) {
+        return Err(ApiError::bad_request(
+            "TOOL_CALL_END result.ok must be a boolean",
+        ));
+    }
+    let digest = require_engine_text(result, "resultDigest", 128)?;
+    validate_digest_like(digest, "resultDigest")
+}
+
+fn validate_run_plane_snapshot(
+    value: &serde_json::Value,
+    record: &RunRecord,
+) -> Result<(), ApiError> {
+    let snapshot = value
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("STATE_SNAPSHOT snapshot must be an object"))?;
+    validate_engine_payload_fields(
+        snapshot,
+        "STATE_SNAPSHOT snapshot",
+        &[
+            "matter",
+            "status",
+            "threadId",
+            "checkpointId",
+            "checkpointReference",
+            "artifactRefs",
+        ],
+        &[],
+    )?;
+    if let Some(matter) = snapshot.get("matter") {
+        validate_safe_matter_snapshot(matter, record)?;
+    }
+    if let Some(status) = snapshot.get("status") {
+        validate_public_run_status_value(status, "status")?;
+    }
+    if let Some(thread_id) = snapshot.get("threadId") {
+        let thread_id = require_engine_text_from_value(thread_id, "threadId", 512)?;
+        if thread_id != record.thread_id {
+            return Err(ApiError::bad_request(
+                "threadId does not match the route run",
+            ));
+        }
+    }
+    for field in ["checkpointId", "checkpointReference"] {
+        if let Some(checkpoint) = snapshot.get(field) {
+            validate_id_value(checkpoint, field, 512)?;
+        }
+    }
+    if let Some(artifact_refs) = snapshot.get("artifactRefs") {
+        validate_artifact_refs(artifact_refs)?;
+    }
+    Ok(())
+}
+
+fn validate_safe_matter_snapshot(
+    value: &serde_json::Value,
+    record: &RunRecord,
+) -> Result<(), ApiError> {
+    let matter = value
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("STATE_SNAPSHOT matter must be an object"))?;
+    validate_engine_payload_fields(
+        matter,
+        "STATE_SNAPSHOT matter",
+        &["matterId", "name", "description", "externalKey"],
+        &["matterId", "name"],
+    )?;
+    let matter_id = validate_uuid_value(
+        matter.get("matterId").expect("required matterId"),
+        "matter.matterId",
+    )?;
+    if matter_id != record.matter_id.0 {
+        return Err(ApiError::bad_request(
+            "snapshot matterId does not match the route run",
+        ));
+    }
+    require_engine_bounded_text(matter, "name", 512)?;
+    for field in ["description", "externalKey"] {
+        if matter.contains_key(field) {
+            require_engine_bounded_text(matter, field, MAX_ENGINE_EVENT_STRING_BYTES)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_artifact_refs(value: &serde_json::Value) -> Result<(), ApiError> {
+    let refs = value
+        .as_array()
+        .ok_or_else(|| ApiError::bad_request("artifactRefs must be an array"))?;
+    if refs.len() > MAX_ENGINE_EVENT_COLLECTION_ITEMS {
+        return Err(ApiError::bad_request(
+            "artifactRefs contains too many entries",
+        ));
+    }
+    for reference in refs {
+        validate_safe_artifact_reference(reference)?;
+    }
+    Ok(())
+}
+
+fn validate_safe_artifact_reference(value: &serde_json::Value) -> Result<(), ApiError> {
+    let reference = value
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("artifact reference must be an object"))?;
+    validate_engine_payload_fields(
+        reference,
+        "artifact reference",
+        &["sourceRefId", "documentId", "purpose", "state"],
+        &["purpose", "state"],
+    )?;
+    if !reference.contains_key("sourceRefId") && !reference.contains_key("documentId") {
+        return Err(ApiError::bad_request(
+            "artifact reference requires sourceRefId or documentId",
+        ));
+    }
+    validate_optional_id_field(reference, "sourceRefId", 512)?;
+    validate_optional_uuid_field(reference, "documentId")?;
+    require_safe_token(reference, "purpose", 128)?;
+    require_safe_token(reference, "state", 128)?;
+    Ok(())
+}
+
 fn validate_custom_engine_event(
     payload: &serde_json::Map<String, serde_json::Value>,
+    record: &RunRecord,
 ) -> Result<(), ApiError> {
     validate_engine_payload_fields(
         payload,
@@ -947,10 +1112,261 @@ fn validate_custom_engine_event(
     if encoded.len() > MAX_ENGINE_EVENT_CUSTOM_VALUE_BYTES {
         return Err(ApiError::bad_request("CUSTOM value is too large"));
     }
+    match name {
+        "openui" => validate_custom_openui(value, record),
+        "run_status" => validate_custom_run_status(value),
+        "artifact" => validate_custom_artifact(value),
+        "audit_ref" => validate_custom_audit_ref(value),
+        "source_mismatch" => validate_custom_source_mismatch(value),
+        "evidence_gap" => validate_custom_evidence_gap(value),
+        _ => unreachable!("CUSTOM name was allowlisted above"),
+    }
+}
+
+fn validate_custom_openui(
+    value: &serde_json::Map<String, serde_json::Value>,
+    record: &RunRecord,
+) -> Result<(), ApiError> {
+    validate_engine_payload_fields(
+        value,
+        "CUSTOM openui value",
+        &["source", "threadId", "matterId"],
+        &["source"],
+    )?;
+    let source = require_engine_bounded_text(value, "source", MAX_ENGINE_EVENT_LARGE_STRING_BYTES)?;
+    if source
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(ApiError::bad_request(
+            "CUSTOM openui source contains unsafe control characters",
+        ));
+    }
+    if let Some(thread_id) = value.get("threadId") {
+        let thread_id = require_engine_text_from_value(thread_id, "threadId", 512)?;
+        if thread_id != record.thread_id {
+            return Err(ApiError::bad_request(
+                "CUSTOM openui threadId does not match the route run",
+            ));
+        }
+    }
+    if let Some(matter_id) = value.get("matterId") {
+        if validate_uuid_value(matter_id, "matterId")? != record.matter_id.0 {
+            return Err(ApiError::bad_request(
+                "CUSTOM openui matterId does not match the route run",
+            ));
+        }
+    }
     Ok(())
 }
 
-fn validate_state_delta(value: &serde_json::Value) -> Result<(), ApiError> {
+fn validate_custom_run_status(
+    value: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    validate_engine_payload_fields(
+        value,
+        "CUSTOM run_status value",
+        &["status", "checkpointId"],
+        &["status"],
+    )?;
+    validate_public_run_status_value(value.get("status").expect("required status"), "status")?;
+    validate_optional_id_field(value, "checkpointId", 512)
+}
+
+fn validate_custom_artifact(
+    value: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    validate_engine_payload_fields(
+        value,
+        "CUSTOM artifact value",
+        &[
+            "sourceRefId",
+            "documentId",
+            "artifactUri",
+            "purpose",
+            "state",
+        ],
+        &["purpose", "state"],
+    )?;
+    if !["sourceRefId", "documentId", "artifactUri"]
+        .iter()
+        .any(|field| value.contains_key(*field))
+    {
+        return Err(ApiError::bad_request(
+            "CUSTOM artifact requires a sourceRefId, documentId, or artifactUri",
+        ));
+    }
+    validate_optional_id_field(value, "sourceRefId", 512)?;
+    validate_optional_uuid_field(value, "documentId")?;
+    if let Some(uri) = value.get("artifactUri") {
+        validate_virtual_artifact_uri(uri)?;
+    }
+    require_safe_token(value, "purpose", 128)?;
+    require_safe_token(value, "state", 128).map(|_| ())
+}
+
+fn validate_custom_audit_ref(
+    value: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    validate_engine_payload_fields(
+        value,
+        "CUSTOM audit_ref value",
+        &["auditRef"],
+        &["auditRef"],
+    )?;
+    validate_id_field(value, "auditRef", 512)
+}
+
+fn validate_custom_source_mismatch(
+    value: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    validate_engine_payload_fields(
+        value,
+        "CUSTOM source_mismatch value",
+        &["engineStatus", "publicStatus", "checkpointId", "reason"],
+        &["engineStatus", "publicStatus"],
+    )?;
+    require_safe_token(value, "engineStatus", 128)?;
+    validate_public_run_status_value(
+        value.get("publicStatus").expect("required publicStatus"),
+        "publicStatus",
+    )?;
+    validate_optional_id_field(value, "checkpointId", 512)?;
+    if value.contains_key("reason") {
+        require_engine_bounded_text(value, "reason", 512)?;
+    }
+    Ok(())
+}
+
+fn validate_custom_evidence_gap(
+    value: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    validate_engine_payload_fields(
+        value,
+        "CUSTOM evidence_gap value",
+        &["fromSourceEventId", "toSourceEventId", "reason"],
+        &["reason"],
+    )?;
+    validate_optional_id_field(value, "fromSourceEventId", 512)?;
+    validate_optional_id_field(value, "toSourceEventId", 512)?;
+    require_engine_bounded_text(value, "reason", 512).map(|_| ())
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StatePatchTarget {
+    Status,
+    CheckpointReference,
+    MatterId,
+    MatterName,
+    MatterDescription,
+    MatterExternalKey,
+    ArtifactReference,
+    ArtifactSourceRefId,
+    ArtifactDocumentId,
+    ArtifactPurpose,
+    ArtifactState,
+}
+
+fn state_patch_target(
+    path: &str,
+    allow_artifact_append: bool,
+) -> Result<StatePatchTarget, ApiError> {
+    match path {
+        "/status" => return Ok(StatePatchTarget::Status),
+        "/checkpointReference" => return Ok(StatePatchTarget::CheckpointReference),
+        "/matter/matterId" => return Ok(StatePatchTarget::MatterId),
+        "/matter/name" => return Ok(StatePatchTarget::MatterName),
+        "/matter/description" => return Ok(StatePatchTarget::MatterDescription),
+        "/matter/externalKey" => return Ok(StatePatchTarget::MatterExternalKey),
+        _ => {}
+    }
+
+    let rest = path.strip_prefix("/artifactRefs/").ok_or_else(|| {
+        ApiError::bad_request("STATE_DELTA path is outside the safe state allowlist")
+    })?;
+    let mut parts = rest.split('/');
+    let index = parts
+        .next()
+        .ok_or_else(|| ApiError::bad_request("STATE_DELTA artifact path is invalid"))?;
+    let field = parts.next();
+    if parts.next().is_some() {
+        return Err(ApiError::bad_request(
+            "STATE_DELTA artifact path is too deep",
+        ));
+    }
+    if index == "-" {
+        if !allow_artifact_append || field.is_some() {
+            return Err(ApiError::bad_request(
+                "STATE_DELTA artifact append path is invalid",
+            ));
+        }
+    } else {
+        let index = index
+            .parse::<usize>()
+            .map_err(|_| ApiError::bad_request("STATE_DELTA artifact index must be an integer"))?;
+        if index > MAX_ENGINE_EVENT_COLLECTION_ITEMS {
+            return Err(ApiError::bad_request(
+                "STATE_DELTA artifact index is too large",
+            ));
+        }
+    }
+
+    match field {
+        None => Ok(StatePatchTarget::ArtifactReference),
+        Some("sourceRefId") => Ok(StatePatchTarget::ArtifactSourceRefId),
+        Some("documentId") => Ok(StatePatchTarget::ArtifactDocumentId),
+        Some("purpose") => Ok(StatePatchTarget::ArtifactPurpose),
+        Some("state") => Ok(StatePatchTarget::ArtifactState),
+        Some(_) => Err(ApiError::bad_request(
+            "STATE_DELTA artifact field is outside the safe allowlist",
+        )),
+    }
+}
+
+fn validate_state_patch_value(
+    target: StatePatchTarget,
+    value: &serde_json::Value,
+    record: &RunRecord,
+) -> Result<(), ApiError> {
+    match target {
+        StatePatchTarget::Status => validate_public_run_status_value(value, "status"),
+        StatePatchTarget::CheckpointReference => {
+            validate_id_value(value, "checkpointReference", 512)
+        }
+        StatePatchTarget::MatterId => {
+            if validate_uuid_value(value, "matterId")? != record.matter_id.0 {
+                return Err(ApiError::bad_request(
+                    "STATE_DELTA matterId does not match the route run",
+                ));
+            }
+            Ok(())
+        }
+        StatePatchTarget::MatterName => {
+            require_engine_text_from_value(value, "matter.name", 512).map(|_| ())
+        }
+        StatePatchTarget::MatterDescription => require_engine_text_from_value(
+            value,
+            "matter.description",
+            MAX_ENGINE_EVENT_STRING_BYTES,
+        )
+        .map(|_| ()),
+        StatePatchTarget::MatterExternalKey => require_engine_text_from_value(
+            value,
+            "matter.externalKey",
+            MAX_ENGINE_EVENT_STRING_BYTES,
+        )
+        .map(|_| ()),
+        StatePatchTarget::ArtifactReference => validate_safe_artifact_reference(value),
+        StatePatchTarget::ArtifactSourceRefId => validate_id_value(value, "sourceRefId", 512),
+        StatePatchTarget::ArtifactDocumentId => {
+            validate_uuid_value(value, "documentId").map(|_| ())
+        }
+        StatePatchTarget::ArtifactPurpose => validate_token_value(value, "purpose", 128),
+        StatePatchTarget::ArtifactState => validate_token_value(value, "state", 128),
+    }
+}
+
+fn validate_state_delta(value: &serde_json::Value, record: &RunRecord) -> Result<(), ApiError> {
     let operations = value
         .as_array()
         .ok_or_else(|| ApiError::bad_request("STATE_DELTA delta must be an array"))?;
@@ -961,26 +1377,40 @@ fn validate_state_delta(value: &serde_json::Value) -> Result<(), ApiError> {
         let operation = operation
             .as_object()
             .ok_or_else(|| ApiError::bad_request("STATE_DELTA operations must be objects"))?;
-        validate_engine_payload_fields(
-            operation,
-            "STATE_DELTA operation",
-            &["op", "path", "from", "value"],
-            &["op", "path"],
-        )?;
         let op = require_engine_text(operation, "op", 16)?;
-        if !matches!(op, "add" | "remove" | "replace" | "move" | "copy" | "test") {
-            return Err(ApiError::bad_request(
-                "STATE_DELTA operation is not a JSON Patch operation",
-            ));
-        }
-        require_engine_string(operation, "path")?;
-        if matches!(op, "add" | "replace" | "test") && !operation.contains_key("value") {
-            return Err(ApiError::bad_request(
-                "STATE_DELTA operation is missing value",
-            ));
-        }
-        if matches!(op, "move" | "copy") {
-            require_engine_string(operation, "from")?;
+        let (allowed, required) = match op {
+            "add" | "replace" | "test" => {
+                (&["op", "path", "value"][..], &["op", "path", "value"][..])
+            }
+            "remove" => (&["op", "path"][..], &["op", "path"][..]),
+            "move" | "copy" => (&["op", "path", "from"][..], &["op", "path", "from"][..]),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "STATE_DELTA operation is not a JSON Patch operation",
+                ));
+            }
+        };
+        validate_engine_payload_fields(operation, "STATE_DELTA operation", allowed, required)?;
+        let path = require_engine_bounded_text(operation, "path", 512)?;
+        let target = state_patch_target(path, op == "add")?;
+        match op {
+            "add" | "replace" | "test" => {
+                validate_state_patch_value(
+                    target,
+                    operation.get("value").expect("required operation value"),
+                    record,
+                )?;
+            }
+            "move" | "copy" => {
+                let from = require_engine_bounded_text(operation, "from", 512)?;
+                if state_patch_target(from, false)? != target {
+                    return Err(ApiError::bad_request(
+                        "STATE_DELTA source and target must have the same safe schema",
+                    ));
+                }
+            }
+            "remove" => {}
+            _ => unreachable!("operation was matched above"),
         }
     }
     Ok(())
@@ -995,7 +1425,7 @@ fn validate_engine_json_value(value: &serde_json::Value, depth: usize) -> Result
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
         serde_json::Value::String(value) => {
-            if value.len() > MAX_ENGINE_EVENT_STRING_BYTES {
+            if value.len() > MAX_ENGINE_EVENT_LARGE_STRING_BYTES {
                 return Err(ApiError::bad_request(
                     "engine event JSON contains a string that is too long",
                 ));
@@ -1012,7 +1442,7 @@ fn validate_engine_json_value(value: &serde_json::Value, depth: usize) -> Result
             }
         }
         serde_json::Value::Object(values) => {
-            if values.len() > MAX_ENGINE_EVENT_COLLECTION_ITEMS {
+            if values.len() > MAX_ENGINE_EVENT_OBJECT_KEYS {
                 return Err(ApiError::bad_request(
                     "engine event JSON contains too many object fields",
                 ));
@@ -1067,6 +1497,160 @@ fn validate_engine_id_field<'a>(
     Ok(Some(value))
 }
 
+fn validate_id_field(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    max_bytes: usize,
+) -> Result<(), ApiError> {
+    validate_engine_id_field(payload, key, true, max_bytes).map(|_| ())
+}
+
+fn validate_optional_id_field(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    max_bytes: usize,
+) -> Result<(), ApiError> {
+    validate_engine_id_field(payload, key, false, max_bytes).map(|_| ())
+}
+
+fn validate_id_value(
+    value: &serde_json::Value,
+    label: &str,
+    max_bytes: usize,
+) -> Result<(), ApiError> {
+    let value = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("{label} must be a string")))?;
+    validate_engine_event_id(label, value, max_bytes)
+}
+
+fn validate_uuid_value(value: &serde_json::Value, label: &str) -> Result<Uuid, ApiError> {
+    let value = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("{label} must be a UUID string")))?;
+    Uuid::parse_str(value)
+        .map_err(|_| ApiError::bad_request(format!("{label} must be a valid UUID string")))
+}
+
+fn validate_optional_uuid_field(
+    payload: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<(), ApiError> {
+    if let Some(value) = payload.get(key) {
+        validate_uuid_value(value, key)?;
+    }
+    Ok(())
+}
+
+fn validate_public_run_status_value(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<(), ApiError> {
+    let status = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("{label} must be a string")))?;
+    crate::run_types::RunStatus::parse(status)
+        .map(|_| ())
+        .map_err(|_| ApiError::bad_request(format!("{label} is not a public run status")))
+}
+
+fn validate_digest_like(value: &str, label: &str) -> Result<(), ApiError> {
+    let (algorithm, hex) = match value.split_once(':') {
+        Some(("sha256", hex)) if hex.len() == 64 => ("sha256", hex),
+        Some(("sha512", hex)) if hex.len() == 128 => ("sha512", hex),
+        Some(("sha1", hex)) if hex.len() == 40 => ("sha1", hex),
+        Some(_) => {
+            return Err(ApiError::bad_request(format!(
+                "{label} is not a digest-like string"
+            )));
+        }
+        None => ("raw", value),
+    };
+    let raw_hex_length_is_valid = matches!(hex.len(), 32 | 40 | 64 | 96 | 128)
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let prefixed_hex_is_valid = matches!(algorithm, "sha1" | "sha256" | "sha512")
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !raw_hex_length_is_valid || (algorithm != "raw" && !prefixed_hex_is_valid) {
+        return Err(ApiError::bad_request(format!(
+            "{label} is not a digest-like string"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_virtual_artifact_uri(value: &serde_json::Value) -> Result<(), ApiError> {
+    let raw = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("artifactUri must be a string"))?;
+    if raw.len() > 1024
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || raw.contains('\\')
+        || raw.contains('%')
+        || contains_unsafe_percent_encoding(raw)
+    {
+        return Err(ApiError::bad_request(
+            "artifactUri must be a safe opaque virtual reference",
+        ));
+    }
+    let parsed = Url::parse(raw).map_err(|_| {
+        ApiError::bad_request("artifactUri must be an absolute safe virtual reference")
+    })?;
+    if parsed.scheme() != "virtual"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed
+            .path_segments()
+            .is_some_and(|mut segments| segments.any(|segment| matches!(segment, "." | ".." | "")))
+    {
+        return Err(ApiError::bad_request(
+            "artifactUri must be a query-free virtual:// reference",
+        ));
+    }
+    Ok(())
+}
+
+fn require_safe_token<'a>(
+    payload: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    max_bytes: usize,
+) -> Result<&'a str, ApiError> {
+    let value = payload
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError::bad_request(format!("{key} must be a string")))?;
+    validate_token_value(
+        &serde_json::Value::String(value.to_string()),
+        key,
+        max_bytes,
+    )?;
+    Ok(value)
+}
+
+fn validate_token_value(
+    value: &serde_json::Value,
+    label: &str,
+    max_bytes: usize,
+) -> Result<(), ApiError> {
+    let value = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("{label} must be a string")))?;
+    if value.trim().is_empty()
+        || value.len() > max_bytes
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+        })
+    {
+        return Err(ApiError::bad_request(format!(
+            "{label} is not a safe token"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_engine_text_field(
     payload: &serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -1110,24 +1694,31 @@ fn require_engine_text_from_value<'a>(
     Ok(value)
 }
 
-fn require_engine_string<'a>(
+fn require_engine_bounded_text<'a>(
     payload: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
+    max_bytes: usize,
 ) -> Result<&'a str, ApiError> {
-    payload
+    let value = payload
         .get(key)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| ApiError::bad_request(format!("{key} must be a string")))
-}
-
-fn require_object_field(
-    payload: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<(), ApiError> {
-    if !payload.get(key).is_some_and(serde_json::Value::is_object) {
-        return Err(ApiError::bad_request(format!("{key} must be an object")));
+        .ok_or_else(|| ApiError::bad_request(format!("{key} is required")))?;
+    let text = value
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("{key} must be a string")))?;
+    if text.len() > max_bytes {
+        return Err(ApiError::bad_request(format!("{key} is too long")));
     }
-    Ok(())
+    if text.chars().any(|ch| {
+        ch.is_control() && !(matches!(key, "source" | "delta") && matches!(ch, '\n' | '\r' | '\t'))
+    }) {
+        return Err(ApiError::bad_request(format!(
+            "{key} contains control characters"
+        )));
+    }
+    if text.trim().is_empty() {
+        return Err(ApiError::bad_request(format!("{key} must not be empty")));
+    }
+    Ok(text)
 }
 
 fn validate_unsigned_field(
