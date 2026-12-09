@@ -2327,6 +2327,527 @@ async fn open_url_action_write_failure_returns_service_unavailable() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
+async fn openui_action_creates_linked_continuation_and_audit_event() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-openui-linked",
+            "openui-linked-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let parent_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let prompt = "Draft a reply to opposing counsel about the settlement conference.";
+
+    let response = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{parent_id}/actions/openui"),
+        Some(serde_json::json!({
+            "actionId": "openui-action-1",
+            "actionType": "continue_conversation",
+            "label": "Draft reply",
+            "prompt": prompt
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_private_no_store(&response);
+    let body = response_json(response).await;
+    assert_eq!(body["runId"], parent_id.to_string());
+    let audit_ref =
+        Uuid::parse_str(body["auditRef"].as_str().expect("audit reference")).expect("UUID");
+    let continuation_id = Uuid::parse_str(
+        body["continuationRunId"].as_str().expect("continuation run ID"),
+    )
+    .expect("continuation UUID");
+    assert_eq!(
+        body["eventsUrl"],
+        format!("/api/runs/{continuation_id}/events")
+    );
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let parent_events = fixture
+        .store
+        .list_events(parent_id, &scope, 0)
+        .await
+        .expect("list parent events");
+    let audit = parent_events
+        .iter()
+        .find(|event| event.engine_event_id.as_deref() == Some("client:action:openui-action-1"))
+        .expect("openui audit event");
+    assert_eq!(audit.kind, "CUSTOM");
+    assert_eq!(audit.event_source, pacgate_api::RunEventSource::Client);
+    assert_eq!(
+        audit.operation_id.as_deref(),
+        Some(audit_ref.to_string().as_str())
+    );
+    assert_eq!(audit.payload["name"], "openui_action");
+    assert_eq!(audit.payload["actionType"], "continue_conversation");
+    assert_eq!(audit.payload["label"], "Draft reply");
+    assert_eq!(audit.payload["threadId"], "thread-openui-linked");
+    assert_eq!(audit.payload["continuationActionId"], "openui-action-1");
+    assert_eq!(
+        audit.payload["bodySha256"],
+        open_url_digest(prompt),
+        "audit event must carry only the prompt digest"
+    );
+    let serialized = serde_json::to_string(&audit.payload).expect("serialize audit payload");
+    assert!(!serialized.contains(prompt));
+
+    let continuation: (String, String, String, Option<Uuid>, Option<String>, serde_json::Value, String) =
+        sqlx::query_as(
+            "SELECT engine, status::text, client_run_key, parent_run_id, model_id, input_payload, thread_id
+             FROM agent_runs WHERE id = $1",
+        )
+        .bind(continuation_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("load continuation run");
+    assert_eq!(continuation.0, "pacgate");
+    assert_eq!(continuation.1, "queued");
+    assert_eq!(continuation.2, "openui:openui-action-1");
+    assert_eq!(continuation.3, Some(parent_id));
+    assert_eq!(continuation.4.as_deref(), Some("test-model"));
+    assert_eq!(
+        continuation.5["actionPayload"]["prompt"], prompt,
+        "the continuation carries the prompt for the Pacgate worker"
+    );
+    assert_eq!(continuation.6, "thread-openui-linked");
+
+    // Drain older claimable rows so the continuation is next, then claim it with a worker.
+    isolate_claimable_run(&fixture, continuation_id).await;
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        format!("openui-continuation-worker-{}", Uuid::new_v4()),
+        std::time::Duration::from_secs(30),
+    );
+    let claimed = worker
+        .claim_next()
+        .await
+        .expect("claim continuation run")
+        .expect("continuation is claimable by the pacgate worker");
+    assert_eq!(claimed.run_id, continuation_id);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn openui_action_is_idempotent() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-openui-idempotent",
+            "openui-idempotent-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let body = serde_json::json!({
+        "actionId": "openui-idempotent-action",
+        "actionType": "continue_with_context",
+        "label": "Continue with context",
+        "prompt": "Summarize the current draft and list open items."
+    });
+
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/openui"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first = response_json(first).await;
+    let retry = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{run_id}/actions/openui"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry = response_json(retry).await;
+    assert_eq!(first["auditRef"], retry["auditRef"]);
+    assert_eq!(first["continuationRunId"], retry["continuationRunId"]);
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1
+           AND event_source = 'client'
+           AND payload ->> 'actionId' = $2",
+    )
+    .bind(run_id)
+    .bind("openui-idempotent-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count idempotent openui action rows");
+    assert_eq!(event_count, 1);
+
+    let continuation_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_runs WHERE client_run_key = $1",
+    )
+    .bind("openui:openui-idempotent-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count continuation runs");
+    assert_eq!(continuation_count, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn openui_action_reused_for_different_prompt_returns_conflict() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-openui-conflict",
+            "openui-conflict-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let endpoint = format!("/api/runs/{run_id}/actions/openui");
+
+    let first = lifecycle_request(
+        &fixture,
+        "POST",
+        &endpoint,
+        Some(serde_json::json!({
+            "actionId": "openui-conflict-action",
+            "actionType": "continue_conversation",
+            "label": "First",
+            "prompt": "First prompt body"
+        })),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+
+    let conflicting_prompt = lifecycle_request(
+        &fixture,
+        "POST",
+        &endpoint,
+        Some(serde_json::json!({
+            "actionId": "openui-conflict-action",
+            "actionType": "continue_conversation",
+            "label": "First",
+            "prompt": "A different prompt body"
+        })),
+    )
+    .await;
+    assert_eq!(conflicting_prompt.status(), StatusCode::CONFLICT);
+
+    let conflicting_label = lifecycle_request(
+        &fixture,
+        "POST",
+        &endpoint,
+        Some(serde_json::json!({
+            "actionId": "openui-conflict-action",
+            "actionType": "continue_conversation",
+            "label": "Different label",
+            "prompt": "First prompt body"
+        })),
+    )
+    .await;
+    assert_eq!(conflicting_label.status(), StatusCode::CONFLICT);
+
+    let continuation_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_runs WHERE client_run_key = $1",
+    )
+    .bind("openui:openui-conflict-action")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count conflict continuations");
+    assert_eq!(continuation_count, 1);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn openui_action_rejects_bad_input_without_writing_events() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-openui-validation",
+            "openui-validation-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+    let endpoint = format!("/api/runs/{run_id}/actions/openui");
+
+    let cases = [
+        (
+            "unsupported action type",
+            serde_json::json!({
+                "actionId": "bad-type",
+                "actionType": "open_panel",
+                "label": "Label",
+                "prompt": "Prompt body"
+            }),
+        ),
+        (
+            "unknown field",
+            serde_json::json!({
+                "actionId": "unknown-field",
+                "actionType": "continue_conversation",
+                "label": "Label",
+                "prompt": "Prompt body",
+                "model": "must-not-pass"
+            }),
+        ),
+        (
+            "empty prompt",
+            serde_json::json!({
+                "actionId": "empty-prompt",
+                "actionType": "continue_conversation",
+                "label": "Label",
+                "prompt": "   "
+            }),
+        ),
+        (
+            "empty label",
+            serde_json::json!({
+                "actionId": "empty-label",
+                "actionType": "continue_conversation",
+                "label": "  ",
+                "prompt": "Prompt body"
+            }),
+        ),
+        (
+            "control character in prompt",
+            serde_json::json!({
+                "actionId": "control-char",
+                "actionType": "continue_conversation",
+                "label": "Label",
+                "prompt": "bad\u{0007}prompt"
+            }),
+        ),
+        (
+            "oversized action id",
+            serde_json::json!({
+                "actionId": "a".repeat(257),
+                "actionType": "continue_conversation",
+                "label": "Label",
+                "prompt": "Prompt body"
+            }),
+        ),
+        (
+            "thread id mismatch",
+            serde_json::json!({
+                "actionId": "thread-mismatch",
+                "actionType": "continue_conversation",
+                "label": "Label",
+                "prompt": "Prompt body",
+                "threadId": "thread-belongs-elsewhere"
+            }),
+        ),
+    ];
+    for (name, body) in cases {
+        let response = lifecycle_request(&fixture, "POST", &endpoint, Some(body)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "case `{name}` must be rejected"
+        );
+    }
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1 AND event_source = 'client'",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count rejected action events");
+    assert_eq!(event_count, 0);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn openui_action_cross_matter_and_wrong_actor_returns_not_found() {
+    let fixture = run_plane_fixture().await;
+    let created = lifecycle_request(
+        &fixture,
+        "POST",
+        "/api/runs",
+        Some(lifecycle_body(
+            fixture.matter_a,
+            "thread-openui-owned",
+            "openui-owned-key",
+        )),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let run_id = created["runId"].as_str().expect("run ID").to_string();
+    let body = serde_json::json!({
+        "actionId": "scope-hidden-openui-action",
+        "actionType": "continue_conversation",
+        "label": "Continue",
+        "prompt": "Matter-scoped prompt"
+    });
+
+    let wrong_matter = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!(
+            "/api/runs/{run_id}/actions/openui?matter_id={}",
+            fixture.matter_b
+        ),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(wrong_matter.status(), StatusCode::NOT_FOUND);
+
+    for token in [&fixture.second_human_token, &fixture.second_service_token] {
+        let wrong_actor = lifecycle_request_with_token(
+            &fixture,
+            token,
+            "POST",
+            &format!(
+                "/api/runs/{run_id}/actions/openui?matter_id={}",
+                fixture.matter_a
+            ),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(
+            wrong_actor.status(),
+            StatusCode::NOT_FOUND,
+            "wrong actors must receive a scoped miss"
+        );
+    }
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM agent_run_events
+         WHERE run_id = $1 AND event_source = 'client'",
+    )
+    .bind(Uuid::parse_str(&run_id).expect("run UUID"))
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count refused openui actions");
+    assert_eq!(event_count, 0);
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
+async fn openui_action_on_deerflow_parent_is_audited_but_not_pacgate_claimable() {
+    let fixture = run_plane_fixture().await;
+    let registration = deerflow_engine_registration_body(
+        fixture.matter_a,
+        &format!("deerflow-openui-parent-{}", Uuid::new_v4()),
+    );
+    let created = lifecycle_request(&fixture, "POST", "/api/runs/engine", Some(registration)).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let parent_id =
+        Uuid::parse_str(created["runId"].as_str().expect("run ID")).expect("valid run UUID");
+
+    let response = lifecycle_request(
+        &fixture,
+        "POST",
+        &format!("/api/runs/{parent_id}/actions/openui"),
+        Some(serde_json::json!({
+            "actionId": "openui-deerflow-action",
+            "actionType": "continue_conversation",
+            "label": "Continue in DeerFlow",
+            "prompt": "Continue the legal journey from the last checkpoint."
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = response_json(response).await;
+    let continuation_id = Uuid::parse_str(
+        body["continuationRunId"].as_str().expect("continuation run ID"),
+    )
+    .expect("continuation UUID");
+
+    let (engine, status, lease_owner): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT engine, status::text, lease_owner FROM agent_runs WHERE id = $1",
+    )
+    .bind(continuation_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load deerflow continuation");
+    assert_eq!(engine, "deerflow");
+    assert_eq!(status, "queued");
+    assert_eq!(lease_owner, None);
+
+    // The Pacgate worker must not steal a deer-flow-engine continuation; the
+    // deer-flow adapter owns draining those until it is wired up.
+    let worker = pacgate_api::RunWorker::new(
+        fixture.state.clone(),
+        format!("openui-deerflow-drain-{}", Uuid::new_v4()),
+        std::time::Duration::from_secs(30),
+    );
+    let _ = worker.claim_next().await.expect("claim attempt must not error");
+    let (status, lease_owner): (String, Option<String>) = sqlx::query_as(
+        "SELECT status::text, lease_owner FROM agent_runs WHERE id = $1",
+    )
+    .bind(continuation_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("reload deerflow continuation");
+    assert_eq!(status, "queued");
+    assert_eq!(lease_owner, None);
+
+    let scope = fixture.primary_scope(fixture.matter_a);
+    let events = fixture
+        .store
+        .list_events(parent_id, &scope, 0)
+        .await
+        .expect("list deerflow parent events");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.payload["actionId"] == "openui-deerflow-action"),
+        "openui action must be audited on the deerflow parent run"
+    );
+
+    cleanup_fixture(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
 async fn agui_replay_preserves_json_compatibility_and_only_gates_sse() {
     let _enabled = AguiEnabledGuard::set("0");
     let fixture = run_plane_fixture().await;
