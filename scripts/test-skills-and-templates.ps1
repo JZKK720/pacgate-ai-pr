@@ -322,6 +322,38 @@ else {
             }
         }
     }
+    # K5e: the deliverable-docx skill stops an officecli probe loop from burning
+    # a 2,000-call window on a document that never gets written. The prompt points
+    # the agent at it by name, so a rename, a missing file or a missing pointer
+    # turns the fix into dead prose.
+    $docxSkill = Join-Path $dfSeedDir 'deliverable-docx/SKILL.md'
+    if (-not (Test-Path -LiteralPath $docxSkill)) {
+        Write-Fail 'deliverable-docx/SKILL.md is missing - the prompt points at it and the agent will find nothing'
+        $badSeed++
+    } else {
+        $docx = [System.IO.File]::ReadAllText($docxSkill)
+        foreach ($must in @('officecli batch', 'officecli validate', 'markdown')) {
+            if ($docx -notmatch [regex]::Escape($must)) {
+                Write-Fail "deliverable-docx/SKILL.md does not teach '$must' - the recipe the agent is pointed at is unusable"
+                $badSeed++
+            }
+        }
+        $prompt = Join-Path $repoRoot 'deploy/client-bundle/patches/deer-flow-prompt.py'
+        if (-not (Test-Path -LiteralPath $prompt)) {
+            Write-Fail "deer-flow-prompt.py is missing at $prompt - the prompt half of the deliverable-docx fix is gone and the recipe is unreachable"
+            $badSeed++
+        } else {
+            $promptText = [System.IO.File]::ReadAllText($prompt)
+            if ($promptText -notmatch 'deliverable-docx') {
+                Write-Fail 'deer-flow-prompt.py does not point at the deliverable-docx skill - the recipe is unreachable'
+                $badSeed++
+            } else {
+                Write-Pass 'prompt points at the deliverable-docx skill'
+            }
+        }
+        if ($badSeed -eq 0) { Write-Pass 'deliverable-docx skill ships the measured recipe' }
+    }
+
     if ($badSeed -eq 0) {
         Write-Pass "all $($dfSeeds.Count) deer-flow seed skill(s) are loadable"
     }
