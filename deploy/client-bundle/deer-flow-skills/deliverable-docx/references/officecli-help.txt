@@ -1,0 +1,2237 @@
+
+# officecli help reference - captured from the live deer-flow container
+# officecli version: 1.0.164
+# captured: 2026-12-10 (read-only; officecli help <topic> output verbatim)
+
+================================================================
+officecli help
+================================================================
+Description:
+  officecli: AI-friendly CLI for Office documents (.docx, .xlsx, .pptx)
+  
+  Run 'officecli help' for the schema-driven capability reference (formats, elements, properties).
+  See the Commands section below for the full list of subcommands.
+
+Usage:
+  officecli [command] [options]
+
+Options:
+  --json          Output as JSON (AI-friendly)
+  -?, -h, --help  Show help and usage information
+  --version       Show version information
+
+Commands:
+  open <file>                                Start a resident process to keep the document in memory for faster subsequent commands
+  close <file>                               Flush in-memory changes to disk and stop the resident (releases the file). Use 'save' instead to flush but keep the resident warm. Either is needed before a non-officecli program reads the file; a live resident also auto-flushes shortly after going idle (adaptive 2-10s; see OFFICECLI_RESIDENT_FLUSH: each|auto|<seconds>|off).
+  watch <file>                               Start a live preview server that refreshes when officecli modifies the document (external edits are not detected). Subcommands (mark/unmark/marks/goto) operate on the running preview.
+  unwatch <file>                             Stop the watch preview server for the document
+  view <file> <mode>                         View document in different modes
+  get <file> <path>                          Get a document node by path [default: /]
+  query <file> <selector>                    Query document elements with CSS-like selectors
+  set <file> <path>                          Modify a document node's properties
+  add <file> <parent>                        Add a new element to the document
+  remove <file> <path>                       Remove an element from the document
+  move <file> <path>                         Move an element to a new position or parent
+  swap <file> <path1> <path2>                Swap two elements in the document
+  refresh <file>                             Recalculate derived field values (TOC page numbers, PAGE/NUMPAGES, cross-references). Word + Windows required for .docx.
+  raw <file> <part>                          View raw XML of a document part [default: /document]
+  raw-set <file> <part>                      Modify raw XML in a document part (universal fallback for any OpenXML operation)
+  add-part <file> <parent>                   Create a new document part and return its relationship ID for use with raw-set
+  validate <file>                            Validate document against OpenXML schema
+  save <file>                                Flush in-memory changes to disk, keeping the resident running. Run before a non-officecli program reads the file (officecli's own reads always see edits; a direct disk reader sees the pre-edit file until a flush). A live resident also auto-flushes shortly after going idle (adaptive 2-10s; see OFFICECLI_RESIDENT_FLUSH: each|auto|<seconds>|off). No-op if no resident is active.
+  batch <file>                               Execute multiple commands from a JSON array in a single pass. Standalone, this is one open/save cycle; through a live resident the items apply in memory and the disk write is deferred to save/close/idle-autosave — adaptive 2-10s after going idle, or before the batch returns under OFFICECLI_RESIDENT_FLUSH=each (officecli's own reads still see the changes immediately).
+  
+                                             Each array item is an OBJECT whose "command" is the bare verb (add/set/remove/move/swap/get/query/...); the verb's arguments are SIBLING fields, not a CLI string inside "command". Common fields: "parent" (add target), "path" (set/remove/get target), "selector" (query filter; "path" is accepted as an alias), "type" (element type for add), "props" (a key->value map of --prop values), "to"/"after"/"before" (move), "path2" (swap's second path).
+  
+                                             A query item also takes its own output options as fields: "compact" (true = one line per element, the same format as `query --compact`) and "fields" (extra k=v columns, only with compact). A read item does not read "props" — putting an option there warns and the option is ignored.
+  
+                                             Pass the array via --commands, or as the same JSON on stdin / --input <file>. Example:
+                                             [
+                                               {"command":"add","parent":"/slide[1]","type":"shape","props":{"text":"Hi","x":"1cm","y":"2cm"}},
+                                               {"command":"set","path":"/slide[1]/shape[1]","props":{"bold":"true"}},
+                                               {"command":"remove","path":"/slide[2]/shape[3]"}
+                                             ]
+  
+                                             Text values follow the same rules as --prop on a single command: \n starts a new paragraph, \v is a line break within one. A .docx dump taken before that split encoded line breaks as \n; replay one by putting {"command":"meta","dumpVersion":1} first and its \n are read as line breaks again.
+  
+                                             Clean-slate replay (dump->batch into a fresh target): `create` refuses to overwrite an existing file (exit 1, code file_exists) and refuses one a live resident still holds (exit 1, code file_locked). A script that ignores create's exit code then replays onto the PREVIOUS run's document, so add style / add bookmark items fail with 'already exists'. Reliable idiom: close -> rm -> create -> batch -> close. rm BEFORE create matters: with the on-disk file gone, create auto-closes a resident still pinning that path; the leading close just covers the handle-release window. (`create --force` overwrites an existing file but does NOT release a resident lock — close first when a resident is up.)
+  dump <file> <path>                         Serialize a document subtree into a replayable batch script (round-trip mechanism) [default: /]
+  import <file> <parent-path> <source-file>  Import CSV/TSV data into an Excel sheet
+  create <file>                              Create a blank Office document
+  merge <template> <output>                  Merge template with JSON data, replacing {{key}} placeholders
+  plugins                                    Manage and inspect installed plugins
+  mcp                                        Start the MCP stdio server, or register/unregister officecli with an MCP client. Run 'officecli help mcp' for full usage.
+  skills                                     Install agent skill definitions (Claude Code, Cursor, Copilot, ...). Run 'officecli help skills' for full usage.
+  install                                    One-step setup: install binary + skills + MCP for detected agents. Run 'officecli help install' for full usage.
+  help <format> <verb-or-element> <element>  Show schema-driven capability reference for officecli.
+
+
+Schema Reference (docx/xlsx/pptx):
+  officecli help <format>                         List all elements
+  officecli help <format> <verb>                  Elements supporting the verb
+  officecli help <format> <element>               Full element detail
+  officecli help <format> <verb> <element>        Verb-filtered element detail
+  officecli help <format> <element> --json        Raw schema JSON
+  officecli help all                              Flat dump of every (format,element,property) — pipe to grep
+  officecli help all --json                       Same dump as one envelope-wrapped JSON document
+  officecli help all --jsonl                      Same dump as NDJSON (one JSON object per line)
+
+  Formats: docx, xlsx, pptx
+  Verbs:   add, set, get, query, remove
+  Aliases: word→docx, excel→xlsx, ppt/powerpoint→pptx
+
+Tip: most shells expand [brackets] — quote paths: officecli get doc.docx "/body/p[1]"
+
+Exit codes: 0 = landed · 1 = failed (envelope carries error) · 2 = ran with caveats (warnings[]; read `success` — it may be false when every prop was refused)
+
+================================================================
+officecli help docx
+================================================================
+Elements for docx:
+  abstractNum
+    level
+  body
+  diagram
+  document
+  footer
+  header
+  markdown
+  num
+  numbering
+  paragraph
+    bookmark
+    bookmarkEnd
+    chart
+      chart-axis
+      chart-series
+    comment
+    endnote
+    equation
+    field
+    fieldchar
+    footnote
+    formfield
+    hyperlink
+    instrtext
+    ole
+    pagebreak
+    permStart
+    picture
+    ptab
+    revision
+    run
+    sdt
+    tab
+    toc
+  raw
+  section
+  shape
+  style
+  styles
+  table
+    table-column
+    table-row
+      table-cell
+  textbox
+  watermark
+
+Run 'officecli help docx <element>' for detail.
+
+================================================================
+officecli help docx section
+================================================================
+docx section
+--------------
+Parent: body
+Paths: /section[N]  /body/sectPr[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> / --type section [--prop key=val ...]
+  officecli set <file> /section[N] --prop key=val ...
+  officecli get <file> /section[N]
+  officecli query <file> section
+  officecli remove <file> /section[N]
+
+Properties:
+  type   enum   [add/set/get]   aliases: nextPage, evenPage, oddPage, nextColumn
+    description: section break type. Only applies to mid-document sections at /section[N]; the body-level path / refers to the final section which has no break type, and Set rejects 'type'/'break' there with an actionable error pointing at /section[N].
+    values: nextPage, continuous, evenPage, oddPage, nextColumn
+    example: --prop type=nextPage
+    example: --prop break=newPage
+    readback: one of values (innerText)
+  pageWidth   length   [add/set/get]   aliases: pagewidth, width
+    example: --prop pageWidth=21cm
+    readback: unit-qualified cm (e.g. "21cm")
+  pageHeight   length   [add/set/get]   aliases: pageheight, height
+    example: --prop pageHeight=29.7cm
+    readback: unit-qualified cm (e.g. "29.7cm")
+  orientation   enum   [add/set/get]
+    values: portrait, landscape
+    example: --prop orientation=landscape
+    readback: innerText of PageOrientationValues
+  marginTop   length   [add/set/get]
+    example: --prop marginTop=2.5cm
+    readback: unit-qualified cm
+  marginBottom   length   [add/set/get]
+    example: --prop marginBottom=2.5cm
+    readback: unit-qualified cm
+  marginLeft   length   [add/set/get]
+    example: --prop marginLeft=3cm
+    readback: unit-qualified cm
+  marginRight   length   [add/set/get]
+    example: --prop marginRight=3cm
+    readback: unit-qualified cm
+  marginHeader   length   [add/set/get]
+    description: header-from-top-edge distance (pgMar @header).
+    example: --prop marginHeader=1.5cm
+    readback: unit-qualified cm
+  marginFooter   length   [add/set/get]
+    description: footer-from-bottom-edge distance (pgMar @footer).
+    example: --prop marginFooter=1.75cm
+    readback: unit-qualified cm
+  marginGutter   length   [add/set/get]
+    description: binding gutter width (pgMar @gutter).
+    example: --prop marginGutter=0cm
+    readback: unit-qualified cm
+  columns   int   [add/set/get]   aliases: columns.count
+    description: number of text columns. Add accepts combined form "N" or "N,SPACE" (e.g. "2,1cm"); separate space override via alias "columns.space".
+    example: --prop columns=2
+    example: --prop columns=2,1cm
+    readback: integer column count
+  columnSpace   length   [add/set/get]   aliases: columns.space
+    description: space between columns. Canonical key. Legacy alias 'columns.space' still accepted on Add/Set.
+    example: --prop columnSpace=1cm
+    readback: unit-qualified cm
+  titlePage   bool   [add/set/get]   aliases: titlepage, titlepg
+    description: enable distinct first-page header/footer for the section (writes <w:titlePg/>).
+    example: --prop titlePage=true
+    readback: true when <w:titlePg/> is present
+  pageNumFmt   enum   [add/set/get]   aliases: pagenumfmt, pagenumberformat, pagenumberfmt
+    description: page-number numeric format (writes w:pgNumType/@w:fmt). Common: decimal / lowerRoman / upperRoman / lowerLetter / upperLetter. Locale-specific: hindiNumbers / hindiVowels / arabicAlpha / arabicAbjad / thaiCounting / chineseCounting / japaneseCounting / koreanCounting / ideographDigital. Use 'hindiNumbers' for Indic-Arabic numerals (٠١٢٣) common in Arabic documents.
+    values: decimal, lowerRoman, upperRoman, lowerLetter, upperLetter, hindiNumbers, hindiVowels, hindiConsonants, hindiCounting, arabicAlpha, arabicAbjad, thaiNumbers, thaiLetters, thaiCounting, chineseCounting, chineseCountingThousand, chineseLegalSimplified, japaneseCounting, japaneseLegal, japaneseDigitalTen, koreanCounting, koreanLegal, koreanDigital, ideographDigital, ideographTraditional, ideographZodiac, none
+    example: --prop pageNumFmt=lowerRoman
+    example: --prop pageNumFmt=hindiNumbers
+    readback: innerText of NumberFormatValues
+  direction   enum   [add/set/get]   aliases: dir, bidi
+    description: section reading direction (writes <w:bidi/> on sectPr). Flips page side, header/footer anchors, and gutter for Arabic / Hebrew documents. Apply at section level alongside paragraph-level direction for a fully RTL document.
+    values: ltr, rtl
+    example: --prop direction=rtl
+    readback: rtl (only emitted when sectPr/<w:bidi/> is present)
+  rtlGutter   bool   [add/set/get]   aliases: rtlgutter
+    description: places the binding gutter on the right side (writes <w:rtlGutter/> on sectPr). Used together with direction=rtl for Arabic/Hebrew layouts.
+    example: --prop rtlGutter=true
+    readback: true (only emitted when sectPr/<w:rtlGutter/> is present)
+  pageStart   int   [add/set/get]   aliases: pagestart, pagenumberstart, pagenumstart
+    description: starting page number for the section (writes w:pgNumType/@w:start). Use 'none'/'off' to clear.
+    example: --prop pageStart=1
+    example: --prop pageStart=none
+    readback: integer start value
+  lineNumbers   enum   [add/set/get]   aliases: restartPage, restartSection
+    values: continuous, restartPage, restartSection
+    example: --prop lineNumbers=continuous
+    readback: one of values
+  lineNumberCountBy   int   [add/set/get]   aliases: linenumbercountby
+    description: line numbering interval (every Nth line gets a number). Companion to lineNumbers; only emitted when > 1.
+    example: --prop lineNumbers=continuous --prop lineNumberCountBy=5
+    readback: integer
+  lineNumberDistance   int   [add/set/get]   aliases: linenumberdistance
+    description: gutter spacing in twips between the line-number column and the body text (<w:lnNumType w:distance>). Sibling attribute to lineNumberCountBy/lineNumberStart; surfaced independently so a section that carries only @distance round-trips. Does not by itself imply a restart mode.
+    example: --prop lineNumberCountBy=2 --prop lineNumberDistance=288
+    readback: integer twips
+  headerRef   string   [get]
+    description: path to primary (default) header part. Convenience shortcut equal to headerRef.default when present.
+    readback: OOXML part path
+  headerRef.default   string   [get]
+    description: path to default-type header part.
+    readback: OOXML part path
+  headerRef.first   string   [get]
+    description: path to first-page-only header part.
+    readback: OOXML part path
+  headerRef.even   string   [get]
+    description: path to even-page header part.
+    readback: OOXML part path
+  footerRef   string   [get]
+    description: path to primary (default) footer part. Convenience shortcut equal to footerRef.default when present.
+    readback: OOXML part path
+  footerRef.default   string   [get]
+    description: path to default-type footer part.
+    readback: OOXML part path
+  footerRef.first   string   [get]
+    description: path to first-page-only footer part.
+    readback: OOXML part path
+  footerRef.even   string   [get]
+    description: path to even-page footer part.
+    readback: OOXML part path
+  colSpaces   string   [get]
+    description: per-column space overrides — comma-separated EMU/twips values, one per column. Surfaces when columns carry individual @space attrs.
+    readback: comma-separated integer twips
+  columns.equalWidth   bool   [get]
+    description: sectPr cols @equalWidth flag — true when all columns share the same width.
+    readback: true|false
+  columns.separator   bool   [get]
+    description: sectPr cols @sep flag — vertical separator line drawn between columns.
+    readback: true when set
+  pgBorders   enum   [add/set]
+    description: page-border shorthand. 'box' materialises a single 4pt auto-colour border on all four sides; 'none' strips pgBorders. Get/dump surfaces existing page borders as the per-side pgBorders.<top|left|bottom|right> keys (with full val/sz/color/space) instead, so the shorthand is input-only.
+    values: box, none
+  pgBorders.top   string   [add/set/get]
+    description: top page border, STYLE[;SIZE[;COLOR[;SPACE]]] (SIZE in eighths-of-pt or a unit-qualified length; SPACE in points-from-edge twips). Mirrors the paragraph pbdr.* / table border.* per-side value form.
+    readback: STYLE on the key, SIZE/COLOR/SPACE on .sz/.color/.space sub-keys
+  pgBorders.left   string   [add/set/get]
+    description: left page border, STYLE[;SIZE[;COLOR[;SPACE]]]. See pgBorders.top.
+    readback: STYLE on the key, SIZE/COLOR/SPACE on .sz/.color/.space sub-keys
+  pgBorders.bottom   string   [add/set/get]
+    description: bottom page border, STYLE[;SIZE[;COLOR[;SPACE]]]. See pgBorders.top.
+    readback: STYLE on the key, SIZE/COLOR/SPACE on .sz/.color/.space sub-keys
+  pgBorders.right   string   [add/set/get]
+    description: right page border, STYLE[;SIZE[;COLOR[;SPACE]]]. See pgBorders.top.
+    readback: STYLE on the key, SIZE/COLOR/SPACE on .sz/.color/.space sub-keys
+  pgBorders.offsetFrom   enum   [add/set/get]
+    description: pgBorders @offsetFrom — whether the border is measured from the page edge ('page') or the text margin ('text', the OOXML default). Surfaced on get only when present.
+    values: page, text
+    readback: page|text
+  pgBorders.zOrder   enum   [add/set/get]
+    description: pgBorders @zOrder — whether the page border is drawn IN FRONT of ('front', the OOXML default) or BEHIND ('back') the page text. Surfaced on get only when present.
+    values: front, back
+    readback: front|back
+  pgBorders.display   enum   [add/set/get]
+    description: pgBorders @display — which pages of the section the page border appears on (all pages, first page only, or every page except the first). Surfaced on get only when present.
+    values: allPages, firstPage, notFirstPage
+    readback: allPages|firstPage|notFirstPage
+  paperSrc.first   int   [add/set/get]
+    description: printer paper-source bin for the first page of the section (<w:paperSrc w:first>). Integer printer-tray id (0–65535). Sits after pgMar, before pgBorders in CT_SectPr order.
+    example: --prop paperSrc.first=1
+    readback: integer bin id
+  paperSrc.other   int   [add/set/get]
+    description: printer paper-source bin for the remaining pages of the section (<w:paperSrc w:other>). Integer printer-tray id (0–65535). Companion to paperSrc.first.
+    example: --prop paperSrc.other=4
+    readback: integer bin id
+  formProt   bool   [add/set/get]
+    description: section form-protection flag (<w:formProt>). When true the section's content is locked except for form fields. Bare on/off toggle; accepts none/off/false to clear. Sits after cols, before vAlign in CT_SectPr order.
+    example: --prop formProt=true
+    readback: true when set
+  vAlign   enum   [add/set/get]   aliases: valign
+    description: vertical alignment of page content (<w:vAlign>). 'center' vertically centers the body; 'both' justifies top-to-bottom. Accepts none/off to clear.
+    values: top, center, both, bottom
+    example: --prop vAlign=center
+    readback: top|center|both|bottom
+  textDirection   enum   [add/set/get]   aliases: textdirection
+    description: section page text flow direction (<w:textDirection>), East-Asian vertical layout. tbRl is the common vertical (top-to-bottom, columns right-to-left) page flow. Accepts none/off to clear. Distinct from the cell-level textDirection in tcPr.
+    values: lrTb, tbRl, btLr, lrTbV, tbRlV, tbLrV
+    example: --prop textDirection=tbRl
+    readback: lrTb|tbRl|btLr|lrTbV|tbRlV|tbLrV
+  footnotePr.numFmt   enum   [add/set/get]
+    description: section footnote number format (<w:footnotePr><w:numFmt>). Restarting footnote numbering per page/section requires footnotePr.numRestart.
+    values: decimal, lowerRoman, upperRoman, lowerLetter, upperLetter, chicago
+    example: --prop footnotePr.numFmt=lowerRoman
+    readback: innerText of NumberFormatValues
+  footnotePr.numRestart   enum   [add/set/get]
+    description: section footnote numbering restart (<w:footnotePr><w:numRestart>). 'eachPage' restarts the counter on every page; 'eachSect' on every section.
+    values: continuous, eachSect, eachPage
+    example: --prop footnotePr.numRestart=eachPage
+    readback: continuous|eachSect|eachPage
+  footnotePr.numStart   int   [add/set/get]
+    description: section footnote starting number (<w:footnotePr><w:numStart>).
+    example: --prop footnotePr.numStart=1
+    readback: non-negative integer
+  footnotePr.pos   enum   [add/set/get]
+    description: section footnote placement (<w:footnotePr><w:pos>). pageBottom (default), beneath (beneath text), sectEnd (section end).
+    values: pageBottom, beneath, sectEnd
+    example: --prop footnotePr.pos=pageBottom
+    readback: pageBottom|beneath|sectEnd
+  endnotePr.numFmt   enum   [add/set/get]
+    description: section endnote number format (<w:endnotePr><w:numFmt>).
+    values: decimal, lowerRoman, upperRoman, lowerLetter, upperLetter, chicago
+    example: --prop endnotePr.numFmt=lowerRoman
+    readback: innerText of NumberFormatValues
+  endnotePr.numRestart   enum   [add/set/get]
+    description: section endnote numbering restart (<w:endnotePr><w:numRestart>).
+    values: continuous, eachSect, eachPage
+    example: --prop endnotePr.numRestart=eachSect
+    readback: continuous|eachSect|eachPage
+  endnotePr.numStart   int   [add/set/get]
+    description: section endnote starting number (<w:endnotePr><w:numStart>).
+    example: --prop endnotePr.numStart=1
+    readback: non-negative integer
+  endnotePr.pos   enum   [add/set/get]
+    description: section endnote placement (<w:endnotePr><w:pos>). sectEnd (section end) or docEnd (document end).
+    values: sectEnd, docEnd
+    example: --prop endnotePr.pos=docEnd
+    readback: sectEnd|docEnd
+
+Note: Sections are section-break paragraphs carrying SectionProperties. Canonical length readback is cm (via FormatTwipsToCm). Lenient length input (twips int, or 2cm/0.5in/24pt via ParseTwips).
+
+================================================================
+officecli help docx markdown
+================================================================
+docx markdown
+--------------
+Parent: body
+Paths: /body
+Operations: add
+
+Usage:
+  officecli add <file> / --type markdown [--prop key=val ...]
+
+Properties:
+  markdown   string   [add]   aliases: text, md
+    description: Markdown source text to expand. Canonical key (mirrors diagram's 'mermaid' / equation's 'formula'). Aliases: text, md. MULTILINE INPUT: a literal newline is required between blocks — inside plain double quotes '\n' is the two characters backslash+n (it does NOT become a newline) and the whole thing collapses into one paragraph. Use bash/zsh $'...' ANSI-C quoting (which turns \n into a real newline) or pass a file with src=.
+    example: --prop markdown=$'# Title\n\n- one\n- two'
+    example: --prop text=$'1. First\n2. Second'
+  src   string   [add]   aliases: path
+    description: Path to a .md file to load the Markdown source from (used when no inline markdown/text/md is given). Consistent with picture/diagram 'src' = a file path. Alias: path.
+    example: --prop src=README.md
+
+Note: Expands a Markdown subset into ordinary, editable Word elements (paragraphs, headings, lists, tables, code, blockquotes). ADD-ONLY (like 'diagram'/'equation'): there is no persistent 'markdown' node — the expansion produces native elements you then edit individually (no matching set/get/query/remove); Add returns the path of the first block. Supported subset: ATX headings (# .. ######), blank-line paragraphs, ordered/unordered lists (-/*/+ and 1. / 3. with the first ordinal honored, 2-space nesting, same-line and next-line fenced code as item content), fenced code blocks (```lang), GFM pipe tables (the header row is marked header=true, so it repeats on every page the table spans), blockquotes, thematic breaks, and inline **bold** / *italic* / `code` / ~~strike~~ / [text](url) / ![alt](img) with CommonMark backslash escapes. KNOWN LIMITATIONS: links and images degrade to their visible text only (no hyperlink relationship / no embedded picture — '[t](u)' keeps 't', '![a](u)' becomes '!a'); table cells carry plain text (no inline formatting inside cells); nested blockquotes flatten to a single level; a 'loose' list (blank line between the marker and its fenced content) is not treated as item content. Input mirrors 'diagram': inline via canonical 'markdown' (aliases 'text' / 'md'), or a file via 'src' (alias 'path').
+
+================================================================
+officecli help docx style
+================================================================
+docx style
+--------------
+Parent: styles
+Paths: /styles/StyleId
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> /styles --type style [--prop key=val ...]
+  officecli set <file> /styles/StyleId --prop key=val ...
+  officecli get <file> /styles/StyleId
+  officecli query <file> style
+  officecli remove <file> /styles/StyleId
+
+Properties:
+  id   string   [add/get]   aliases: styleId, styleid
+    description: w:styleId (unique, immutable identity). Aliases fall through to 'name' when 'id' is omitted. Renaming after Add would require rewriting every paragraph/run/basedOn reference in the document; not supported.
+    example: --prop id=MyAccent
+    example: --prop styleId=MyAccent
+    readback: StyleId value
+  name   string   [add/set/get]   aliases: styleName, stylename
+    description: display name. Defaults to 'id' when omitted.
+    example: --prop name="My Accent"
+    example: --prop styleName="My Accent"
+    readback: StyleName.Val
+  type   enum   [add/get]   aliases: character, paragraph
+    values: paragraph, character, table, numbering
+    example: --prop type=paragraph
+    readback: one of values (innerText of StyleValues)
+  basedOn   string   [add/set/get]   aliases: basedon
+    description: parent style id to inherit from. Must be an existing w:styleId (not display name). Inherited properties are overridden by properties defined on this style.
+    example: --prop basedOn=Normal
+    readback: BasedOn.Val
+  basedOn.path   string   [get]
+    description: resolved path to the parent style node (get-only). Shortcut: use basedOn to Set.
+    readback: /styles/{styleId}
+  next   string   [add/set/get]
+    description: next-paragraph style id.
+    example: --prop next=Normal
+    readback: NextParagraphStyle.Val
+  linked   string   [add/set/get]   aliases: link
+    description: linked-style pair: a paragraph style references its companion character style (or vice versa). Word UI: 'Linked (paragraph and character)'. Value is the partner styleId; must exist in styles.xml.
+    example: --prop linked=MyCharStyle
+    readback: LinkedStyle.Val
+  qFormat   bool   [add/set/get]   aliases: qformat
+    description: mark as a 'primary' (quick) style shown in Word's Styles gallery (<w:qFormat/>). The default Normal style carries this; without round-tripping it the gallery designation is lost.
+    example: --prop qFormat=true
+    readback: presence of <w:qFormat/>
+  uiPriority   int   [add/set/get]   aliases: uipriority
+    description: sort order of the style in Word's Styles pane / Recommended list (<w:uiPriority>). Lower sorts first.
+    example: --prop uiPriority=9
+    readback: UIPriority.Val
+  semiHidden   bool   [add/set/get]   aliases: semihidden
+    description: hide the style from the main Styles gallery while keeping it usable (<w:semiHidden/>). Usually paired with unhideWhenUsed.
+    example: --prop semiHidden=true
+    readback: presence of <w:semiHidden/>
+  unhideWhenUsed   bool   [add/set/get]   aliases: unhidewhenused
+    description: reveal a semiHidden style in the gallery once it is first applied in the document (<w:unhideWhenUsed/>).
+    example: --prop unhideWhenUsed=true
+    readback: presence of <w:unhideWhenUsed/>
+  locked   bool   [add/set/get]
+    description: lock the style against use when document formatting protection is active (<w:locked/>).
+    example: --prop locked=true
+    readback: presence of <w:locked/>
+  customStyle   bool   [add/get]   aliases: customstyle
+    description: mark the style as user-authored rather than one of Word's built-ins (<w:customStyle/>). Carried verbatim through dump->batch so a built-in style renamed to a short id (Normal->'a') is NOT mis-flagged as custom on rebuild. Omitted from `add`/`set` falls back to inferring built-in-ness from the styleId.
+    example: --prop customStyle=true
+    readback: CustomStyle.Val (always emitted, true or false)
+  align   enum   [add/set/get]   aliases: alignment
+    values: left, center, right, justify, both, distribute
+    example: --prop align=center
+    readback: one of values
+  spaceBefore   length   [add/set/get]   aliases: spacebefore
+    example: --prop spaceBefore=12pt
+    readback: unit-qualified
+  spaceAfter   length   [add/set/get]   aliases: spaceafter
+    example: --prop spaceAfter=6pt
+    readback: unit-qualified
+  spaceBeforeAuto   boolean   [add/set/get]   aliases: beforeAutospacing
+    description: w:spacing @beforeAutospacing — Word's 'automatic spacing between paragraphs of the same style' toggle for the space BEFORE paragraphs using this style (e.g. the built-in 'Normal (Web)' style). Surfaced on get only when present.
+    example: --prop spaceBeforeAuto=true
+    readback: true|false
+  spaceAfterAuto   boolean   [add/set/get]   aliases: afterAutospacing
+    description: w:spacing @afterAutospacing — automatic spacing toggle for the space AFTER paragraphs using this style. See spaceBeforeAuto.
+    example: --prop spaceAfterAuto=true
+    readback: true|false
+  font   string   [add/set/get]
+    example: --prop font="Calibri"
+    readback: font name
+  font.ea   string   [add/set/get]   aliases: font.eastAsia, font.eastasia, font.eastasian
+    description: East-Asian font slot (rFonts/eastAsia) for the style — Chinese / Japanese / Korean typefaces.
+    example: --prop font.ea="メイリオ"
+  font.cs   string   [add/set/get]
+    description: Complex-script font slot (rFonts/cs) for the style — Arabic / Hebrew / Thai typefaces.
+    example: --prop font.cs="Arabic Typesetting"
+  font.asciiTheme   string   [add/set/get]
+    description: Theme font binding for the style's ascii slot (rFonts/asciiTheme). Values: minorHAnsi, majorHAnsi, minorEastAsia, majorEastAsia, minorBidi, majorBidi.
+    example: --prop font.asciiTheme=majorHAnsi
+  font.hAnsiTheme   string   [add/set/get]
+    description: Theme font binding for the style's hAnsi slot (rFonts/hAnsiTheme).
+    example: --prop font.hAnsiTheme=majorHAnsi
+  font.eaTheme   string   [add/set/get]   aliases: font.eastAsiaTheme
+    description: Theme font binding for the style's East-Asia slot (rFonts/eastAsiaTheme). Values: minorEastAsia, majorEastAsia.
+    example: --prop font.eaTheme=majorEastAsia
+  font.csTheme   string   [add/set/get]
+    description: Theme font binding for the style's complex-script slot (rFonts/cstheme). Values: minorBidi, majorBidi.
+    example: --prop font.csTheme=majorBidi
+  size   font-size   [add/set/get]
+    description: font size. Accepts bare number or pt-suffixed.
+    example: --prop size=14
+    readback: unit-qualified pt
+  bold   bool   [add/set/get]
+    example: --prop bold=true
+    readback: true/false
+  italic   bool   [add/set/get]
+    example: --prop italic=true
+    readback: true/false
+  color   color   [add/set/get]
+    description: font color. Accepts #RRGGBB, RRGGBB, named colors (red, blue…), rgb(r,g,b), or 3-char shorthand (F00).
+    example: --prop color=#FF0000
+    readback: #-prefixed uppercase hex
+  underline   string   [add/set/get]
+    description: underline style (true/false, single, double, thick, dotted, dash, wavy, none, ...). Applied to the style's rPr.
+    example: --prop underline=single
+    example: --prop underline=double
+    readback: underline style or true/false
+  strike   bool   [add/set/get]   aliases: strikethrough
+    description: single-line strikethrough on the style's rPr.
+    example: --prop strike=true
+    readback: true/false
+  dstrike   bool   [add/set/get]   aliases: doublestrike
+    description: double-line strikethrough on the style's rPr.
+    example: --prop dstrike=true
+    readback: true/false
+  highlight   string   [add/set/get]
+    description: highlight color (yellow, green, cyan, magenta, blue, red, darkBlue, darkCyan, darkGreen, darkMagenta, darkRed, darkYellow, darkGray, lightGray, black, white, none).
+    example: --prop highlight=yellow
+    readback: highlight color name
+  caps   bool   [add/set/get]
+    description: all-caps display on the style's rPr.
+    example: --prop caps=true
+    readback: true/false
+  smallCaps   bool   [add/set/get]   aliases: smallcaps
+    description: small-caps display on the style's rPr.
+    example: --prop smallCaps=true
+    readback: true/false
+  vanish   bool   [add/set/get]   aliases: hidden
+    description: hidden text on the style's rPr.
+    example: --prop vanish=true
+    readback: true/false
+  rtl   bool   [add/set/get]
+    description: right-to-left run layout on the style's rPr.
+    example: --prop rtl=true
+    readback: true/false
+  vertAlign   enum   [add/set/get]   aliases: vertalign, verticalAlign
+    description: vertical text alignment (superscript/subscript) on the style's rPr.
+    values: superscript, subscript, baseline
+    example: --prop vertAlign=superscript
+    readback: one of values
+  charSpacing   length   [add/set/get]   aliases: charspacing, letterSpacing, letterspacing
+    description: character spacing (letter-spacing) on the style's rPr.
+    example: --prop charSpacing=2pt
+    readback: unit-qualified pt
+  shading   color   [add/set/get]   aliases: shd
+    description: background shading fill color on the style's rPr (or pPr for paragraph styles).
+    example: --prop shading=#FFFF00
+    readback: #-prefixed uppercase hex
+  lineSpacing   string   [add/set/get]   aliases: linespacing
+    description: line spacing — multiplier (1.5x, 150%) or fixed (18pt). Applied to the style's pPr.
+    example: --prop lineSpacing=1.5x
+    example: --prop lineSpacing=18pt
+    readback: "<N>x" or "<N>pt"
+  lineRule   enum   [add/set/get]   aliases: linerule
+    description: line spacing rule paired with lineSpacing. 'auto' = multiplier, 'exact' = exact fixed height, 'atLeast' = minimum height (lines may grow to fit tall content). Applied to the style's pPr.
+    values: auto, exact, atLeast
+    example: --prop lineSpacing=14pt --prop lineRule=atLeast
+    readback: auto | exact | atLeast
+  contextualSpacing   bool   [add/set/get]   aliases: contextualspacing
+    description: suppress spacing between paragraphs of the same style.
+    example: --prop contextualSpacing=true
+    readback: true/false
+  outlineLvl   int   [add/set/get]   aliases: outlinelvl, outlineLevel, outlinelevel
+    description: outline level (0-9, 0=Heading 1). Drives TOC and Navigator. Applied to the style's pPr.
+    example: --prop outlineLvl=0
+    readback: integer 0-9
+  kinsoku   bool   [add/set/get]
+    description: kinsoku (CJK line-break rules) toggle. Applied to the style's pPr.
+    example: --prop kinsoku=true
+    readback: true/false
+  snapToGrid   bool   [add/set]   aliases: snaptogrid
+    description: snap to document grid for CJK layout. Applied to the style's pPr. Add/Set only — Get does not surface this back today.
+    example: --prop snapToGrid=false
+    readback: n/a
+  wordWrap   bool   [add/set]   aliases: wordwrap
+    description: allow word-break for non-CJK text inside CJK lines. Applied to the style's pPr. Add/Set only — Get does not surface this back today.
+    example: --prop wordWrap=true
+    readback: n/a
+  autoSpaceDE   bool   [add/set/get]   aliases: autospacede
+    description: auto spacing between East-Asian and Latin text. Applied to the style's pPr.
+    example: --prop autoSpaceDE=true
+    readback: true/false
+  autoSpaceDN   bool   [add/set/get]   aliases: autospacedn
+    description: auto spacing between East-Asian text and numbers. Applied to the style's pPr.
+    example: --prop autoSpaceDN=true
+    readback: true/false
+  bidi   bool   [add/set/get]
+    description: right-to-left paragraph direction. Applied to the style's pPr.
+    example: --prop bidi=true
+    readback: true/false
+  direction   enum   [add/set/get]   aliases: dir
+    description: Paragraph reading direction (Arabic / Hebrew). 'rtl' writes <w:bidi/> on the style pPr; equivalent to bidi=true in canonical form.
+    values: rtl, ltr
+    example: --prop direction=rtl
+    readback: rtl | ltr
+  overflowPunct   bool   [add/set/get]   aliases: overflowpunct
+    description: allow punctuation to hang outside the text margin (CJK). Applied to the style's pPr.
+    example: --prop overflowPunct=true
+    readback: true/false
+  topLinePunct   bool   [add/set]   aliases: toplinepunct
+    description: compress punctuation at the start of a line (CJK). Applied to the style's pPr. Add/Set only — Get does not surface this back today.
+    example: --prop topLinePunct=true
+    readback: n/a
+  suppressAutoHyphens   bool   [add/set]   aliases: suppressautohyphens
+    description: disable automatic hyphenation in this style. Add/Set only — Get does not surface this back today.
+    example: --prop suppressAutoHyphens=true
+    readback: n/a
+  suppressLineNumbers   bool   [add/set]   aliases: suppresslinenumbers
+    description: exclude this paragraph style from line numbering. Add/Set only — Get does not surface this back today.
+    example: --prop suppressLineNumbers=true
+    readback: n/a
+  keepNext   bool   [add/set/get]   aliases: keepnext
+    description: keep this paragraph on the same page as the next.
+    example: --prop keepNext=true
+    readback: true/false
+  keepLines   bool   [add/set/get]   aliases: keeplines
+    description: keep all lines of this paragraph together on one page.
+    example: --prop keepLines=true
+    readback: true/false
+  pageBreakBefore   bool   [add/set/get]   aliases: pagebreakbefore
+    description: force a page break before each paragraph using this style.
+    example: --prop pageBreakBefore=true
+    readback: true/false
+  widowControl   bool   [add/set/get]   aliases: widowcontrol
+    description: prevent widows and orphans (single isolated lines).
+    example: --prop widowControl=true
+    readback: true/false
+  pbdr   string   [set]   aliases: border
+    description: paragraph border. Sub-keys: pbdr.top / pbdr.bottom / pbdr.left / pbdr.right / pbdr.between / pbdr.bar / pbdr.all. Value form: 'STYLE[;SIZE[;COLOR[;SPACE]]]' (e.g. 'single;6;#FF0000'); quote it, the shell treats ';' as a separator. Set-only — Get does not surface paragraph borders on the style today.
+    example: --prop "pbdr.bottom=single;6;#FF0000"
+    example: --prop "pbdr.all=single;4;auto"
+    readback: n/a
+  numId   int   [add/set/get]   aliases: numid
+    description: numbering instance ID this style references. Paragraphs using --prop style=<id> inherit numbering through ResolveNumPrFromStyle without their own numPr — the canonical multi-level outline pattern (Heading1..9). Requires the numId to already exist in /numbering.
+    example: --prop numId=3
+    readback: integer numId on style/pPr/numPr
+  ilvl   int   [add/set/get]   aliases: numLevel, numlevel
+    description: list level (0-8) for the style-borne numPr.
+    example: --prop ilvl=0
+    readback: integer 0-8
+  effective.alignment   string   [get]
+    description: resolved paragraph alignment after walking basedOn → linked → docDefaults.
+    readback: alignment token (left|center|right|both|distribute)
+  effective.alignment.src   string   [get]
+    description: source pointer for effective.alignment (style id chain).
+    readback: style id or `docDefaults`
+  effective.direction   string   [get]
+    description: resolved paragraph reading direction (rtl|ltr).
+    readback: `rtl` | `ltr`
+  effective.direction.src   string   [get]
+    description: source pointer for effective.direction.
+    readback: style id or `docDefaults`
+  effective.highlight   string   [get]
+    description: resolved highlight color name (yellow|green|cyan|...) inherited from the style chain.
+    readback: highlight token
+  effective.lineSpacing   string   [get]
+    description: resolved line spacing (`<N>x` or `<N>pt`).
+    readback: unit-qualified spacing
+  effective.lineSpacing.src   string   [get]
+    description: source pointer for effective.lineSpacing.
+    readback: style id or `docDefaults`
+  effective.spaceBefore   string   [get]
+    description: resolved space-before (unit-qualified).
+    readback: unit-qualified length
+  effective.spaceBefore.src   string   [get]
+    description: source pointer for effective.spaceBefore.
+    readback: style id or `docDefaults`
+  effective.spaceAfter   string   [get]
+    description: resolved space-after (unit-qualified).
+    readback: unit-qualified length
+  effective.spaceAfter.src   string   [get]
+    description: source pointer for effective.spaceAfter.
+    readback: style id or `docDefaults`
+  effective.strike   bool   [get]
+    description: true when strike-through is inherited from the style chain.
+    readback: true|false
+
+Note: Style type defaults to paragraph. 'id' must be unique in styles.xml; duplicate id rejected if explicit, else auto-suffixed. Built-in ids (Normal, Heading1..9, Title, Subtitle, Quote, IntenseQuote, ListParagraph, NoSpacing, TOCHeading) bypass the customStyle=true flag. Path forms /style[@name=NAME] and /style[N] are NOT supported — only /styles/StyleId resolves; navigation does not handle a bare 'style' top-level segment.
+
+================================================================
+officecli help docx header
+================================================================
+docx header
+--------------
+Parent: /
+Paths: /header[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> / --type header [--prop key=val ...]
+  officecli set <file> /header[N] --prop key=val ...
+  officecli get <file> /header[N]
+  officecli query <file> header
+  officecli remove <file> /header[N]
+
+Properties:
+  type   enum   [add/set/get]   aliases: kind, ref
+    description: header scope.
+    values: default, first, even
+    example: --prop type=default
+    readback: innerText of HeaderFooterValues
+  text   string   [add/set/get]
+    description: header text (single run).
+    example: --prop text="My Header"
+    readback: concatenated Text.Descendants
+  align   enum   [add/set/get]   aliases: alignment
+    values: left, center, right, justify, both, distribute
+    example: --prop align=center
+    readback: first-paragraph Justification.Val.InnerText
+  direction   enum   [add/set]   aliases: dir, bidi
+    description: Reading direction. 'rtl' writes <w:bidi/> on the header paragraph, <w:rtl/> on the paragraph mark, and <w:rtl/> on every run (text + field runs alike) so Arabic / Hebrew character order reverses end-to-end. 'ltr' clears all three.
+    values: rtl, ltr
+    example: --prop direction=rtl
+  font   string   [add/set/get]
+    example: --prop font="Arial"
+    readback: Ascii or HighAnsi font name
+  size   font-size   [add/set/get]
+    description: font size. Accepts bare number or pt-suffixed.
+    example: --prop size=12
+    readback: unit-qualified pt (e.g. "12pt")
+  bold   bool   [add/set/get]
+    example: --prop bold=true
+    readback: true when bold, key absent otherwise
+  italic   bool   [add/set/get]
+    example: --prop italic=true
+    readback: true when italic, key absent otherwise
+  color   color   [add/set/get]
+    description: font color. Accepts #RRGGBB, RRGGBB, named colors (red, blue…), rgb(r,g,b), or 3-char shorthand (F00).
+    example: --prop color=#FF0000
+    readback: #-prefixed uppercase hex
+  field   enum   [add]
+    description: complex field to insert (page/numpages/date/author/title/time/filename, or an arbitrary field name).
+    values: page, pagenum, pagenumber, numpages, date, author, title, time, filename
+    example: --prop field=page
+    readback: not surfaced as a distinct key
+
+Note: Headers are stored in HeaderParts and referenced by the last sectPr. Duplicate type rejected at Add. 'first' type auto-enables TitlePage. Field insertion uses complex fldChar (begin/instr/separate/result/end). A single Add supports at most one text + one field pair; composite headers like 'Page X of Y' must be built in steps by adding additional runs/fields to the header's paragraph (/header[N]/p[1]) after creation — see examples.
+
+Examples:
+  Simple page-number header: officecli add file.docx / --type header --prop field=page --prop align=right
+  'Page X of Y' — build in steps after creating the header:
+    1) officecli add file.docx / --type header --prop text="Page " --prop align=right
+    2) officecli add file.docx "/header[1]/p[1]" --type field --prop fieldType=page
+    3) officecli add file.docx "/header[1]/p[1]" --type run --prop text=" of "
+    4) officecli add file.docx "/header[1]/p[1]" --type field --prop fieldType=numpages
+
+================================================================
+officecli help docx footer
+================================================================
+docx footer
+--------------
+Parent: /
+Paths: /footer[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> / --type footer [--prop key=val ...]
+  officecli set <file> /footer[N] --prop key=val ...
+  officecli get <file> /footer[N]
+  officecli query <file> footer
+  officecli remove <file> /footer[N]
+
+Properties:
+  type   enum   [add/set/get]   aliases: kind, ref
+    values: default, first, even
+    example: --prop type=default
+    readback: innerText of HeaderFooterValues
+  text   string   [add/set/get]
+    example: --prop text="My Footer"
+    readback: concatenated Text.Descendants
+  align   enum   [add/set/get]   aliases: alignment
+    values: left, center, right, justify, both, distribute
+    example: --prop align=center
+    readback: first-paragraph Justification.Val.InnerText
+  direction   enum   [add/set]   aliases: dir, bidi
+    description: Reading direction. 'rtl' writes <w:bidi/> on the footer paragraph, <w:rtl/> on the paragraph mark, and <w:rtl/> on every run (text + field runs alike) so Arabic / Hebrew character order reverses end-to-end. 'ltr' clears all three.
+    values: rtl, ltr
+    example: --prop direction=rtl
+  font   string   [add/set/get]
+    example: --prop font="Arial"
+    readback: Ascii or HighAnsi font name
+  size   font-size   [add/set/get]
+    description: font size. Accepts bare number or pt-suffixed.
+    example: --prop size=12
+    readback: unit-qualified pt
+  bold   bool   [add/set/get]
+    example: --prop bold=true
+    readback: true when bold, key absent otherwise
+  italic   bool   [add/set/get]
+    example: --prop italic=true
+    readback: true when italic, key absent otherwise
+  color   color   [add/set/get]
+    description: font color. Accepts #RRGGBB, RRGGBB, named colors (red, blue…), rgb(r,g,b), or 3-char shorthand (F00).
+    example: --prop color=#FF0000
+    readback: #-prefixed uppercase hex
+  field   enum   [add]
+    values: page, pagenum, pagenumber, numpages, date, author, title, time, filename
+    example: --prop field=page
+    readback: not surfaced as a distinct key
+
+Note: Mirror of header.json — same surface, stored in FooterParts. Duplicate type per section rejected at Add. A single Add supports at most one text + one field pair. For composite footers like 'Page X of Y' (two fields + literal text), create the footer first, then Add additional runs/fields to its paragraph (/footer[N]/p[1]) one by one — see examples.
+
+Examples:
+  Simple page-number footer: officecli add file.docx / --type footer --prop field=page --prop align=center
+  'Page X of Y' — must be built in steps after creating the footer:
+    1) officecli add file.docx / --type footer --prop text="Page " --prop align=center
+    2) officecli add file.docx "/footer[1]/p[1]" --type field --prop fieldType=page
+    3) officecli add file.docx "/footer[1]/p[1]" --type run --prop text=" of "
+    4) officecli add file.docx "/footer[1]/p[1]" --type field --prop fieldType=numpages
+
+================================================================
+officecli help docx diagram
+================================================================
+docx diagram
+--------------
+Parent: body
+Paths: /body
+Operations: add
+
+Usage:
+  officecli add <file> / --type diagram [--prop key=val ...]
+
+Properties:
+  mermaid   string   [add]   aliases: text, dsl
+    description: Mermaid diagram source. Canonical (mirrors equation's 'formula'). Aliases: text, dsl. The first line's header (flowchart TD / sequenceDiagram / ...) selects the diagram kind.
+    example: --prop mermaid="flowchart TD; A[Start] --> B{OK?} --> C[Done]"
+    example: --prop text="sequenceDiagram; A->>B: hi; B-->>A: ok"
+  src   string   [add]   aliases: path
+    description: Path to a .mmd file to load the mermaid source from (used when no inline mermaid/text/dsl is given). Consistent with picture 'src' = a file path. Alias: path.
+    example: --prop src=diagram.mmd
+  width   length   [add]
+    description: Width of the box the diagram is scaled to fit (cm/in/pt/EMU). Aspect ratio is preserved. May enlarge past the text width. Default: the section text-area width (shrink-only). Mirrors picture/chart 'width'.
+    example: --prop width=12cm
+  height   length   [add]
+    description: Height of the box the diagram is scaled to fit (cm/in/pt/EMU). Aspect ratio is preserved. Default: unbounded (width governs).
+    example: --prop height=8cm
+  render   string   [add]
+    description: How to render. auto (default): use real mermaid.js via a headless browser (Chrome/Chromium/Edge) when available — covers EVERY mermaid type (gantt/pie/class/state/er/…) at full fidelity, embedded as a PNG with the mermaid source stamped into alt-text (regenerable); falls back to the native synthesizer when no browser is present. native: always the built-in editable-shape synthesizer (no browser; supported subset only; fully editable in Word). image: force the browser path (errors if no browser). mermaid.js is fetched once to a local cache (mirror d.officecli.ai, CDN fallback).
+    example: --prop render=native
+    example: --prop render=image
+  poster   boolean   [add]
+    description: Controls page growth for a long diagram. UNSET (default) = ADAPTIVE: the diagram fits the current page, but if fitting would shrink it below readability it auto-grows the section's page to the diagram's natural size instead (clamped to Word's 22in/55.88cm max; split a very long chart past that). true = always grow the page. false = always fit the current page even if the result is tiny. Ignored when an explicit width/height is given.
+    example: --prop poster=true
+    example: --prop poster=false
+  theme   string   [add]
+    description: mermaid color theme (image render only): default (light), dark, neutral, forest, base. Baked into the source as frontmatter, so it round-trips in alt-text and a regenerate reproduces it. Ignored by render=native. Uses the ESM mermaid build, loaded from the CDN (a styled diagram currently needs network on render; plain diagrams stay offline-cached).
+    example: --prop theme=dark
+    example: --prop theme=forest
+  layout   string   [add]
+    description: flowchart layout engine (image render only): dagre (default, curved edges) or elk (Eclipse Layout Kernel — orthogonal edge routing, tighter layered placement). elk loads the @mermaid-js/layout-elk ESM package from the CDN. Ignored by render=native.
+    example: --prop layout=elk
+  look   string   [add]
+    description: visual style (image render only): classic (default) or handDrawn (sketchy rough.js strokes). Baked into the source frontmatter; round-trips in alt-text. Ignored by render=native.
+    example: --prop look=handDrawn
+  background   string   [add]
+    description: render background: transparent (default), a #hex, or a CSS color word. Applied at render time (mmdc -b / page background); does not round-trip in alt-text. Values with whitespace/quotes fall back to transparent.
+    example: --prop background=white
+    example: --prop background=#1e1e1e
+
+Note: Renders a mermaid diagram into native, editable drawing shapes + connectors in the body. Aliases: flowchart. ADD-ONLY synthesizer (like 'equation'): there is no persistent 'diagram' node, but the whole diagram is wrapped in ONE group (wpg:wgp) and Add returns its path (/body/group[N]), so it stays adjustable as a unit. get /body/group[N] reads the group back (type=group with x/y/width/height); set /body/group[N] --prop width=… --prop height=… resizes the whole diagram — child font sizes re-bake with the resize so text stays proportional; a lone width/height changes only that axis; add keepAspect=true to scale the other proportionally, or give BOTH for an exact box. set /body/group[N] --prop x=… --prop y=… moves the whole diagram (rewrites the floating anchor offset; a single axis leaves the other in place). remove /body/group[N] deletes it (the group and every child, no husk). Non-positive sizes are rejected. A human can instead drag the single group object in Word (note: an interactive drag scales the geometry but Word does not re-bake the absolute font size — use the CLI set for text to scale too). Individual node text is still reachable at /body/textbox[K]. (docx has no drawing 'query' — address the group by index.) The mermaid header selects the layout engine; supported: flowchart / graph, sequenceDiagram. Other mermaid types (gantt, pie, classDiagram, stateDiagram, erDiagram, ...) are rejected with a clear message until implemented. SIZING: docx has no slide to resize (no pptx-style poster) — the diagram always scales into the available space. Give width/height for an explicit box (may enlarge, aspect ratio preserved, like picture/chart); with neither it fits the section's text-area width and is never enlarged. Placed as floating shapes anchored to the page margin. The parse + layout engine is shared with the pptx 'diagram' emitter; only the docx drawing output differs.
+
+================================================================
+officecli help docx toc
+================================================================
+docx toc
+--------------
+Parent: body|paragraph
+Paths: /toc  /tableofcontents
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> / --type toc [--prop key=val ...]
+  officecli set <file> /toc --prop key=val ...
+  officecli get <file> /toc
+  officecli query <file> toc
+  officecli remove <file> /toc
+
+Properties:
+  levels   string   [add/set/get]
+    description: heading range (e.g. '1-3').
+    example: --prop levels=1-3
+    readback: levels string
+  title   string   [add/set/get]
+    description: optional caption above the TOC.
+    example: --prop title="Contents"
+    readback: caption text
+  hyperlinks   bool   [add/set/get]
+    description: generate clickable links.
+    example: --prop hyperlinks=true
+    readback: true/false
+  pageNumbers   bool   [add/set/get]   aliases: pagenumbers
+    description: include page numbers in TOC entries (Add/Set use lowercase alias 'pagenumbers').
+    example: --prop pageNumbers=false
+    readback: true if TOC includes page numbers
+
+Note: Aliases: tableofcontents. Inserts a TOC field (complex fldChar). Word rebuilds the rendered entries on open unless 'pre-render' is used.
+
+================================================================
+officecli help docx picture
+================================================================
+docx picture
+--------------
+Parent: paragraph
+Paths: /body/p[@paraId=X]/r[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> /body/p[@paraId=X] --type picture [--prop key=val ...]
+  officecli set <file> /body/p[@paraId=X]/r[N] --prop key=val ...
+  officecli get <file> /body/p[@paraId=X]/r[N]
+  officecli query <file> picture
+  officecli remove <file> /body/p[@paraId=X]/r[N]
+
+Properties:
+  decorative   bool   [add/set/get]
+    description: Mark the picture as decorative for accessibility. Stored as an adec:decorative extension under <wp:docPr> (uri {C183D7F6-DF14-4A22-8298-3B9A5F5C6C3B}). Screen readers skip decorative images; Word treats their alt text as absent.
+    example: --prop decorative=true
+    readback: true (only when the decorative ext is present)
+  crop   string   [add/set/get]
+    description: Crop rectangle in percent (0-100), 1 or 4 comma-separated values (left,top,right,bottom). Stored as <a:srcRect> inside <a:blipFill> (1000ths-of-a-percent). Get emits the canonical 4-value form (e.g. 12,6,18,9); the per-side keys (cropLeft/cropTop/cropRight/cropBottom) are accepted on add/set only.
+    example: --prop crop=10
+    example: --prop crop=12,6,18,9
+    readback: left,top,right,bottom percent
+  cropLeft   string   [add/set]   aliases: cropleft
+    description: Crop from the left edge as percent (0-100). Set/add only — Get folds all sides into the canonical crop key.
+    example: --prop cropLeft=10
+  cropTop   string   [add/set]   aliases: croptop
+    description: Crop from the top edge as percent (0-100). Set/add only — Get folds all sides into the canonical crop key.
+    example: --prop cropTop=10
+  cropRight   string   [add/set]   aliases: cropright
+    description: Crop from the right edge as percent (0-100). Set/add only — Get folds all sides into the canonical crop key.
+    example: --prop cropRight=10
+  cropBottom   string   [add/set]   aliases: cropbottom
+    description: Crop from the bottom edge as percent (0-100). Set/add only — Get folds all sides into the canonical crop key.
+    example: --prop cropBottom=10
+  anchor   bool   [add/get]
+    description: true to create a floating (anchored) picture instead of inline. Required to enable wrap/hPosition/vPosition/hRelative/vRelative/behindText.
+    example: --prop anchor=true --prop wrap=square
+    readback: true on floating pictures
+  wrap   string   [add/set/get]
+    description: text wrapping mode for floating picture (none, square, tight, topandbottom, through). For 'behind text', use wrap=none + behindText=true.
+    example: --prop wrap=square
+    readback: wrap token
+  behindText   bool   [add/set/get]
+    description: true when the picture floats behind text (anchor @behindDoc=1).
+    readback: true on behind-text floats
+  relativeHeight   integer   [add/get]
+    description: z-order (stacking) of an anchored/floating picture (anchor @relativeHeight). Higher = nearer the front. Distinct per overlapping float; round-trips the raw OOXML value.
+    example: --prop anchor=true --prop relativeHeight=251664384
+    readback: raw uint z-order on floating pictures (e.g. `251664384`)
+  effectExtent   string   [add]
+    description: drawing visual overflow/effect margin (wp:effectExtent) as 4 comma-separated EMU ints: left,top,right,bottom. Word's inline-picture layout height depends on this even when wp:extent is identical, so the dump→batch round-trip restores it byte-for-byte. Round-trip prop — emitted by `dump --format batch`, not by `get`; absent value defaults to 0,0,0,0 (the interactive Add default).
+    example: --prop effectExtent=0,0,9525,9525
+  hPosition   length   [add/set/get]
+    description: absolute horizontal anchor position (positionH/posOffset). Always pass a unit (cm/in/pt) — a bare number is interpreted as raw EMU (914400 per inch), so hPosition=3 is a 3-EMU offset.
+    example: --prop hPosition=3cm
+    readback: length in cm (e.g. `5.0cm`)
+  vPosition   length   [add/set/get]
+    description: absolute vertical anchor position (positionV/posOffset). Always pass a unit (cm/in/pt) — a bare number is interpreted as raw EMU (914400 per inch), so vPosition=4 is a 4-EMU offset.
+    example: --prop vPosition=4cm
+    readback: length in cm (e.g. `4.0cm`)
+  hRelative   string   [add/set/get]
+    description: horizontal anchor reference frame (e.g. page, margin, column, character).
+    readback: OOXML positionH @relativeFrom token
+  vRelative   string   [add/set/get]
+    description: vertical anchor reference frame (e.g. page, margin, paragraph, line).
+    readback: OOXML positionV @relativeFrom token
+  hAlign   string   [add/get]
+    description: relative horizontal alignment keyword for a floating picture (left, center, right, inside, outside) via positionH/align. Overrides hPosition when set.
+    example: --prop anchor=true --prop hAlign=right --prop hRelative=margin
+    readback: OOXML positionH/align keyword
+  vAlign   string   [add/get]
+    description: relative vertical alignment keyword for a floating picture (top, bottom, center, inside, outside) via positionV/align. Overrides vPosition when set.
+    example: --prop anchor=true --prop vAlign=top --prop vRelative=margin
+    readback: OOXML positionV/align keyword
+  link   string   [add/get]
+    description: click-hyperlink target for the image, making it clickable (<a:hlinkClick> on pic:cNvPr). An absolute URL or relative target round-trips as a TargetMode=External relationship; a '#anchor' or bare bookmark name round-trips as an internal anchor.
+    example: --prop src=logo.png --prop link=https://example.com
+    readback: resolved external URL, or internal anchor name
+  width   length   [add/set/get]   aliases: w
+    description: width (extent.Cx). Always pass a unit (cm/in/pt) — a bare number is interpreted as raw EMU (914400 per inch), so width=5 renders an effectively invisible 5-EMU image.
+    example: --prop width=5cm
+    example: --prop width=3in
+    example: --prop w=120pt
+    readback: length string
+  height   length   [add/set/get]   aliases: h
+    description: height (extent.Cy). Always pass a unit (cm/in/pt) — a bare number is interpreted as raw EMU (914400 per inch), so height=5 renders an effectively invisible 5-EMU image.
+    example: --prop height=4cm
+    example: --prop height=2in
+    example: --prop h=90pt
+    readback: length string
+  fallback   string   [add]
+    description: optional PNG fallback for SVG sources. When omitted, a 1x1 transparent PNG is generated.
+    example: --prop fallback=/path/to/fallback.png
+    readback: n/a (SVG-only)
+  id   number   [get]
+    description: OOXML shape id; source of the @id in the stable path /picture[@id=ID].
+    readback: integer shape id
+  alt   string   [add/set/get]   aliases: altText, alttext, description
+    description: alternative text (DocProperties.Description). When omitted, no description is written (intentional: an auto-filled filename is worse than none for screen readers). Aliases: alttext, description.
+    example: --prop alt="Logo"
+    example: --prop alt="Company logo"
+    readback: string
+  contentType   string   [get]
+    description: OOXML content-type of the embedded image part (e.g. `image/png`, `image/jpeg`). Read from the package part referenced by the BlipFill embed relationship.
+    readback: MIME-style content-type string from the image part
+  fileSize   number   [get]
+    description: embedded image file size in bytes (length of the image part stream).
+    readback: byte length of the embedded image part
+  relId   string   [get]
+    description: relationship id of the embedded image part (rId-style token). Required input for `get --save <path>` binary extraction.
+    readback: relationship id token
+  src   string   [add/set]   aliases: path
+    description: image source (file path, URL, data-URI); accepted on add/set only. Get does NOT surface this key; the embedded relationship id is exposed under a separate Format["relId"] key.
+    example: --prop src=/path/to/image.png
+    readback: add/set-only input; not echoed by Get. Use Format["relId"] to inspect the embedded image relationship.
+
+Note: Aliases: image, img. 'src' is required (alias 'path'). Image source resolved via ImageSource — accepts file path, URL, data-URI, or raw bytes. SVGs auto-generate a PNG fallback.
+
+================================================================
+officecli help docx paragraph
+================================================================
+docx paragraph
+--------------
+Paths: /body/p[@paraId=ID]  /body/p[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> /body --type paragraph [--prop key=val ...]
+  officecli set <file> /body/p[N] --prop key=val ...
+  officecli get <file> /body/p[N]
+  officecli query <file> paragraph
+  officecli remove <file> /body/p[N]
+
+Properties:
+  lineRule   enum   [add/set/get]   aliases: linerule
+    description: line spacing rule paired with lineSpacing (Word-only: w:spacing@w:lineRule). 'auto' = multiplier (default for 1.5x/150%), 'exact' = exact fixed height (default for Npt), 'atLeast' = minimum height (Npt floor; lines may grow to fit tall content).
+    values: auto, exact, atLeast
+    example: --prop lineSpacing=14pt --prop lineRule=atLeast
+    readback: auto | exact | atLeast
+  align   enum   [add/set/get]   aliases: alignment, halign
+    values: left, center, right, justify, both, distribute
+    example: --prop align=center
+    readback: one of values
+  style   string   [add/set/get]   aliases: styleId, styleid, styleName, stylename
+    description: paragraph styleId (e.g. Heading1, Normal, Quote). Must reference an existing style or one of the built-in style aliases. Aliases mirror the canonical readback keys exposed by Get: styleId targets the OOXML styleId; styleName resolves the display name through the styles part (lenient, falls back to verbatim if no match).
+    example: --prop style=Heading1
+    example: --prop styleId=Heading1
+    example: --prop styleName="Heading 1"
+    readback: styleId as stored on the paragraph
+  spaceBefore   length   [add/set/get]   aliases: spacebefore
+    example: --prop spaceBefore=12pt
+    readback: unit-qualified, e.g. "12pt"
+  spaceAfter   length   [add/set/get]   aliases: spaceafter
+    example: --prop spaceAfter=6pt
+    readback: unit-qualified, e.g. "6pt"
+  spaceBeforeAuto   boolean   [add/set/get]   aliases: beforeAutospacing
+    description: w:spacing @beforeAutospacing — Word's 'automatic spacing between paragraphs of the same style' toggle for the space BEFORE the paragraph. Surfaced on get only when present.
+    example: --prop spaceBeforeAuto=true
+    readback: true|false
+  spaceAfterAuto   boolean   [add/set/get]   aliases: afterAutospacing
+    description: w:spacing @afterAutospacing — automatic spacing toggle for the space AFTER the paragraph. See spaceBeforeAuto.
+    example: --prop spaceAfterAuto=true
+    readback: true|false
+  listStyle   enum   [add/set/get]   aliases: liststyle
+    description: high-level list type. 'bullet' (aliases: unordered, ul) creates a bulleted list; 'ordered' (or any other non-bullet value, e.g. 'decimal') creates a numbered list; 'none'/'remove'/'clear' strips list formatting. Preferred over raw numId. Continues the IMMEDIATELY preceding list of the same type automatically; an intervening non-list paragraph (or a list of the other type) starts a fresh list at 1. To continue numbering across such an interruption, pass an explicit 'numId' referencing the earlier list's instance; pass 'start' to force a restart.
+    values: bullet, ordered, none
+    example: --prop listStyle=bullet --prop text="item"
+    example: --prop listStyle=ordered --prop text="step 1"
+    readback: 'bullet' or 'ordered' (normalized from the numbering format)
+  numId   int   [add/set/get]   aliases: numid
+    description: numbering definition id (w:numId). Low-level entry point — prefer 'listStyle' unless you specifically need to reference an existing numbering instance. Requires the numId to already exist in /numbering (create via `add /numbering --type num` first).
+    example: --prop numId=1
+    readback: numbering id as stored on the paragraph
+  numLevel   int   [add/set/get]   aliases: numlevel, ilvl, listLevel, listlevel, level
+    description: list indent level (w:ilvl), 0..8. Requires numId or listStyle to be effective; Get only surfaces numLevel when numId is present on the paragraph.
+    example: --prop numLevel=1 --prop numId=1
+    example: --prop ilvl=1 --prop numId=1
+    readback: integer level as stored on the paragraph (only when numId is set)
+  start   int   [add/set]
+    description: starting number for an ordered list (w:start / w:startOverride on level 0 of the numbering definition). Only meaningful together with liststyle=ordered or an existing numid. NOTE: this applies to the whole numbering instance shared by the paragraph, so setting it on one item of a multi-item list renumbers the entire list (every paragraph that shares the numId), not just that item onward. To restart numbering for a sub-range mid-list, give those paragraphs a fresh numId instead. Readback not implemented — w:start lives in the separate numbering part and cross-part traversal is fragile; query the numbering directly if you need it.
+    example: --prop liststyle=ordered --prop start=5 --prop text="item"
+    readback: n/a (write-only via paragraph; query numbering part)
+  bold   bool   [add/set/get]
+    description: run-level bold. On Add, applied to the implicit run created by 'text'. On Set, applied to all runs in the paragraph and to the paragraph-mark run properties so subsequent runs inherit.
+    example: --prop bold=true --prop text="Hi"
+  italic   bool   [add/set/get]
+    description: run-level italic. Same scope as 'bold'.
+    example: --prop italic=true --prop text="Hi"
+  font   string   [add/set]
+    description: run-level font family (applied to Ascii/HighAnsi/EastAsia). On Add, applied to the implicit run created by 'text'. On Set, applied to all runs in the paragraph.
+    example: --prop font="Times New Roman" --prop text="Hi"
+  size   font-size   [add/set/get]   aliases: fontsize
+    description: run-level font size. Accepts bare number (pt), '14pt', '10.5pt'.
+    example: --prop size=14 --prop text="Hi"
+    example: --prop size=10.5pt --prop text="Hi"
+  color   color   [add/set/get]
+    description: run-level text color. Accepts #RRGGBB, RRGGBB, named colors (e.g. red), rgb(r,g,b).
+    example: --prop color=red --prop text="Hi"
+    example: --prop color=#FF0000 --prop text="Hi"
+  underline   string   [add/set/get]
+    description: run-level underline. Accepts 'true'/'false' or an underline style (single, double, thick, dotted, dash, wavy, etc.).
+    example: --prop underline=true --prop text="Hi"
+    example: --prop underline=double --prop text="Hi"
+  underline.color   color   [add/set/get]   aliases: underlineColor, underlinecolor, font.underline.color
+    description: underline stroke color, written to w:u/@w:color. Preserved when 'underline' style is toggled.
+    example: --prop underline=single --prop underline.color=#FF0000
+  strike   bool   [add/set/get]   aliases: strikethrough
+    description: run-level single strikethrough.
+    example: --prop strike=true --prop text="Hi"
+  highlight   string   [add/set/get]
+    description: run-level highlight color (w:highlight values: yellow, green, cyan, magenta, blue, red, darkBlue, darkCyan, darkGreen, darkMagenta, darkRed, darkYellow, darkGray, lightGray, black, white, none).
+    example: --prop highlight=yellow --prop text="Hi"
+  caps   bool   [add]   aliases: allCaps
+    description: run-level all caps. On Add only (no paragraph-level Set wrapper).
+    example: --prop caps=true --prop text="Hi"
+  smallcaps   bool   [add]   aliases: smallCaps
+    description: run-level small caps. On Add only.
+    example: --prop smallcaps=true --prop text="Hi"
+  dstrike   bool   [add]
+    description: run-level double strikethrough. On Add only.
+    example: --prop dstrike=true --prop text="Hi"
+  vanish   bool   [add]
+    description: run-level hidden text. On Add only.
+    example: --prop vanish=true --prop text="Hi"
+  outline   bool   [add]
+    description: run-level outline text effect. On Add only.
+    example: --prop outline=true --prop text="Hi"
+  shadow   bool   [add]
+    description: run-level shadow text effect. On Add only.
+    example: --prop shadow=true --prop text="Hi"
+  emboss   bool   [add]
+    description: run-level emboss text effect. On Add only.
+    example: --prop emboss=true --prop text="Hi"
+  imprint   bool   [add]
+    description: run-level imprint (engrave) text effect. On Add only.
+    example: --prop imprint=true --prop text="Hi"
+  noproof   bool   [add]
+    description: run-level no-proofing flag. On Add only.
+    example: --prop noproof=true --prop text="Hi"
+  superscript   bool   [add]
+    description: run-level superscript vertical alignment. On Add only (use vertAlign for Set).
+    example: --prop superscript=true --prop text="x^2"
+  subscript   bool   [add]
+    description: run-level subscript vertical alignment. On Add only (use vertAlign for Set).
+    example: --prop subscript=true --prop text="H2O"
+  vertAlign   enum   [add]   aliases: vertalign
+    description: run-level vertical text alignment. On Add only.
+    values: superscript, subscript, baseline, super, sub
+    example: --prop vertAlign=superscript --prop text="x^2"
+  charSpacing   length   [add]   aliases: charspacing, letterspacing, letterSpacing
+    description: run-level character spacing in points (bare number = pt, or 'Xpt'). Stored as twips. On Add only.
+    example: --prop charSpacing=2 --prop text="Hi"
+  rtl   bool   [add]
+    description: run-level right-to-left text flag. On Add only.
+    example: --prop rtl=true --prop text="Hi"
+  direction   enum   [add/set/get]   aliases: dir, bidi
+    description: paragraph reading direction. 'rtl' writes <w:bidi/> on pPr, <w:rtl/> on the paragraph mark, and <w:rtl/> on every run (so Arabic / Hebrew character order reverses inside runs, not just page-side layout). 'ltr' clears all three.
+    values: ltr, rtl
+    example: --prop direction=rtl
+    readback: rtl | ltr (only emitted when explicitly set)
+  font.cs   string   [add/set/get]   aliases: font.complexscript, font.complex
+    description: Complex-script font slot (rFonts/cs) — Arabic / Hebrew / Thai typefaces.
+    example: --prop font.cs="Arabic Typesetting"
+  font.ea   string   [add/set/get]   aliases: font.eastasia, font.eastasian
+    description: East-Asian font slot (rFonts/eastAsia) — Chinese / Japanese / Korean typefaces.
+    example: --prop font.ea="メイリオ"
+  font.latin   string   [add/set/get]
+    description: Latin font slots (rFonts/ascii + hAnsi) — ASCII / Western text.
+    example: --prop font.latin=Calibri
+  font.asciiTheme   string   [add/set/get]
+    description: Theme font binding for the ascii slot (rFonts/asciiTheme). Values: minorHAnsi, majorHAnsi, minorEastAsia, majorEastAsia, minorBidi, majorBidi.
+    example: --prop font.asciiTheme=minorHAnsi
+  font.hAnsiTheme   string   [add/set/get]
+    description: Theme font binding for the hAnsi slot (rFonts/hAnsiTheme).
+    example: --prop font.hAnsiTheme=minorHAnsi
+  font.eaTheme   string   [add/set/get]   aliases: font.eastAsiaTheme
+    description: Theme font binding for the East-Asia slot (rFonts/eastAsiaTheme). Values: minorEastAsia, majorEastAsia.
+    example: --prop font.eaTheme=minorEastAsia
+  font.csTheme   string   [add/set/get]
+    description: Theme font binding for the complex-script slot (rFonts/cstheme). Values: minorBidi, majorBidi.
+    example: --prop font.csTheme=minorBidi
+  bold.cs   bool   [add/set/get]   aliases: font.bold.cs, boldcs
+    description: complex-script bold for the paragraph's runs (<w:bCs/>). Required for Arabic / Hebrew bold rendering.
+    example: --prop bold.cs=true
+    readback: true | false
+  italic.cs   bool   [add/set/get]   aliases: font.italic.cs, italiccs
+    description: complex-script italic (<w:iCs/>) for the paragraph's runs.
+    example: --prop italic.cs=true
+    readback: true | false
+  size.cs   font-size   [add/set/get]   aliases: font.size.cs, sizecs
+    description: complex-script font size (<w:szCs/>) for the paragraph's runs.
+    example: --prop size.cs=14pt
+    readback: unit-qualified, e.g. "14pt"
+  shd   string   [add/set]   aliases: shading
+    description: shading. Format: 'fill' or 'val;fill' or 'val;fill;color'. Applied at paragraph level on Add (pPr/shd).
+    example: --prop shd=FFFF00
+    example: --prop shd=clear;FFFF00
+  firstLineIndent   length   [add/set/get]   aliases: firstlineindent
+    description: first-line indent. Routed through SpacingConverter.
+    example: --prop firstLineIndent=2cm
+  rightIndent   length   [add/set/get]   aliases: rightindent, indentright
+    description: right indentation. Routed through SpacingConverter.
+    example: --prop rightIndent=1cm
+  hangingIndent   length   [add/set/get]   aliases: hangingindent, hanging
+    description: hanging indent (pairs with left indent). Routed through SpacingConverter.
+    example: --prop hangingIndent=0.5cm
+    readback: unit-qualified length (e.g. "28.35pt")
+  keepNext   bool   [add/set/get]   aliases: keepnext
+    description: keep paragraph with the next paragraph (no page break between).
+    example: --prop keepNext=true
+  keepLines   bool   [add/set/get]   aliases: keeplines, keeptogether, keepTogether
+    description: keep all lines of the paragraph together (no page break within).
+    example: --prop keepLines=true
+  pageBreakBefore   bool   [add/set/get]   aliases: pagebreakbefore, break
+    description: force a page break before this paragraph.
+    example: --prop pageBreakBefore=true
+    example: --prop break=newPage
+  widowControl   bool   [add/set/get]   aliases: widowcontrol
+    description: widow/orphan control.
+    example: --prop widowControl=true
+  wordWrap   bool   [add/set/get]   aliases: wordwrap
+    description: Latin-word break behaviour in CJK paragraphs. Set false to allow ASCII text/whitespace to participate in CJK character flow — required for right-aligned CJK lines that rely on trailing underlined whitespace to align with adjacent lines.
+    example: --prop wordWrap=false
+  contextualSpacing   bool   [add/set/get]   aliases: contextualspacing
+    description: suppress space between paragraphs of the same style. Applied on Add/Set to paragraph pPr; also valid on Style.
+    example: --prop contextualSpacing=true
+  effective.size   font-size   [get]
+    description: inheritance-resolved font size (read-only) — derived from the first run's style chain → paragraph style → docDefaults.
+    readback: unit-qualified, e.g. "14pt"
+  effective.size.src   string   [get]
+    description: source pointer for effective.size.
+    readback: style/docDefaults path
+  effective.font.ascii   string   [get]
+    description: inheritance-resolved Latin/ASCII font slot (read-only).
+    readback: font family name
+  effective.font.ascii.src   string   [get]
+    description: source pointer for effective.font.ascii.
+    readback: style/docDefaults path
+  effective.font.eastAsia   string   [get]
+    description: inheritance-resolved East-Asian font slot (read-only).
+    readback: font family name
+  effective.font.eastAsia.src   string   [get]
+    description: source pointer for effective.font.eastAsia.
+    readback: style/docDefaults path
+  effective.font.hAnsi   string   [get]
+    description: inheritance-resolved High-ANSI font slot (read-only).
+    readback: font family name
+  effective.font.hAnsi.src   string   [get]
+    description: source pointer for effective.font.hAnsi.
+    readback: style/docDefaults path
+  effective.font.cs   string   [get]
+    description: inheritance-resolved complex-script font slot (read-only).
+    readback: font family name
+  effective.font.cs.src   string   [get]
+    description: source pointer for effective.font.cs.
+    readback: style/docDefaults path
+  effective.bold   bool   [get]
+    description: inheritance-resolved bold (read-only).
+    readback: true | false
+  effective.bold.src   string   [get]
+    description: source pointer for effective.bold.
+    readback: style/docDefaults path
+  effective.italic   bool   [get]
+    description: inheritance-resolved italic (read-only).
+    readback: true | false
+  effective.italic.src   string   [get]
+    description: source pointer for effective.italic.
+    readback: style/docDefaults path
+  effective.color   color   [get]
+    description: inheritance-resolved font color (read-only). #RRGGBB or scheme color name.
+    readback: #RRGGBB uppercase or scheme color
+  effective.color.src   string   [get]
+    description: source pointer for effective.color.
+    readback: style/docDefaults path
+  effective.underline   string   [get]
+    description: inheritance-resolved underline style (read-only).
+    readback: underline style name
+  effective.underline.src   string   [get]
+    description: source pointer for effective.underline.
+    readback: style/docDefaults path
+  effective.rtl   bool   [get]
+    description: inheritance-resolved right-to-left flag (read-only). Emitted even when 'rtl' is set directly so callers can compare direct vs cascade-resolved state.
+    readback: true | false
+  effective.rtl.src   string   [get]
+    description: source pointer for effective.rtl.
+    readback: style/docDefaults path
+  numFmt   string   [get]
+    description: raw numbering format (e.g. bullet, decimal, lowerLetter). Emitted only when present.
+    readback: numbering format token
+  fill   color   [add/set/get]   aliases: shd, shading
+    description: paragraph background shading (w:shd @fill). A solid background reads back as this canonical key (matching table cells and runs). Accepts a solid color — hex ('FF0000'), '#'-prefixed hex ('#FF0000'), named color ('red'), or rgb(...) notation. For a true pattern shading (pct*/stripe/cross) or a foreground pattern color, pass the legacy `shd`/`shading` triplet form 'PATTERN;FILL[;COLOR]' instead; those read back via the shading.* detail keys.
+    example: --prop fill=FFFF00
+    example: --prop fill=#FF0000
+    example: --prop fill=red
+    example: --prop shd="pct25;FF0000;0000FF"
+    readback: #RRGGBB uppercase
+  shading.val   string   [set/get]
+    description: shading pattern value (decomposed from `shd`). Emitted on get only for a true pattern shading (pct*/stripe/cross); a solid background reads back as the canonical `fill` key. Add/Set use `fill`/`shd`/`shading`.
+    readback: shading pattern token (pattern shading only)
+  shading.fill   string   [set/get]
+    description: shading fill color hex (decomposed from `shd`). Emitted on get only for a true pattern shading; a solid background reads back as the canonical `fill` key.
+    readback: #RRGGBB (pattern shading only)
+  shading.color   string   [set/get]
+    description: shading foreground (pattern) color hex. Pattern shading only.
+    readback: #RRGGBB (pattern shading only)
+  paraId   string   [get]
+    description: paragraph stable id (source of @paraId in stable path). Emitted only when present.
+    readback: paraId hex string
+  outlineLvl   number   [add/set/get]
+    description: outline level (0-9). Used by Word's TOC and document map.
+    readback: integer
+  rStyle   string   [add/set/get]
+    description: Paragraph mark run style id (e.g. FootnoteReference, IntenseEmphasis). Inherited by runs without their own rStyle.
+    readback: style id
+  tabs   array   [set/get]   aliases: tabstops
+    description: tab stops array. Set accepts a comma-separated list of positions (twips, e.g. 720,1440); Get emits the stored tab stops when present.
+    example: --prop tabs=720,1440
+    readback: array of tab stop descriptors
+  pbdr.top   string   [add/set/get]
+    description: paragraph border edge descriptor. Emitted only when present.
+    example: --prop pbdr.top="single;4;#FF0000"
+    readback: n/a (handler does not surface paragraph borders today)
+  pbdr.bottom   string   [add/set/get]
+    description: paragraph border edge descriptor. Emitted only when present.
+    example: --prop pbdr.bottom="single;4;#FF0000"
+    readback: n/a (handler does not surface paragraph borders today)
+  pbdr.left   string   [add/set/get]
+    description: paragraph border edge descriptor. Emitted only when present.
+    example: --prop pbdr.left="single;4;#FF0000"
+    readback: n/a (handler does not surface paragraph borders today)
+  pbdr.right   string   [add/set/get]
+    description: paragraph border edge descriptor. Emitted only when present.
+    example: --prop pbdr.right="single;4;#FF0000"
+    readback: n/a (handler does not surface paragraph borders today)
+  pbdr.between   string   [add/set/get]
+    description: paragraph border edge descriptor. Emitted only when present.
+    example: --prop pbdr.between="single;4;#FF0000"
+    readback: n/a (handler does not surface paragraph borders today)
+  pbdr.bar   string   [add/set/get]
+    description: paragraph border edge descriptor. Emitted only when present.
+    example: --prop pbdr.bar="single;4;#FF0000"
+    readback: n/a (handler does not surface paragraph borders today)
+  firstLineChars   number   [set/get]
+    description: first-line indent in 1/100 character units (CT_Ind @firstLineChars). Word's chars-relative variant of firstLineIndent.
+    readback: integer 1/100-char units
+  hangingChars   number   [set/get]
+    description: hanging indent in 1/100 character units (CT_Ind @hangingChars). Word's chars-relative variant of hangingIndent.
+    readback: integer 1/100-char units
+  markRPr.bold   bool   [set/get]
+    description: paragraph-mark run property — bold flag on the ¶ glyph (w:pPr/w:rPr/w:b). Distinct from per-run bold; affects how the mark itself renders and is inherited by appended runs without their own bold setting.
+    readback: true|false
+  markRPr.italic   bool   [set/get]
+    description: paragraph-mark run italic (w:pPr/w:rPr/w:i).
+    readback: true|false
+  markRPr.strike   bool   [set/get]
+    description: paragraph-mark run strike (w:pPr/w:rPr/w:strike).
+    readback: true|false
+  markRPr.rtl   bool   [add/set/get]
+    description: paragraph-mark run right-to-left flag (w:pPr/w:rPr/w:rtl).
+    readback: true|false
+  markRPr.rStyle   string   [add/set/get]
+    description: paragraph-mark run character style (w:pPr/w:rPr/w:rStyle). Emitted on Get when the style binds the mark only; bare rStyle covers the mark+implicit-run shape.
+  markRPr.underline   string   [set/get]
+    description: paragraph-mark run underline style (w:pPr/w:rPr/w:u @val).
+    readback: underline style enum (single, double, dotted, …)
+  markRPr.size   length   [set/get]
+    description: paragraph-mark run font size (w:pPr/w:rPr/w:sz, half-points internally).
+    readback: unit-qualified pt (e.g. 11pt)
+  markRPr.color   color   [set/get]
+    description: paragraph-mark run color (w:pPr/w:rPr/w:color). Returns scheme color name for theme refs, or #-prefixed hex.
+    readback: scheme color name or #RRGGBB
+  markRPr.highlight   string   [set/get]
+    description: paragraph-mark run highlight color (w:pPr/w:rPr/w:highlight @val).
+    readback: highlight color enum
+  markRPr.font.latin   string   [set/get]
+    description: paragraph-mark run Ascii font (w:pPr/w:rPr/w:rFonts @ascii).
+    readback: font name
+  markRPr.font.ea   string   [set/get]
+    description: paragraph-mark run EastAsia font (w:pPr/w:rPr/w:rFonts @eastAsia).
+    readback: font name
+  markRPr.font.cs   string   [set/get]
+    description: paragraph-mark run ComplexScript font (w:pPr/w:rPr/w:rFonts @cs).
+    readback: font name
+  markRPr.font.hint   string   [set/get]
+    description: paragraph-mark run font slot hint (w:pPr/w:rPr/w:rFonts @hint) — eastAsia / cs / default; selects the font slot for ambiguous characters on the paragraph mark.
+    readback: eastAsia / cs / default
+  markRPr.font.asciiTheme   string   [add/set/get]
+    description: paragraph-mark run theme font binding (w:pPr/w:rPr/w:rFonts/@w:asciiTheme), e.g. minorHAnsi.
+  markRPr.font.hAnsiTheme   string   [add/set/get]
+    description: paragraph-mark run theme font binding (w:pPr/w:rPr/w:rFonts/@w:hAnsiTheme), e.g. minorHAnsi.
+  markRPr.font.eaTheme   string   [add/set/get]
+    description: paragraph-mark run theme font binding (w:pPr/w:rPr/w:rFonts/@w:eastAsiaTheme), e.g. minorHAnsi.
+  markRPr.font.csTheme   string   [add/set/get]
+    description: paragraph-mark run theme font binding (w:pPr/w:rPr/w:rFonts/@w:csTheme), e.g. minorHAnsi.
+  markRPr.charSpacing   length   [set/get]
+    description: paragraph-mark run character spacing (w:pPr/w:rPr/w:spacing @val, twips internally).
+    readback: unit-qualified pt (e.g. 1pt)
+  markRPr.size.cs   length   [set/get]
+    description: paragraph-mark run complex-script font size (w:pPr/w:rPr/w:szCs, half-points internally). The CJK/RTL counterpart of markRPr.size; emitted separately so the ¶ glyph's complex-script metrics survive dump→batch.
+    readback: unit-qualified pt (e.g. 11pt)
+  markRPr.bold.cs   bool   [set/get]
+    description: paragraph-mark run complex-script bold (w:pPr/w:rPr/w:bCs). The CJK/RTL counterpart of markRPr.bold.
+    readback: true|false
+  markRPr.italic.cs   bool   [set/get]
+    description: paragraph-mark run complex-script italic (w:pPr/w:rPr/w:iCs). The CJK/RTL counterpart of markRPr.italic.
+    readback: true|false
+  markRPr.kern   integer   [set/get]
+    description: paragraph-mark run kerning threshold (w:pPr/w:rPr/w:kern @val, half-points). Below this font size Word disables kerning on the ¶ glyph.
+    readback: integer half-points
+  markRPr.font.ascii   string   [set/get]
+    description: paragraph-mark run Ascii font (w:pPr/w:rPr/w:rFonts @ascii). Emitted alongside markRPr.font.hAnsi only when the two slots diverge; the symmetric case collapses to markRPr.font.latin.
+    readback: font name
+  markRPr.font.hAnsi   string   [set/get]
+    description: paragraph-mark run HighAnsi font (w:pPr/w:rPr/w:rFonts @hAnsi). Emitted alongside markRPr.font.ascii only when the two slots diverge; the symmetric case collapses to markRPr.font.latin.
+    readback: font name
+  markRPr.lang.latin   string   [set/get]
+    description: paragraph-mark run Latin language tag (w:pPr/w:rPr/w:lang @val, BCP-47 e.g. en-US). Tags the ¶ glyph's language for proofing; mirrors run-level lang.latin.
+    readback: BCP-47 tag
+  markRPr.lang.ea   string   [set/get]
+    description: paragraph-mark run East-Asian language tag (w:pPr/w:rPr/w:lang @eastAsia, BCP-47 e.g. ja-JP). Mirrors run-level lang.ea.
+    readback: BCP-47 tag
+  markRPr.lang.cs   string   [set/get]
+    description: paragraph-mark run complex-script language tag (w:pPr/w:rPr/w:lang @bidi, BCP-47 e.g. ar-SA). Mirrors run-level lang.cs.
+    readback: BCP-47 tag
+  kern   integer   [get]
+    description: kerning threshold on an empty paragraph's ¶-mark run (w:pPr/w:rPr/w:kern @val, half-points). Below this font size Word disables kerning. Get-side readback only — the value is applied via the generic run-formatting path (ApplyRunFormatting), not a dedicated paragraph Set case; text-bearing paragraphs surface the ¶-mark kern under markRPr.kern instead.
+    readback: integer half-points
+  adjustRightInd   boolean   [add/set/get]
+    description: Adjust the right indent to fit the document grid.
+    example: --prop adjustRightInd=false
+  autoSpaceDE   boolean   [add/set/get]
+    description: Auto-add spacing between East-Asian and Latin text.
+    example: --prop autoSpaceDE=false
+  autoSpaceDN   boolean   [add/set/get]
+    description: Auto-add spacing between East-Asian text and numbers.
+    example: --prop autoSpaceDN=false
+  kinsoku   boolean   [add/set/get]
+    description: Apply East-Asian line-breaking (kinsoku) rules.
+    example: --prop kinsoku=false
+  leftChars   number   [add/set/get]
+    description: Left indent in character units (w:leftChars, 1/100 char).
+    example: --prop leftChars=200
+  lineSpacing   string   [add/set/get]
+    description: Line spacing: multiplier (1.5x) or fixed (18pt). Pairs with lineRule.
+    example: --prop lineSpacing=1.5x
+  mirrorIndents   boolean   [add/set/get]
+    description: Swap left/right indents on facing (mirrored) pages.
+    example: --prop mirrorIndents=true
+  overflowPunct   boolean   [add/set/get]
+    description: Allow punctuation to hang past the right margin.
+    example: --prop overflowPunct=false
+  rightChars   number   [add/set/get]
+    description: Right indent in character units (w:rightChars, 1/100 char).
+    example: --prop rightChars=100
+  snapToGrid   boolean   [add/set/get]
+    description: Snap the paragraph lines to the document grid.
+    example: --prop snapToGrid=false
+  spaceAfterLines   number   [add/set/get]
+    description: Space after the paragraph in 1/100 of a line.
+    example: --prop spaceAfterLines=100
+  spaceBeforeLines   number   [add/set/get]
+    description: Space before the paragraph in 1/100 of a line.
+    example: --prop spaceBeforeLines=100
+  suppressAutoHyphens   boolean   [add/set/get]
+    description: Suppress automatic hyphenation for this paragraph.
+    example: --prop suppressAutoHyphens=true
+  suppressLineNumbers   boolean   [add/set/get]
+    description: Suppress line numbers for this paragraph.
+    example: --prop suppressLineNumbers=true
+  suppressOverlap   boolean   [add/set/get]
+    description: Prevent this framed paragraph from overlapping others.
+    example: --prop suppressOverlap=true
+  textAlignment   string   [add/set/get]
+    description: Vertical alignment of text on the line: auto/baseline/top/center/bottom.
+    example: --prop textAlignment=center
+  textboxTightWrap   string   [add/set/get]
+    description: Tight-wrap lines in a text box: none/allLines/firstAndLastLine/firstLineOnly/lastLineOnly.
+    example: --prop textboxTightWrap=allLines
+  topLinePunct   boolean   [add/set/get]
+    description: Compress punctuation at the start of a line.
+    example: --prop topLinePunct=true
+  indent   length   [add/set/get]   aliases: leftindent, leftIndent
+    description: left indentation. Routed through SpacingConverter — accepts twips int or unit-qualified (2cm/0.5in/24pt). Aliases: leftindent/leftIndent/indentleft.
+    example: --prop indent=2cm
+    readback: length string (cm or twips, format-dependent)
+  text   string   [add/set/get]
+    description: Sets plain text on the paragraph by creating an implicit single run. Newline semantics: \n is a PARAGRAPH boundary (the text is split into one paragraph per line, each inheriting the same style/props); \v is a soft line break within the paragraph (Shift+Enter). Do not also add a 'run' child with text on the same paragraph — they will duplicate.
+    example: --prop text="Hello"
+    example: --prop text="Hello world"
+    readback: plain text content of paragraph
+
+Children:
+  run  (0..n)  /r
+
+Note: Get returns canonical keys: spaceBefore/spaceAfter/lineSpacing/align (legacy aliases spacebefore/linespacing/halign still accepted on Add/Set). effective.* keys are read-only values resolved through paragraph style → docDefaults from the first run; each carries an effective.X.src pointer to the writing layer (e.g. /styles/Heading1). Suppressed when the paragraph (or first run) sets the direct value.
+
+================================================================
+officecli help docx table
+================================================================
+docx table
+--------------
+Parent: body
+Paths: /body/tbl[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> /body --type table [--prop key=val ...]
+  officecli set <file> /body/tbl[N] --prop key=val ...
+  officecli get <file> /body/tbl[N]
+  officecli query <file> table
+  officecli remove <file> /body/tbl[N]
+
+Properties:
+  colWidths   string   [add/get]   aliases: colwidths
+    description: comma-separated per-column widths in twips. Aliases: colwidths.
+    example: --prop colWidths=3000,2000,5000
+    readback: comma-separated column widths in OOXML units
+  direction   enum   [add/set/get]   aliases: dir, bidi
+    description: Reading direction (Arabic / Hebrew). 'rtl' writes <w:bidiVisual/> on tblPr (mirrors column order); 'ltr' clears it. Distinct from per-cell textDirection.
+    values: rtl, ltr
+    example: --prop direction=rtl
+    readback: rtl when set, key absent otherwise
+  align   enum   [add/set/get]   aliases: alignment
+    values: left, center, right
+    example: --prop align=center
+    readback: one of values
+  indent   int   [add/set/get]
+    description: table indent in twips.
+    example: --prop indent=200
+    readback: twips
+  cellSpacing   int   [add/set/get]   aliases: cellspacing
+    description: space between cells in twips. Alias: cellspacing.
+    example: --prop cellSpacing=40
+    readback: twips
+  layout   enum   [add/set/get]
+    values: fixed, autofit
+    example: --prop layout=fixed
+    readback: one of values
+  padding   int   [add/set]
+    description: default cell padding (all four sides) in twips. Add/Set only — Get does not surface the table-default cell margin today.
+    example: --prop padding=100
+    readback: n/a
+  caption   string   [add/set/get]
+    description: accessibility caption for the table (<w:tblCaption> @w:val). Surfaced to assistive technology.
+    example: --prop caption="..."
+    readback: string value
+  description   string   [add/set/get]
+    description: accessibility description / long-desc for the table (<w:tblDescription> @w:val).
+    example: --prop description="..."
+    readback: string value
+  rowBandSize   integer   [add/get]
+    description: rows per band when a banded table style applies (<w:tblStyleRowBandSize> @w:val). Default 1; e.g. 2 stripes every second row.
+    example: --prop rowBandSize=2
+    readback: integer value
+  colBandSize   integer   [add/get]
+    description: columns per band when a banded table style applies (<w:tblStyleColBandSize> @w:val). Default 1. Alias: columnBandSize.
+    example: --prop colBandSize=3
+    readback: integer value
+  tblLook   string   [add/set/get]
+    description: conditional-formatting bitmask (<w:tblLook> @w:val, 4-digit hex) selecting which facets of a conditional/banded table style apply: 0x0020 firstRow, 0x0040 lastRow, 0x0080 firstColumn, 0x0100 lastColumn, 0x0200 noHBand, 0x0400 noVBand. The w:val hex is authoritative (Word also reads the decomposed boolean attributes; w:val wins). Get emits the source hex (e.g. 0620) so dump→batch round-trips every bit; the default 04A0 (firstRow+firstColumn) is only seeded when a table style is applied and no explicit tblLook is given. Decomposed facets also settable as firstRow/lastRow/firstColumn/lastColumn/bandRow/bandCol (or the tblLook.<facet> compound form).
+    example: --prop tblLook=0620
+    example: --prop tblLook.firstRow=true --prop tblLook.firstColumn=false
+    readback: 4-digit uppercase hex bitmask
+  border.all   string   [add/set]   aliases: border
+    description: shorthand: applies the border to every edge of every cell. PPT OOXML has no table-level border element — this fans out to per-cell a:lnL/lnR/lnT/lnB. Format: 'WIDTH[ DASH][ COLOR]' space-separated (e.g. '1pt solid FF0000') or 'STYLE;WIDTH;COLOR[;DASH]' semicolon form (style is ignored — kept for docx parity). DASH ∈ solid|dot|dash|lgDash|dashDot|sysDot|sysDash. Use 'none' to clear. Alias: border. Cross-format note: docx only accepts the semicolon form 'STYLE;SIZE;COLOR' — pptx is more lenient.
+    example: --prop border.all="single;1pt;FF0000"
+    example: --prop border.all="1pt solid FF0000"
+    example: --prop border="single;1pt;000000"
+    example: --prop border.all=none
+  border.bottom   string   [add/set]
+    description: outer bottom border. Format: STYLE[;SIZE[;COLOR[;SPACE]]]. Cross-format note: pptx accepts a space-separated 'WIDTH DASH COLOR' form; docx only accepts the semicolon form 'STYLE;SIZE;COLOR'. Add/Set only — read per-cell.
+    example: --prop border.bottom="single;2pt;000000"
+    example: --prop border.bottom="2pt solid 000000"
+    example: --prop border.bottom="double;6;0000FF"
+  border.horizontal   string   [add/set]   aliases: border.insideh, border.insideH
+    description: inside-horizontal dividers (between rows). Fans out to bottom of rows 1..N-1 plus top of rows 2..N. PPT has no native inside-border element. Alias: border.insideH. Cross-format note: docx only accepts the semicolon form 'STYLE;SIZE;COLOR' — pptx is more lenient.
+    example: --prop border.horizontal="single;1pt;CCCCCC"
+    example: --prop border.horizontal="1pt solid CCCCCC"
+  border.left   string   [add/set]
+    description: outer left edge: applies to the left of column-1 cells in every row only. Format same as border.all. Cross-format note: docx only accepts the semicolon form 'STYLE;SIZE;COLOR' — pptx is more lenient.
+    example: --prop border.left="single;1pt;808080"
+    example: --prop border.left="1pt solid 808080"
+  border.right   string   [add/set]
+    description: outer right edge: applies to the right of last-column cells in every row only. Format same as border.all. Cross-format note: docx only accepts the semicolon form 'STYLE;SIZE;COLOR' — pptx is more lenient.
+    example: --prop border.right="single;1pt;808080"
+    example: --prop border.right="1pt solid 808080"
+  border.top   string   [add/set]
+    description: outer top border. Format: STYLE[;SIZE[;COLOR[;SPACE]]]. Cross-format note: pptx accepts a space-separated 'WIDTH DASH COLOR' form; docx only accepts the semicolon form 'STYLE;SIZE;COLOR' (SIZE is in 1/8 pt units). Add/Set only — table-level border readback is not surfaced today; inspect per-cell border.top instead.
+    example: --prop border.top="single;2pt;000000"
+    example: --prop border.top="2pt solid 000000"
+  border.vertical   string   [add/set]   aliases: border.insidev, border.insideV
+    description: inside-vertical dividers (between columns). Fans out to right of cols 1..M-1 plus left of cols 2..M. Alias: border.insideV. Cross-format note: docx only accepts the semicolon form 'STYLE;SIZE;COLOR' — pptx is more lenient.
+    example: --prop border.vertical="single;1pt;CCCCCC"
+    example: --prop border.vertical="1pt solid CCCCCC"
+  cols   int   [add/get]
+    description: number of columns (ignored if 'data' is supplied).
+    example: --prop cols=3
+    readback: integer column count from first row
+  data   string   [add]
+    description: inline CSV-ish data ('H1,H2;R1C1,R1C2') or CSV file/URL/data-URI resolvable by FileSource. Both forms are quote-aware: wrap a cell in double quotes to keep a comma (or a row separator) inside it, and double the quote to write a literal one.
+    example: --prop data="A,B;1,2"
+    example: --prop data='Name,Age;"Doe, John",30'
+    readback: n/a (seeds cells at Add time)
+  rows   int   [add/get]
+    description: number of rows (ignored if 'data' is supplied).
+    example: --prop rows=3
+    readback: integer row count
+  width   string   [add/set/get]
+    description: table width in twips (Dxa) or percent ('50%' → Pct).
+    example: --prop width=10cm
+    example: --prop width=9000
+    readback: Dxa twips or pct50ths
+  style   string   [add/set/get]   aliases: tableStyle, tableStyleId
+    description: table style name or GUID (accepted aliases: tableStyle, tableStyleId). Valid names: medium1..4, light1..3, dark1..2, none, or a direct {GUID}.
+    values: medium1, medium2, medium3, medium4, light1, light2, light3, dark1, dark2, none
+    example: --prop style=medium2
+    example: --prop style=light1
+    example: --prop style=dark1
+    readback: style name when resolvable, else GUID
+
+Children:
+  row  (1..n)  /tr
+  cell  (1..n (per row))  /tc
+
+Note: Tables default to Single/Size=4 borders on all sides. Length props use twips (raw int) or unit-qualified. Data can be seeded via 'data' (semicolon rows, comma cells) or per-cell 'r{R}c{C}' props. cantSplit / noWrap / hideMark are row/cell-scoped, not table props — see 'help docx table-row' / 'help docx table-cell'.
+
+================================================================
+officecli help docx field
+================================================================
+docx field
+--------------
+Parent: paragraph|body
+Paths: /field[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> / --type field [--prop key=val ...]
+  officecli set <file> /field[N] --prop key=val ...
+  officecli get <file> /field[N]
+  officecli query <file> field
+  officecli remove <file> /field[N]
+
+Properties:
+  evaluated   bool   [get]
+    description: cross-handler protocol flag — true when the field has a cached result run that the opening application can display, false when the field was written without a cached value (view text substitutes #OCLI_NOTEVAL!{instr}; view issues emits subtype field_not_evaluated). For dirty cached fields the cache is still trusted by evaluated; staleness surfaces separately via subtype field_cache_stale. Read this via get --json instead of pattern-matching the sentinel, since multiple fields per paragraph and literal user content may collide.
+    readback: true|false (true ⇒ cached result run present)
+  fieldType   enum   [add/set/get]   aliases: fieldtype, type
+    values: page, pagenum, pagenumber, numpages, date, author, title, time, filename, section, sectionpages, mergefield, ref, pageref, noteref, seq, styleref, docproperty, if, createdate, savedate, printdate, edittime, lastsavedby, subject, numwords, numchars, revnum, template, comments, doccomments, keywords
+    example: --prop fieldType=page
+    readback: resolved instruction
+  name   string   [add/set/get]   aliases: fieldName, fieldname, bookmarkName, bookmarkname, bookmark, styleName, stylename, propertyName, propertyname
+    description: Per-type identifier: mergefield → field name (e.g. CustomerName); ref/pageref/noteref → target bookmark name; styleref → style name; docproperty → property name. Aliases preserve historical naming differences (e.g. ref docs called this 'bookmarkName').
+    example: --prop name=CustomerName
+    example: --prop bookmarkName=Section1
+    example: --prop styleName="Heading 1"
+    readback: n/a (embedded in instruction)
+  id   string   [add/set/get]   aliases: identifier
+    description: SEQ field's identifier (sequence label). Defaults to 'name' when 'id' is not supplied. Alias: identifier.
+    example: --prop id=Figure
+    example: --prop identifier=Figure
+    readback: n/a (embedded in instruction)
+  expression   string   [add/set]   aliases: condition
+    description: IF field's logical expression (e.g. 'MERGEFIELD Gender = "Male"'). Add/Set only — surfaces back inside the `instruction` readback, not as its own Format key.
+    example: --prop expression='{ MERGEFIELD Gender } = "Male"'
+    readback: n/a (embedded in instruction)
+  trueText   string   [add/set]   aliases: truetext
+    description: IF field's text shown when expression evaluates true. Add/Set only — surfaces back inside the `instruction` readback.
+    example: --prop trueText="Mr."
+    readback: n/a (embedded in instruction)
+  falseText   string   [add/set]   aliases: falsetext
+    description: IF field's text shown when expression evaluates false. Add/Set only — surfaces back inside the `instruction` readback.
+    example: --prop falseText="Ms."
+    readback: n/a (embedded in instruction)
+  hyperlink   bool   [add/set]
+    description: REF field: append \h switch so the inserted reference becomes a clickable hyperlink to the bookmark target. Add/Set only — surfaces back as a switch inside the `instruction` readback.
+    example: --prop hyperlink=true
+    readback: n/a (embedded in instruction)
+  format   string   [add/set/get]
+    description: field format — bare picture string (e.g. 'yyyy-MM-dd' for DATE, '0.00%' for numeric). The handler wraps it into the OOXML '\@ "..."' switch automatically; do NOT pass the '\@' prefix yourself.
+    example: --prop format="yyyy-MM-dd"
+    example: --prop format="0.00%"
+    readback: instruction switches
+  instruction   string   [add/set/get]   aliases: instr, code
+    description: Raw field instruction text. Bypasses fieldType-specific helpers — useful for arbitrary fields not covered by the typed shortcuts.
+    example: --prop instruction=' DATE \@ "yyyy年MM月" '
+    readback: instrText element text content
+  vertAlign   enum   [add]   aliases: vertalign, superscript, subscript
+    description: field-wide vertical alignment applied uniformly to every run of the field (begin/instrText/separate/result/end). Common case: a superscript cross-reference citation mark ([1],[2]…). Accepts the boolean aliases superscript=true / subscript=true. Like the other run-format props the field add accepts (font/size/bold/color), this rides on the whole field rather than a single run.
+    values: superscript, subscript, baseline
+    example: --prop vertAlign=superscript
+    example: --prop superscript=true
+    readback: n/a (applied to the field's run properties)
+  fldLock   bool   [add/get]   aliases: fldlock
+    description: field lock (w:fldChar/w:fldSimple @w:fldLock) — when true, Word does NOT update the field on F9 / Update Field / recalc; the cached result stays put. Universal across field types (rides on the begin fldChar). On a dump→batch round-trip a fldSimple lock is preserved through the conversion to a complex field.
+    example: --prop fldLock=true
+    readback: true (only emitted when the field is locked)
+
+Note: Complex field (fldChar: begin/instr/separate/result/end), addressed as a whole at /field[N]; /body/p[N]/r[M] returns the inner fieldChar run, not the field. Per-type required props: mergefield/ref → name (aka fieldName/bookmarkName); seq → identifier; styleref → styleName; docproperty → propertyName; if → expression (+ optional trueText/falseText); date/time accept optional format.
+
+================================================================
+officecli help docx bookmark
+================================================================
+docx bookmark
+--------------
+Parent: body|paragraph
+Paths: /bookmark[@name=NAME]  /bookmark[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> / --type bookmark [--prop key=val ...]
+  officecli set <file> /bookmark[N] --prop key=val ...
+  officecli get <file> /bookmark[N]
+  officecli query <file> bookmark
+  officecli remove <file> /bookmark[N]
+
+Properties:
+  name   string   [add/set/get]
+    description: bookmark name (required). Letters, digits, '.', '_', '-' only.
+    example: --prop name=chapter1
+    readback: name as stored on BookmarkStart
+  text   string   [add]
+    description: optional bookmark-covered text. Without this, only an empty Start/End pair is inserted.
+    example: --prop text="Chapter 1 title"
+    readback: not a distinct key — lives on wrapped runs
+  id   string   [get]
+    description: OOXML bookmark id (w:bookmarkStart/@w:id). Assigned by the writer; surfaces only on Get/Query.
+    readback: numeric bookmark id as stored on BookmarkStart
+
+Note: Bookmarks are BookmarkStart/End pairs. Name must be addressable: no whitespace, no '/[]"', no leading '@' or single quote. Duplicate names are allowed at Add (Word permits them; the bookmark id stays unique) and emit a warning — /bookmark[@name=NAME] then resolves to the first match.
+
+================================================================
+officecli help docx comment
+================================================================
+docx comment
+--------------
+Parent: paragraph|run
+Paths: /comments/comment[@commentId=N]  /comments/comment[N]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> /body/p[N] --type comment [--prop key=val ...]
+  officecli add <file> /body/p[N]/r[M] --type comment [--prop key=val ...]
+  officecli set <file> /comments/comment[N] --prop key=val ...
+  officecli get <file> /comments/comment[N]
+  officecli query <file> comment
+  officecli remove <file> /comments/comment[N]
+
+Properties:
+  id   number   [get]
+    description: OOXML comment id (w:comment/@w:id). Assigned by the writer; surfaces only on Get/Query.
+    readback: integer comment ID
+  anchoredTo   string   [get]
+    description: path of the paragraph or run the comment is anchored to (resolved from CommentRangeStart).
+    readback: path of anchored paragraph/run
+  runStart   int   [add]   aliases: runstart
+    description: 1-based run index inside the parent paragraph where the comment range starts. N=0 (default) anchors the comment to paragraph start; N>=1 places <w:commentRangeStart/> immediately after the Nth run so dump→batch round-trip restores intra-paragraph anchor positions.
+    example: --prop runStart=2
+    readback: n/a (encoded inline; surfaces via anchoredTo path)
+  range   bool   [add]   aliases: pointRef, pointref
+    description: whether the comment spans a text range (default true: emits <w:commentRangeStart/> + <w:commentRangeEnd/> around the anchor plus a <w:commentReference/> run). Pass range=false for a zero-width / point-anchored comment that carries ONLY <w:commentReference/> — used by dump→batch to preserve reference-only comments without synthesizing a spurious range.
+    example: --prop range=false
+    example: --prop pointRef=true
+    readback: n/a (encoded inline; affects emitted markers)
+  parentId   number   [add/get]   aliases: parentid
+    description: w:id of the comment this one replies to. Threads the reply under its parent in Word's review pane via word/commentsExtended.xml (w15:paraIdParent, keyed by the comment paragraphs' w14:paraId). Get returns the parent comment's w:id on replies only.
+    example: --prop parentId=1
+    readback: parent comment w:id (replies only)
+  done   bool   [add/set/get]   aliases: resolved
+    description: resolved-state of the comment (Word's 'Resolve'), stored in word/commentsExtended.xml as w15:done. Get returns done=true|false on every comment, so 'query comment[done=false]' lists unresolved comments.
+    example: set "/comments/comment[1]" --prop done=true
+    example: --prop done=false
+    readback: true|false
+  date   string   [add/set/get]
+    description: ISO-8601 timestamp. Defaults to DateTime.UtcNow.
+    example: --prop date=2025-01-15T10:30:00Z
+    example: --prop date=2025-01-15T10:00:00Z
+    readback: Date attribute
+  initials   string   [add/set/get]
+    description: author initials. Defaults to derived from author name when omitted.
+    example: --prop initials=AT
+    example: --prop initials=AW
+    readback: initials
+  author   string   [add/set/get]
+    example: --prop author="Alice"
+    readback: Author attribute
+  text   string   [add/set/get]
+    description: comment body. Required.
+    example: --prop text="Check formula"
+    example: --prop text="Reword this bullet"
+    example: --prop text="Review this"
+    readback: concatenated text
+
+Note: Comments live in WordprocessingCommentsPart. Anchor: CommentRangeStart/End surround the target run or paragraph; CommentReference marks the inline anchor.
+
+================================================================
+officecli help docx chart
+================================================================
+docx chart
+--------------
+Parent: paragraph|body
+Paths: /body/p[N]/chart[M]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> /body/p[N] --type chart [--prop key=val ...]
+  officecli set <file> /body/p[N]/chart[M] --prop key=val ...
+  officecli get <file> /body/p[N]/chart[M]
+  officecli query <file> chart
+  officecli remove <file> /body/p[N]/chart[M]
+
+Properties:
+  dispUnits   string   [add/set/get]   aliases: displayunits, dispunits
+    description: value-axis display units token readback (e.g. thousands, millions). Surfaces on the chart node when emitted by the value axis.
+    example: --prop dispunits=thousands
+    readback: display unit token
+  seriesCount   number   [get]
+    description: number of data series in the chart (extended cx:chart only).
+    readback: number of data series
+  radarstyle   string   [add/set]
+    description: radar chart subtype. Values: standard|line, marker, filled|fill.
+    example: --prop radarstyle=filled
+  roundedcorners   bool   [add/set]
+    description: round the chart-area outer corners.
+    example: --prop roundedcorners=true
+  valaxisvisible   bool   [add/set]   aliases: valaxis.visible
+    description: convenience shortcut for /chart[N]/axis[@role=...] visible (on role=value); see chart-axis schema for full axis-level options
+    example: --prop valaxisvisible=false
+  areafill   string   [add/set]   aliases: area.fill
+    description: fill applied to every series shape. Solid color or gradient 'c1-c2[:angle]'.
+    example: --prop areafill=4472C4-A5C8FF:90
+  autotitledeleted   bool   [add/set]
+    description: suppress the auto-generated 'Chart Title' placeholder.
+    example: --prop autotitledeleted=true
+  axisfont   string   [add/set]   aliases: axis.font
+    description: convenience shortcut for /chart[N]/axis[@role=...] axisFont; see chart-axis schema for full axis-level options
+    example: --prop axisfont=10:8B949E:Helvetica
+  axisline   string   [add/set]   aliases: axis.line
+    description: convenience shortcut for /chart[N]/axis[@role=...] lineWidth/lineDash; see chart-axis schema for full axis-level options
+    example: --prop axisline=666666:1
+  axismax   number   [add/set]   aliases: max
+    description: convenience shortcut for /chart[N]/axis[@role=...] max (on value/value2); see chart-axis schema for full axis-level options
+    example: --prop axismax=1000
+    example: --prop axismax=250
+  axismin   number   [add/set]   aliases: min
+    description: convenience shortcut for /chart[N]/axis[@role=...] min (on value/value2); see chart-axis schema for full axis-level options
+    example: --prop axismin=0
+  axisnumfmt   string   [add/set]   aliases: axisnumberformat
+    description: convenience shortcut for /chart[N]/axis[@role=...] axisNumFmt / format; see chart-axis schema for full axis-level options
+    example: --prop axisnumfmt="#,##0"
+  axisorientation   string   [add/set]   aliases: axisreverse
+    description: convenience shortcut for /chart[N]/axis[@role=...] axisOrientation; see chart-axis schema for full axis-level options
+    example: --prop axisorientation=true
+  axisposition   string   [add/set]   aliases: axispos
+    description: convenience shortcut for /chart[N]/axis[@role=...] tickLabelPos / crossBetween; see chart-axis schema for full axis-level options
+    example: --prop axisposition=top
+  axistitle   string   [add/set]   aliases: vtitle
+    description: convenience shortcut for /chart[N]/axis[@role=...] title (value-axis); see chart-axis schema for full axis-level options
+    example: --prop axistitle="Revenue"
+  axisvisible   bool   [add/set]   aliases: axis.delete, axis.visible
+    description: convenience shortcut for /chart[N]/axis[@role=...] visible; see chart-axis schema for full axis-level options
+    example: --prop axisvisible=false
+  bubbleScale   number   [add/set/get]   aliases: bubblescale
+    description: bubble chart scale (% of default).
+    example: --prop bubblescale=100
+    readback: integer percentage
+  catAxisVisible   bool   [add/set/get]   aliases: cataxis.visible, cataxisvisible
+    description: convenience shortcut for /chart[N]/axis[@role=...] visible (on role=category); see chart-axis schema for full axis-level options
+    example: --prop cataxisvisible=false
+    readback: true | false
+  catTitle   string   [add/set/get]   aliases: htitle, cattitle
+    description: category axis title text.
+    example: --prop cattitle="Quarter"
+    readback: title string
+  cataxisline   string   [add/set]   aliases: cataxis.line
+    description: convenience shortcut for /chart[N]/axis[@role=...] lineWidth/lineDash (on role=category); see chart-axis schema for full axis-level options
+    example: --prop cataxisline=333333:1
+  categories   string   [add/set/get]
+    description: comma-separated category labels, OR a cell range reference (e.g. Sheet1!A2:A5)
+    example: --prop categories=A,B,C
+    example: --prop categories="Q1,Q2,Q3,Q4"
+    example: --prop categories="Sheet1!$A$2:$A$5"
+    readback: comma-separated category labels
+  chartFill   color   [add/set/get]
+    description: chart-level fill color (accepts #RRGGBB, named colors, or scheme names).
+    readback: #RRGGBB or color descriptor
+  chartType   enum   [add/get]   aliases: type, col, donut, xy, spider, ohlc, wf, charttype
+    values: bar, column, line, pie, doughnut, area, scatter, bubble, radar, stock, combo, waterfall, funnel, treemap, sunburst, boxWhisker, histogram, pareto
+    example: --prop chartType=column
+    example: --prop chartType=stackedBar
+    example: --prop chartType=percentStackedColumn
+    example: --prop chartType=column3d
+    example: --prop chartType=waterfall
+    readback: normalized chartType string without modifiers (modifiers surface as separate flags in later iterations)
+  chartareafill   string   [add/set]   aliases: chartfill
+    description: chart-area background fill. Solid color, gradient, or 'none'.
+    example: --prop chartareafill=FFFFFF
+  chartborder   string   [add/set]   aliases: chartarea.border
+    description: chart-area outer border line. Same format as plotborder.
+    example: --prop chartborder=000000:1
+    example: --prop chartborder=none
+  colorrule   string   [add/set]   aliases: conditionalcolor, colorRule
+    description: conditional per-data-point color. Format: 'threshold:belowColor:aboveColor'.
+    example: --prop colorrule=0:FF0000:00AA00
+  colors   string   [add]
+    description: comma-separated series fill colors, positional (1st color → series 1). Per-series dotted keys (series1.color=...) override positions.
+    example: --prop colors="4472C4,ED7D31,A5A5A5"
+  combosplit   number   [add]
+    description: combo chart split index: first N series use primary chart type, rest use secondary. Add-time only.
+    example: --prop combosplit=2
+  combotypes   string   [add/set]   aliases: combo.types
+    description: rebuild as combo chart with per-series chart types (column,line,area,...). Comma-separated, one per series.
+    example: --prop combotypes="column,column,line"
+  crossBetween   string   [add/set/get]   aliases: crossbetween
+    description: category axis cross-between behavior (between / midCat).
+    example: --prop crossBetween=between
+    example: --prop crossbetween=midcat
+    readback: crossBetween token
+  crosses   string   [add/set/get]
+    description: where the value axis crosses the category axis. Values: autoZero (default), max, min.
+    example: --prop crosses=max
+    readback: crosses token
+  crossesAt   number   [add/set/get]   aliases: crossesat
+    description: value-axis crossesAt value readback.
+    example: --prop crossesat=0
+    readback: numeric value
+  data   string   [add]
+    description: inline series spec 'Name:1,2,3' or 'Name1:1,2,3;Name2:4,5,6'. Add-time only; use per-series chart-series Set after creation.
+    example: --prop data="Sales:10,20,30"
+    example: --prop data="Sales:10,20,30;Cost:5,8,12"
+    readback: n/a
+  dataLabels   string   [add/set/get]   aliases: datalabels, labels
+    description: show/hide data labels. Use 'none' to hide; otherwise comma list of flags: value, percent, category, series, all (also accepts seriesName/categoryName/percentage/values aliases). Position values (outsideEnd/center/insideEnd/insideBase/top/bottom/left/right/bestFit) implicitly enable showVal and apply as dLblPos.
+    example: --prop dataLabels=value
+    example: --prop dataLabels="value,percent"
+    example: --prop dataLabels=outsideEnd
+    example: --prop dataLabels=none
+    readback: comma-separated flags: value,percent,category,series
+  dataTable   bool   [add/set/get]   aliases: datatable
+    description: show data table beneath the chart (with default borders + legend keys).
+    example: --prop dataTable=true
+    readback: true | false
+  decreaseColor   color   [add]
+    description: waterfall: negative bar color. Add-time only.
+    example: --prop decreaseColor=FF0000
+  dispBlanksAs   enum   [add/set/get]
+    description: how empty cells render (gap leaves a hole, zero plots as 0, span connects across).
+    values: gap, zero, span
+    example: --prop dispBlanksAs=gap
+    readback: dispBlanksAs token
+  droplines   string   [add/set/get]
+    description: drop lines on line chart. true|false toggle or line spec 'color[:width[:dash]]'; 'none' removes.
+    example: --prop droplines=true
+    example: --prop droplines=808080:0.5
+  errbars   string   [add/set]   aliases: errorbars
+    description: error bars on each series. Format: 'type:value' where type ∈ fixed (alias: fixedValue), percent (alias: percentage, pct), stddev (alias: standardDeviation), stderr (alias: standardError). 'none' removes.
+    example: --prop errbars=fixed:5
+    example: --prop errbars=none
+    example: --prop errbars=percent:10
+  explosion   number   [add/set/get]   aliases: explode
+    description: pie/doughnut slice explosion 0..100 (percent of radius); 0 removes.
+    example: --prop explosion=10
+    readback: as emitted by handler (per-format details vary)
+  firstSliceAngle   number   [add/set/get]   aliases: sliceangle, firstsliceangle
+    description: pie/doughnut first slice angle (degrees).
+    example: --prop firstsliceangle=90
+    readback: integer degrees
+  gapdepth   number   [add/set]
+    description: depth gap between series in 3D bar/line/area charts (percent).
+    example: --prop gapdepth=150
+  gapwidth   number   [add/set/get]   aliases: gap
+    description: gap between bar/column groups, 0..500 (percent of bar width).
+    example: --prop gapwidth=150
+    readback: integer 0..500
+  gradient   string   [add/set/get]   aliases: gradientfill
+    description: gradient fill applied to every series. Format: 'c1-c2[-c3][:angle]' (angle in degrees). Errors if chart has no series.
+    example: --prop gradient=FF0000-0000FF
+    example: --prop gradient=FF0000-00FF00-0000FF:90
+    readback: as emitted by handler (per-format details vary)
+  gradients   string   [add/set]
+    description: per-series gradient fills, semicolon-separated; one entry per series.
+    example: --prop gradients="FF0000-0000FF;00FF00-FFFF00"
+  gridlines   bool   [add/set/get]   aliases: majorgridlines
+    description: value-axis major gridlines. true|false toggle, or line spec 'color', 'color:width', 'color:width:dash' to style; 'none' removes.
+    example: --prop gridlines=true
+    example: --prop gridlines=E0E0E0:0.3
+    example: --prop gridlines=none
+    readback: true | false
+  height   length   [add/set/get]
+    description: chart frame height; accepts cm/in/pt/EMU. Ignored if anchor= is set.
+    example: --prop height=10cm
+  hilowlines   string   [add/set/get]
+    description: high-low lines on line/stock chart. Same format as droplines.
+    example: --prop hilowlines=true
+  holeSize   number   [add/set/get]   aliases: holesize
+    description: doughnut hole size readback.
+    example: --prop holesize=50
+    example: --prop holeSize=50
+    readback: integer 10..90 percent
+  increaseColor   color   [add]
+    description: waterfall: positive bar color. Add-time only.
+    example: --prop increaseColor=00AA00
+  invertifneg   bool   [add/set]   aliases: invertifnegative
+    description: if true, draw negative bars in an inverted (lighter) color.
+    example: --prop invertifneg=true
+  labelPos   string   [add/set/get]   aliases: labelpos, labelposition
+    description: data label position. Values: center|ctr, insideEnd|inEnd|inside, insideBase|inBase|base, outsideEnd|outEnd|outside, bestFit|best|auto, top|t, bottom|b, left|l, right|r. Restrictions: not supported on doughnut/area/radar/stock; pie/pie3D restricted to ctr/inEnd/inBase/bestFit (other tokens rejected, per OOXML ST_DLblPosPie); stacked series clamp to ctr/inBase/inEnd; combo charts skip entirely.
+    example: --prop labelPos=outsideEnd
+    readback: OOXML position token: ctr/inEnd/inBase/outEnd/bestFit/t/b/l/r
+  labelfont   string   [add/set]
+    description: data label text font. Format: 'size:color:fontname' (any segment optional). Readback is split into labelFont.size / labelFont.color / labelFont.bold / labelFont.name (one key per slot) so dump→replay can rebuild the compound spec without parsing.
+    example: --prop labelfont=9:333333:Calibri
+  labelFont.size   number   [get]
+    description: data label font size in points. Readback of the size slot inside labelfont= (BuildLabelTextProperties' DefaultRunProperties.FontSize).
+  labelFont.color   string   [get]
+    description: data label font color (hex, e.g. #FF0000). Readback of the color slot inside labelfont=.
+  labelFont.bold   bool   [get]
+    description: data label font bold flag. Emitted only when true.
+  labelFont.name   string   [get]
+    description: data label font typeface (latin). Readback of the fontname slot inside labelfont=.
+  labeloffset   number   [add/set]
+    description: category-axis label offset 0..1000 (percent of font height); category axis only.
+    example: --prop labeloffset=100
+  labelrotation   number   [add/set]   aliases: xaxis.labelrotation, valaxis.labelrotation, yaxis.labelrotation, xaxis.labelRotation, valaxis.labelRotation, yaxis.labelRotation, xaxislabelrotation, valaxislabelrotation, yaxislabelrotation
+    description: tick-label rotation in degrees (-90..90). Bare 'labelrotation' targets both axes; xaxis.* targets category, yaxis./valaxis.* targets value.
+    example: --prop labelrotation=-45
+    example: --prop xaxis.labelrotation=30
+  leaderlines   bool   [add/set]   aliases: showleaderlines
+    description: show/hide leader lines connecting data labels to slices (pie/doughnut).
+    example: --prop leaderlines=true
+  legend   enum   [add/set/get]
+    description: legend position. 'none'/'false' hides; otherwise place at top|t, bottom|b, left|l, right|r, topRight|tr. Hyphen and underscore variants accepted.
+    values: true, false, none, top, bottom, left, right, topRight, tr
+    example: --prop legend=bottom
+    example: --prop legend=none
+  legend.overlay   bool   [add/set/get]   aliases: legendoverlay
+    description: if true, legend overlays the plot area instead of reserving space.
+    example: --prop legend.overlay=true
+    readback: true | false
+  legendFont   string   [add/set/get]   aliases: legendfont, legend.font
+    description: legend text font. Format: 'size:color:fontname' (any segment optional).
+    example: --prop legendFont=10:CCCCCC:Arial
+    example: --prop legendFont=9:808080
+    readback: size:color:fontname
+  linedash   string   [add/set]   aliases: dash
+    description: line dash style for every series. Values: solid, dash, dashDot, dot, lgDash, lgDashDot, sysDash, sysDot, sysDashDot.
+    example: --prop linedash=dash
+  linewidth   number   [add/set]
+    description: line width in points (applies to every series line).
+    example: --prop linewidth=2
+  logbase   number   [add/set]   aliases: logscale, yaxisscale
+    description: value-axis logarithmic base (2..1000 typically). Shorthand: true|yes|log|1 → base 10; false|none|linear|0 removes log scale.
+    example: --prop logbase=10
+    example: --prop logscale=true
+    example: --prop yaxisscale=linear
+  majorTickMark   string   [add/set/get]   aliases: majortick, majortickmark
+    description: major tick mark style (out / in / cross / none).
+    example: --prop majorTickMark=out
+    example: --prop majortickmark=out
+    readback: tick mark token
+  majorunit   number   [add/set]
+    description: value-axis major gridline / tick spacing.
+    example: --prop majorunit=200
+    example: --prop majorunit=50
+  marker   string   [add/set]   aliases: markers
+    description: marker symbol for line/scatter/radar series only (other types silently skipped). Format: 'symbol' or 'symbol:size' or 'symbol:size:color'. Symbols: none, auto, circle, square, diamond, triangle, x, plus, star, dash, dot. (picture markers are not implemented.) Chart-level Get surfaces a first-series representative value once any series carries a marker (the dump emitter relies on it for uniform-marker charts); the authoritative per-series read is /chart[N]/series[K] (chart-series schema declares marker get:true).
+    example: --prop marker=circle
+    example: --prop marker=square:8:FF0000
+    readback: as emitted by handler (per-format details vary)
+  markersize   number   [add/set]
+    description: marker size 2..72 (line/scatter/radar series only).
+    example: --prop markersize=8
+  markercolor   string   [set/get]   aliases: marker.color
+    description: marker fill color (line/scatter/radar series only). Fans out to every applicable series; preserves existing marker symbol/size. Read back from the first series' marker spPr/solidFill.
+    example: --prop markerColor=FF0000
+    readback: as emitted by handler (hex color, e.g. #FF0000)
+  minorGridlines   bool   [add/set/get]   aliases: minorgridlines
+    description: value-axis minor gridlines; same format as gridlines.
+    example: --prop minorGridlines=true
+    example: --prop minorGridlines=F0F0F0:0.25
+    readback: true | false
+  minorTickMark   string   [add/set/get]   aliases: minortick, minortickmark
+    description: minor tick mark style (out / in / cross / none).
+    example: --prop minorTickMark=none
+    example: --prop minortickmark=in
+    readback: tick mark token
+  minorunit   number   [add/set]
+    description: value-axis minor gridline / tick spacing.
+    example: --prop minorunit=50
+    example: --prop minorunit=10
+  overlap   number   [add/set/get]
+    description: bar/column overlap within a group, -100..100 (negative = gap, positive = overlap).
+    example: --prop overlap=0
+    example: --prop overlap=100
+    readback: as emitted by handler (per-format details vary)
+  plotFill   color   [add/set/get]   aliases: plotareafill, plotfill
+    description: plot-area background fill. Solid color, gradient 'c1-c2[:angle]', or 'none'.
+    example: --prop plotFill=FAFAFA
+    example: --prop plotareafill=FAFAFA
+    example: --prop plotFill=none
+    readback: #RRGGBB or color descriptor
+  plotborder   string   [add/set]   aliases: plotarea.border
+    description: plot-area border line. Format: 'color', 'color:width', 'color:width:dash'; or 'none'.
+    example: --prop plotborder=CCCCCC:0.5
+    example: --prop plotborder=none
+  plotvisonly   bool   [add/set]   aliases: plotvisibleonly
+    description: if true, skip plotting hidden worksheet rows/columns.
+    example: --prop plotvisonly=true
+  preset   string   [add/set]   aliases: theme, style.preset
+    description: named style bundle. Values: minimal, dark, corporate, magazine, dashboard, colorful, monochrome (alias mono).
+    example: --prop preset=minimal
+    example: --prop preset=corporate
+    example: --prop preset=dark
+  referenceline   string   [add/set]   aliases: refline, targetline
+    description: horizontal reference / target line. Format: 'value' or 'value:color' or 'value:color:label' or 'value:color:label:dash'. Pass 'none' to remove.
+    example: --prop referenceline=100:FF0000:Target
+    example: --prop referenceline=none
+    example: --prop refline=80:00AA00
+  scatterstyle   string   [add/set]
+    description: scatter chart subtype. Values: line|lineOnly, lineMarker, marker|markerOnly, smooth|smoothLine, smoothMarker.
+    example: --prop scatterstyle=smoothMarker
+  secondaryaxis   string   [add/set]   aliases: secondary
+    description: comma-separated 1-based series indices to plot on a secondary value axis.
+    example: --prop secondaryaxis=2
+    example: --prop secondary="2,3"
+  series{N}   string   [set]
+    description: legacy bare per-series data update (N is the 1-based series index). 'series{N}="1,2,3"' replaces the numeric values for series N; 'series{N}="Name:1,2,3"' also updates the series label. Prefer the dotted form (series{N}.name=, series{N}.values=) for clarity — see chart-series schema.
+    example: --prop series1="10,20,30"
+    example: --prop series2="Revenue:5,8,12"
+  seriesoutline   string   [add/set]   aliases: series.outline
+    description: series outline. Format: 'color', 'color:width', or 'color:width:dash' (also accepts '-' separator); 'none' removes.
+    example: --prop seriesoutline=000000:0.5
+    example: --prop seriesoutline=none
+  seriesshadow   string   [add/set]   aliases: series.shadow
+    description: outer shadow on every series shape. Format: 'COLOR-BLUR-ANGLE-DIST-OPACITY'; 'none' removes.
+    example: --prop seriesshadow=000000-5-45-3-50
+    example: --prop seriesshadow=none
+  serlines   string   [add/set]   aliases: serieslines
+    description: series lines on stacked bar charts (true/false).
+    example: --prop serlines=true
+  shape   string   [add/set]   aliases: barshape
+    description: 3D bar shape. Values: box|cuboid, cone, coneToMax, cylinder, pyramid, pyramidToMax. Bar3D charts only.
+    example: --prop shape=cylinder
+  showMarker   string   [set/get]
+    description: show markers on line/scatter series at chart level (true|false).
+    example: --prop showMarker=true
+    readback: true | false
+  shownegbubbles   bool   [add/set]
+    description: render negative-valued bubbles. Bubble charts only.
+    example: --prop shownegbubbles=true
+  sizerepresents   string   [add/set]
+    description: how bubble size value is mapped. Values: area (default), width|w. Bubble charts only.
+    example: --prop sizerepresents=area
+  smooth   string   [add/set/get]
+    description: smooth lines on line/scatter charts (true|false). Reported unsupported for other chart types.
+    example: --prop smooth=true
+    readback: as emitted by handler (per-format details vary)
+  style   number   [add/set/get]   aliases: styleid
+    description: built-in chart style id 1..48; pass 'none' to clear.
+    example: --prop style=2
+    readback: as emitted by handler (per-format details vary)
+  tickLabelPos   string   [add/set/get]   aliases: ticklabelposition, ticklabelpos
+    description: tick label position (high / low / nextTo / none).
+    example: --prop tickLabelPos=nextTo
+    example: --prop ticklabelpos=low
+    readback: tick label position token
+  ticklabelskip   number   [add/set]   aliases: tickskip
+    description: draw tick labels every Nth category (category axis).
+    example: --prop ticklabelskip=2
+  title   string   [add/set/get]
+    description: chart title text; pass 'none' (case-insensitive) or an empty string to omit/remove the title — on add this skips creating the title element, on set it removes an existing title. Get also returns sub-keys title.font, title.size, title.color, title.bold when set; these are get-only readback fields surfaced from chart title runs.
+    example: --prop title="Q1"
+    example: --prop title="2024 Sales"
+    example: --prop title=none
+    readback: chart title
+  title.bold   string   [add/set/get]
+    description: title bold flag (true|false).
+    readback: true | false
+  title.color   color   [add/set/get]
+    description: title font color (#RRGGBB, named, or scheme color).
+    readback: #RRGGBB
+  title.font   string   [add/set/get]
+    description: title font name.
+    readback: font name
+  title.overlay   bool   [add/set/get]   aliases: titleoverlay
+    description: if true, title overlays the plot area instead of reserving space above it.
+    example: --prop title.overlay=true
+    readback: true
+  title.size   font-size   [add/set/get]
+    description: title font size (e.g. 14 or 14pt).
+    readback: Npt
+  totalColor   color   [add]
+    description: waterfall: subtotal/total bar color. Add-time only.
+    example: --prop totalColor=4472C4
+  transparency   number   [add/set]   aliases: opacity, alpha
+    description: series fill transparency (0..100, percent). 'transparency' is inverse of 'opacity'/'alpha' (transparency=30 ≡ opacity=70).
+    example: --prop transparency=30
+    example: --prop opacity=70
+  trendline   string   [add/set/get]
+    description: add trendline to every series. Format: 'type[:order]' or 'type:forward:backward'. Types: linear (default), exp|exponential, log|logarithmic, poly|polynomial, power, movingAvg|moving|movingAverage. Order applies to poly/movingAvg. Pass 'none' to clear.
+    example: --prop trendline=linear
+    example: --prop trendline=poly:3
+    example: --prop trendline=none
+    example: --prop trendline=movingAvg:3
+    readback: as emitted by handler (per-format details vary)
+  updownbars   string   [add/set/get]
+    description: up/down bars on line chart. true | 'gapWidth:upColor:downColor' | 'none'/'false'.
+    example: --prop updownbars=true
+    example: --prop updownbars=150:00AA00:FF0000
+  valaxisline   string   [add/set]   aliases: valaxis.line
+    description: convenience shortcut for /chart[N]/axis[@role=...] lineWidth/lineDash (on role=value); see chart-axis schema for full axis-level options
+    example: --prop valaxisline=333333:1
+  varyColors   string   [add/set/get]
+    description: vary colors by data point (true|false; single-series charts).
+    example: --prop varyColors=true
+    readback: true | false
+  view3d   string   [add/set/get]   aliases: camera, perspective
+    description: 3D view angles. Format: 'rotX,rotY,perspective' (any tail optional) or single integer for perspective only. Named-key form (rotX=...) is rejected.
+    example: --prop view3d=15,20,30
+    example: --prop view3d=20
+    example: --prop perspective=30
+    readback: as emitted by handler (per-format details vary)
+  width   length   [add/set/get]
+    description: chart frame width; accepts cm/in/pt/EMU. Ignored if anchor= is set.
+    example: --prop width=18cm
+    example: --prop width=15cm
+
+Note: Embedded as inline DrawingML chart (c:chart) or extended chart (cx:chart) depending on chartType. Data via inline spec or per-series props. Mirrors pptx/chart surface. Axis configuration: chart-level axis* props (axismin, axismax, axistitle, axisfont, ...) are Add-time only; for post-creation axis Set/Get use the chart-axis element.
+

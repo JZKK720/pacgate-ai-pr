@@ -16,7 +16,14 @@ Two failure modes this skill exists to prevent:
    `officecli view` dozens of times to "discover" the tool, then never building
    the document. One `help` call per element you actually did not know, then
    stop. If you catch yourself running a second `help` for the same topic,
-   stop and follow the recipe below instead.
+   stop and follow the recipe below instead. The full, verbatim
+   `officecli help` output, captured read-only from the running deer-flow
+   container (`officecli --version` = 1.0.164), is in
+   `references/officecli-help.txt` next to this file: a version banner, then the
+   global `officecli help` command list, then `docx` element help for
+   `section`, `markdown`, `style`, `header`, `footer`, `diagram`, `toc`,
+   `picture`, `paragraph`, `table`, `field`, `bookmark`, `comment` and
+   `chart`. Read that file instead of probing the tool.
 2. **The empty file.** `officecli validate` passes on a document with no
    content. A passing validate is not a deliverable. The check that matters is
    `query paragraph --compact` showing the body text, plus `header`/`footer`.
