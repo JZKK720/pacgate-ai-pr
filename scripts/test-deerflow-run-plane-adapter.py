@@ -280,7 +280,7 @@ class PublishTests(unittest.TestCase):
     def test_repeated_event_is_not_replayed(self):
         client = FakePacgateClient()
         client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
-        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, [{"run_id": "pacgate-run-1", "type": "TOOL_CALL_START", "sequence": 1}]))
         adapter = PacgateRunPlaneAdapter.from_context(
             config={"context": context_with(matterId="matter-123")},
             record=make_record(),
@@ -658,9 +658,9 @@ class RecoveryCursorTests(unittest.TestCase):
         client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
         # First publish of event 1 succeeds, event 2's batch fails with 503, retry succeeds.
         client.add("POST", "/api/runs/pacgate-run-1/engine-events",
-                   FakeResponse(200, {"accepted": 1}),
+                   FakeResponse(200, [{"run_id": "pacgate-run-1", "type": "TOOL_CALL_START", "sequence": 1}]),
                    FakeResponse(503, {}),
-                   FakeResponse(200, {"accepted": 1}))
+                   FakeResponse(200, [{"run_id": "pacgate-run-1", "type": "TOOL_CALL_START", "sequence": 1}]))
         adapter = self._adapter(client)
         adapter.register_run()
         first = adapter.publish_projected([{"type": "RUN_STARTED", "payload": {"runId": "pacgate-run-1", "threadId": "thread-1"}}])
@@ -677,7 +677,7 @@ class RecoveryCursorTests(unittest.TestCase):
     def test_retry_does_not_republish_confirmed_events(self):
         client = FakePacgateClient()
         client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
-        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, [{"run_id": "pacgate-run-1", "type": "TOOL_CALL_START", "sequence": 1}]))
         adapter = self._adapter(client)
         adapter.register_run()
         event = {"type": "TEXT_MESSAGE_START", "payload": {"messageId": "m1", "role": "assistant"}}
@@ -687,7 +687,7 @@ class RecoveryCursorTests(unittest.TestCase):
     def test_unrecoverable_gap_is_marked_not_complete(self):
         client = FakePacgateClient()
         client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
-        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, [{"run_id": "pacgate-run-1", "type": "TOOL_CALL_START", "sequence": 1}]))
         adapter = self._adapter(client)
         adapter.register_run()
         adapter.note_delivery_gap(from_event_id="deerflow:run:ckpt:0:3:TOOL_CALL_END",
@@ -705,7 +705,7 @@ class RecoveryCursorTests(unittest.TestCase):
     def test_evidence_gap_does_not_fabricate_content(self):
         client = FakePacgateClient()
         client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
-        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, [{"run_id": "pacgate-run-1", "type": "TOOL_CALL_START", "sequence": 1}]))
         adapter = self._adapter(client)
         adapter.register_run()
         adapter.note_delivery_gap(from_event_id="a", to_event_id="b", reason="projection_unavailable")
@@ -730,7 +730,7 @@ class RecoveryCursorTests(unittest.TestCase):
     def test_restart_does_not_resend_already_acknowledged_ordinals(self):
         client = FakePacgateClient()
         client.add("POST", "/api/runs/engine", FakeResponse(200, {"runId": "pacgate-run-1"}))
-        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, {"accepted": 1}))
+        client.add("POST", "/api/runs/pacgate-run-1/engine-events", FakeResponse(200, [{"run_id": "pacgate-run-1", "type": "TOOL_CALL_START", "sequence": 1}]))
         adapter = self._adapter(client)
         adapter.register_run()
         adapter.publish_projected([{"type": "RUN_STARTED", "payload": {"runId": "pacgate-run-1", "threadId": "thread-1"}}])

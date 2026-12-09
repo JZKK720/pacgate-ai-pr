@@ -185,6 +185,19 @@ class PacgateRunPlaneAdapter:
             raise RuntimeError(f"{what} failed with status {status}")
         return body
 
+    def _json_list(self, response: Any, what: str) -> list[Any]:
+        # engine-events returns a JSON array of StoredRunEvent, not an object.
+        # Treating it with _json() made every successful batch raise and strand
+        # the pacgate run row in `running` (and skipped the terminal state sync).
+        status = getattr(response, "status_code", 500)
+        try:
+            body = response.json()
+        except Exception:
+            body = None
+        if status >= 400 or not isinstance(body, list):
+            raise RuntimeError(f"{what} failed with status {status}")
+        return body
+
     def _run_path(self, suffix: str = "") -> str:
         run_id = self._binding_run_id()
         return f"/api/runs/{run_id}{suffix}"
@@ -328,7 +341,7 @@ class PacgateRunPlaneAdapter:
             return 0
         path = f"{self._run_path('/engine-events')}?{self._matter_query()}"
         response = self._client.post(path, json={"events": batch})
-        self._json(response, "engine event batch")
+        self._json_list(response, "engine event batch")
         self._seen_event_ids.update(batch_ids)
         return len(batch)
 
