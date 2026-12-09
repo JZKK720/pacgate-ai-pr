@@ -339,7 +339,10 @@ else {
             }
         }
         $prompt = Join-Path $repoRoot 'deploy/client-bundle/patches/deer-flow-prompt.py'
-        if (Test-Path -LiteralPath $prompt) {
+        if (-not (Test-Path -LiteralPath $prompt)) {
+            Write-Fail "deer-flow-prompt.py is missing at $prompt - the prompt half of the deliverable-docx fix is gone and the recipe is unreachable"
+            $badSeed++
+        } else {
             $promptText = [System.IO.File]::ReadAllText($prompt)
             if ($promptText -notmatch 'deliverable-docx') {
                 Write-Fail 'deer-flow-prompt.py does not point at the deliverable-docx skill - the recipe is unreachable'
@@ -349,7 +352,9 @@ else {
             }
         }
         if ($badSeed -eq 0) { Write-Pass 'deliverable-docx skill ships the measured recipe' }
-    }    if ($badSeed -eq 0) {
+    }
+
+    if ($badSeed -eq 0) {
         Write-Pass "all $($dfSeeds.Count) deer-flow seed skill(s) are loadable"
     }
 

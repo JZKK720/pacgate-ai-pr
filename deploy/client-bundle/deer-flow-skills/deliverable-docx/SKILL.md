@@ -38,19 +38,21 @@ Do these five steps in order. Do not interleave inspection with creation.
    officecli create /mnt/user-data/workspace/<name>.docx
    ```
 
-   Then one `officecli batch` with an array. The markdown import MUST be the
-   first item, because `markdown` is add-only and expands to native elements:
+   Then one `officecli batch` with an array, in this fixed order - `section`
+   FIRST, then `markdown` (the markdown command is add-only and expands to
+   native elements):
 
    ```json
-   [{"command":"add","parent":"/","type":"markdown","props":{"src":"/mnt/user-data/workspace/<name>.md"}},
-    {"command":"add","parent":"/","type":"section","props":{"pageWidth":"21cm","pageHeight":"29.7cm","marginTop":"2.2cm","marginBottom":"2.2cm","marginLeft":"2.2cm","marginRight":"2.2cm"}}]
+   [{"command":"add","parent":"/","type":"section","props":{"pageWidth":"21cm","pageHeight":"29.7cm","marginTop":"2.2cm","marginBottom":"2.2cm","marginLeft":"2.2cm","marginRight":"2.2cm"}},
+    {"command":"add","parent":"/","type":"markdown","props":{"src":"/mnt/user-data/workspace/<name>.md"}}]
    ```
 
    Call it: `officecli batch /mnt/user-data/workspace/<name>.docx --input /mnt/user-data/workspace/build-1.json`
 
-   Section before or after markdown both work; put it first so the page geometry
-   is fixed before content is laid out. A4 here; use `pageWidth="21.6cm"
-   pageHeight="27.9cm"` for US Letter.
+   Measured on officecli 1.0.164: section-then-markdown succeeds and yields the
+   section plus the expanded body paragraphs. Keep this order exactly - the
+   page geometry is settled before content is laid out. A4 here; use
+   `pageWidth="21.6cm" pageHeight="27.9cm"` for US Letter.
 
 3. **Style it in a SECOND batch** (after the markdown import, because the import
    is what creates `/styles/Heading1`). This is the one thing that cannot be in
@@ -135,8 +137,8 @@ Then `cp` the file to `/mnt/user-data/outputs/` and call `present_files`.
   batch. Fix the JSON; do not retry the same batch. Use `--best-effort` only
   when you genuinely want partial application.
 - A batch item for `set path=/styles/Heading1` fails if `Heading1` does not
-  exist yet. The markdown import creates it, so **batch 1 = markdown, batch 2 =
-  style/header/footer**. Do not merge them.
+  exist yet. The markdown import creates it, so the style/header/footer batch
+  MUST come after the section+markdown batch. Do not merge them.
 - The sandbox rejects any `/`-prefixed token on a bash command line as an
   unsafe absolute path. Selectors belong in the JSON file, never in the argv.
   `officecli create/validate/close/query/view <path>` take a plain file path and
