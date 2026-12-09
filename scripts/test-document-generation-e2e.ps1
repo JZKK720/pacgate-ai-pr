@@ -357,6 +357,9 @@ try {
 
         # ── 6. The file must EXIST on disk ───────────────────────────────────────
         # $dataRoot/$dataDir were derived before the generation ran (step 2b).
+        # DATA_DIR is /data/tenants and storage_path itself begins with "tenants/", so
+        # the host path is <mount>\<DATA_DIR minus /data>\<storage_path> - i.e. two
+        # "tenants" segments. Do NOT simplify to Join-Path $dataRoot $storage_path.
         $rel = if ($dataDir.StartsWith('/data')) { $dataDir.Substring('/data'.Length).TrimStart('/') } else { $dataDir.TrimStart('/') }
         $onDisk = Join-Path (Join-Path $dataRoot $rel) ($doc.storage_path -replace '/', '\')
         $exists = Test-Path $onDisk

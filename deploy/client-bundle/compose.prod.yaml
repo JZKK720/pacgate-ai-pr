@@ -338,10 +338,11 @@ services:
       # max_recursion_limit (default 1000) and the gateway clamps client-supplied
       # recursion_limit against it at the call site. The old services.py patch and
       # DEERFLOW_MAX_RECURSION_LIMIT / DEERFLOW_MIN_RECURSION_LIMIT are gone.
-      # We set max_recursion_limit: 2000 in deer-flow-config.yaml to keep the
-      # headroom that floor bought: measured 2026-11-07, every client-budgeted run
-      # died at exactly 1000 while the deepest retained success used 937 of 1000.
-      # A client may still ask for less; nothing may exceed 2000.
+      # max_recursion_limit is 800 in deer-flow-config.yaml (2026-12-09): re-measured on
+      # thread 2fd5e02f, three runs burned 1,786 super-steps and hit the old 2000 ceiling
+      # twice with 0 and 1,184 chars of assistant text. 400 default / 800 ceiling keeps
+      # the productive range while stopping a wedged run. A client may still ask for less;
+      # nothing may exceed 800.
       # Pacgate 2026-10-07: mirror max_tokens into extra_body for Ollama targets.
       # langchain-openai renames max_tokens -> max_completion_tokens, which
       # Ollama's /v1 endpoint ignores - background calls (memory updater) then
