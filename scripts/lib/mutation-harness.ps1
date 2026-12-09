@@ -104,8 +104,20 @@ function Invoke-MutationSuite {
     # then dies before testing a single mutation. Ask git for the real git dir
     # instead; fall back to the naive path for non-git exports.
     $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-    $gitDir = (& git -C $repoRoot rev-parse --absolute-git-dir 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $gitDir) { $gitDir = Join-Path $repoRoot '.git' }
+    # A missing git executable (source export / minimal runner) must not
+    # terminate the script before the fallback below can take effect.
+    $gitDir = $null
+    try {
+        $gitDir = (& git -C $repoRoot rev-parse --absolute-git-dir 2>$null)
+        if ($LASTEXITCODE -ne 0) { $gitDir = $null }
+    }
+    catch {
+        $gitDir = $null
+    }
+    if (-not $gitDir) { $gitDir = Join-Path $repoRoot '.git' }
+    # A source export ships a .git directory that is not a real git dir; treat
+    # that as "not a repository" rather than nesting the backup inside it.
+    elseif (-not (Test-Path -LiteralPath $gitDir)) { $gitDir = Join-Path $repoRoot '.git' }
     $backupPath = Join-Path $gitDir 'mutation-guard-backup'
     $recoveredManifest = Join-Path $backupPath 'manifest.json'
     if (Test-Path -LiteralPath $recoveredManifest) {
