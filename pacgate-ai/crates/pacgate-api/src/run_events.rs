@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     run_store::{OwnedDispatchCompletion, RunStore},
     run_types::{
-        CreateRunArtifact, RunActor, RunEventDraft as StoreRunEventDraft, RunEventRedaction,
+        RunActor, RunEventDraft as StoreRunEventDraft, RunEventRedaction,
         RunEventSource, RunScope,
     },
     runs::ValidatedOpenUrl,
@@ -362,7 +362,6 @@ fn dispatch_completion(
         });
     }
 
-    let mut artifacts = Vec::new();
     for candidate in artifact_candidates(&call.tool_name, &result.content)? {
         let source_ref_id = format!(
             "{}:{}:{}",
@@ -386,25 +385,18 @@ fn dispatch_completion(
             lineage["sourceDocumentId"] = json!(source_document_id);
         }
 
-        let artifact = CreateRunArtifact {
-            run_id,
-            scope: scope.clone(),
-            source_ref_id: Some(source_ref_id.clone()),
-            document_id: Some(candidate.document_id),
-            artifact_uri: None,
-            purpose: candidate.purpose.clone(),
-            state: "completed".to_string(),
-            lineage: lineage.clone(),
-        };
-        let payload = json!({
-            "name": "artifact",
-            "runId": run_id,
-            "matterId": scope.matter_id,
+        let artifact_value = json!({
             "sourceRefId": source_ref_id.clone(),
             "documentId": candidate.document_id,
             "purpose": candidate.purpose,
             "state": "completed",
             "lineage": lineage
+        });
+        let payload = json!({
+            "name": "artifact",
+            "runId": run_id,
+            "matterId": scope.matter_id,
+            "value": artifact_value,
         });
         events.push(StoreRunEventDraft {
             run_id,
@@ -416,10 +408,13 @@ fn dispatch_completion(
             event_source: RunEventSource::Engine,
             redaction_class: RunEventRedaction::Safe,
         });
-        artifacts.push(artifact);
+
     }
 
-    Ok(OwnedDispatchCompletion { events, artifacts })
+    Ok(OwnedDispatchCompletion {
+        events,
+        artifacts: Vec::new(),
+    })
 }
 
 struct ArtifactCandidate {
@@ -528,6 +523,7 @@ fn durable_sink_error() -> PacgateError {
 }
 
 fn durable_sink_store_error(error: crate::RunStoreError) -> PacgateError {
+    tracing::error!(error = %error, "durable event sink rejected write");
     match error {
         crate::RunStoreError::LeaseLost => PacgateError::StorageError(
             "durable event append rejected because the run lease was lost".to_string(),
@@ -538,7 +534,10 @@ fn durable_sink_store_error(error: crate::RunStoreError) -> PacgateError {
         crate::RunStoreError::Inactive(status) => PacgateError::StorageError(format!(
             "durable event append rejected because run status is {status}"
         )),
-        _ => durable_sink_error(),
+        other => {
+            tracing::error!(error = %other, "durable event sink failure");
+            durable_sink_error()
+        }
     }
 }
 

@@ -4214,17 +4214,16 @@ async fn run_artifact_reference_is_idempotent_inside_scope() {
         lineage: serde_json::json!({ "source": "test" }),
     };
 
-    let first = fixture
+    fixture
         .store
         .record_artifact(artifact.clone())
         .await
         .expect("record artifact");
-    let retry = fixture
+    fixture
         .store
         .record_artifact(artifact)
         .await
-        .expect("recover artifact");
-    assert_eq!(first.source_ref_id, retry.source_ref_id);
+        .expect("replay the same artifact reference without duplicating the row");
 
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM agent_run_artifacts
@@ -9865,7 +9864,8 @@ async fn deerflow_engine_nested_payload_schemas_accept_safe_references() {
     let registered = response_json(registered).await;
     let run_id =
         Uuid::parse_str(registered["runId"].as_str().expect("public run id")).expect("run UUID");
-    let document_id = Uuid::new_v4();
+    let nested_document = insert_lifecycle_document(&fixture, "engine-nested-ref.docx", 1).await;
+    let document_id = nested_document.id.0;
     let digest = format!("sha256:{}", "c".repeat(64));
     let safe_args = serde_json::to_string(&serde_json::json!({
         "argumentDigest": digest,

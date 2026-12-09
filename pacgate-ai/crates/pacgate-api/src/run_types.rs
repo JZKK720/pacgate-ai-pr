@@ -432,20 +432,6 @@ pub struct StoredRunEvent {
     pub redaction_class: RunEventRedaction,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RunArtifactReference {
-    pub run_id: Uuid,
-    pub tenant_id: TenantId,
-    pub matter_id: MatterId,
-    pub source_ref_id: Option<String>,
-    pub document_id: Option<Uuid>,
-    pub artifact_uri: Option<String>,
-    pub purpose: String,
-    pub state: String,
-    pub lineage: Value,
-}
-
 #[derive(Clone, Debug)]
 pub struct CreateRunArtifact {
     pub run_id: Uuid,

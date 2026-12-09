@@ -162,6 +162,13 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), TenantError> {
             .await
             .map_err(|e| TenantError::Migration(e.to_string()))?;
 
+        let engine_artifact_source_ref =
+            include_str!("../../../migrations/014_engine_artifact_source_ref.sql");
+        sqlx::raw_sql(engine_artifact_source_ref)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| TenantError::Migration(e.to_string()))?;
+
         Ok::<(), TenantError>(())
     }
     .await;

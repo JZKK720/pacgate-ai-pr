@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::run_types::{
     transition_run_status, AgentEngine, CancelRun, ContinueRun, CreateRun, CreateRunArtifact,
-    EngineRunRegistration, EngineStateInput, RunArtifactReference, RunEventDraft,
+    EngineRunRegistration, EngineStateInput, RunEventDraft,
     RunEventRedaction, RunEventSource, RunRecord, RunScope, RunStatus, RunTransitionError,
     StoredRunEvent, EngineStateProjection,
 };
@@ -2193,25 +2193,22 @@ impl RunStore {
         .await?)
     }
 
-    pub async fn record_artifact(
-        &self,
-        input: CreateRunArtifact,
-    ) -> Result<RunArtifactReference, RunStoreError> {
+    pub async fn record_artifact(&self, input: CreateRunArtifact) -> Result<(), RunStoreError> {
         let mut transaction = self.pool.begin().await?;
-        let artifact = record_artifact_in_transaction(&mut transaction, input).await?;
+        record_artifact_in_transaction(&mut transaction, input).await?;
         transaction.commit().await?;
-        Ok(artifact)
+        Ok(())
     }
 }
 
 async fn record_artifact_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     input: CreateRunArtifact,
-) -> Result<RunArtifactReference, RunStoreError> {
+) -> Result<(), RunStoreError> {
     validate_scope(&input.scope)?;
-    if input.document_id.is_none() && input.artifact_uri.is_none() {
+    if input.document_id.is_none() && input.artifact_uri.is_none() && input.source_ref_id.is_none() {
         return Err(RunStoreError::InvalidInput(
-            "an artifact reference requires document_id or artifact_uri".into(),
+            "an artifact reference requires document_id, artifact_uri, or source_ref_id".into(),
         ));
     }
     validate_safe_text("purpose", &input.purpose, 128)?;
@@ -2221,7 +2218,7 @@ async fn record_artifact_in_transaction(
     }
     fetch_scoped_run_for_update(transaction, input.run_id, &input.scope).await?;
 
-    let inserted = if input.source_ref_id.is_some() {
+    if input.source_ref_id.is_some() {
         sqlx::query(
             "INSERT INTO agent_run_artifacts (
                 run_id, tenant_id, matter_id, source_ref_id, document_id,
@@ -2229,9 +2226,7 @@ async fn record_artifact_in_transaction(
              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (run_id, source_ref_id)
              WHERE source_ref_id IS NOT NULL
-             DO NOTHING
-             RETURNING run_id, tenant_id, matter_id, source_ref_id,
-                       document_id, artifact_uri, purpose, state, lineage",
+             DO NOTHING",
         )
         .bind(input.run_id)
         .bind(input.scope.tenant_id.0)
@@ -2242,52 +2237,27 @@ async fn record_artifact_in_transaction(
         .bind(&input.purpose)
         .bind(&input.state)
         .bind(&input.lineage)
-        .fetch_optional(&mut **transaction)
-        .await?
-    } else {
-        Some(
-            sqlx::query(
-                "INSERT INTO agent_run_artifacts (
-                    run_id, tenant_id, matter_id, source_ref_id, document_id,
-                    artifact_uri, purpose, state, lineage
-                 ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)
-                 RETURNING run_id, tenant_id, matter_id, source_ref_id,
-                           document_id, artifact_uri, purpose, state, lineage",
-            )
-            .bind(input.run_id)
-            .bind(input.scope.tenant_id.0)
-            .bind(input.scope.matter_id.0)
-            .bind(input.document_id)
-            .bind(&input.artifact_uri)
-            .bind(&input.purpose)
-            .bind(&input.state)
-            .bind(&input.lineage)
-            .fetch_one(&mut **transaction)
-            .await?,
-        )
-    };
-
-    let row = if let Some(row) = inserted {
-        row
-    } else {
-        sqlx::query(
-            "SELECT run_id, tenant_id, matter_id, source_ref_id,
-                    document_id, artifact_uri, purpose, state, lineage
-             FROM agent_run_artifacts
-             WHERE run_id = $1
-               AND tenant_id = $3
-               AND matter_id = $4
-               AND source_ref_id = $2
-             LIMIT 1",
-        )
-        .bind(input.run_id)
-        .bind(&input.source_ref_id)
-        .bind(input.scope.tenant_id.0)
-        .bind(input.scope.matter_id.0)
-        .fetch_one(&mut **transaction)
-        .await?
-    };
-    row_to_artifact(row)
+        .execute(&mut **transaction)
+        .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO agent_run_artifacts (
+            run_id, tenant_id, matter_id, source_ref_id, document_id,
+            artifact_uri, purpose, state, lineage
+         ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)",
+    )
+    .bind(input.run_id)
+    .bind(input.scope.tenant_id.0)
+    .bind(input.scope.matter_id.0)
+    .bind(input.document_id)
+    .bind(&input.artifact_uri)
+    .bind(&input.purpose)
+    .bind(&input.state)
+    .bind(&input.lineage)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
 }
 
 async fn lock_client_run_key(
@@ -2574,6 +2544,7 @@ async fn append_in_transaction(
             if !stored_events_match_draft(&existing, &draft) {
                 return Err(RunStoreError::EventIdConflict);
             }
+            project_engine_artifact_from_event(transaction, &draft, &run).await?;
             return Ok(existing);
         }
     }
@@ -2629,7 +2600,123 @@ async fn append_in_transaction(
         .bind(draft.redaction_class.as_str())
         .fetch_one(&mut **transaction)
         .await?;
-    row_to_event(inserted)
+    let stored = row_to_event(inserted)?;
+    project_engine_artifact_from_event(transaction, &draft, &run).await?;
+    Ok(stored)
+}
+
+/// Project an engine-published `CUSTOM`/`artifact` event into
+/// `agent_run_artifacts` inside the same transaction as the event insert.
+///
+/// Both call sites (fresh insert and replay of an existing engine event id) must
+/// land here so a retry after a crash still reconciles the reference: the event
+/// insert is idempotent under `engine_event_id`, and the artifact write is
+/// idempotent under `(run_id, source_ref_id)`, so redelivery is a no-op.
+///
+/// The event payload has already passed `validate_custom_artifact`, so the
+/// reference fields are format-checked; this re-checks them because the store
+/// must not trust a draft that bypassed the validator.
+async fn project_engine_artifact_from_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    draft: &RunEventDraft,
+    _run: &RunRecord,
+) -> Result<(), RunStoreError> {
+    if draft.kind != "CUSTOM" || draft.event_source != RunEventSource::Engine {
+        return Ok(());
+    }
+    if draft.payload.get("name").and_then(serde_json::Value::as_str) != Some("artifact") {
+        return Ok(());
+    }
+    let value: &serde_json::Map<String, serde_json::Value> = match draft.payload.get("value") {
+        // External engine boundary: strict object contract.
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => {
+            return Err(RunStoreError::InvalidData(
+                "engine artifact event value must be an object".to_string(),
+            ))
+        }
+        // Internal direct emission: the artifact payload is the payload itself.
+        None => draft.payload.as_object().ok_or_else(|| {
+            RunStoreError::InvalidData(
+                "engine artifact event carries no object payload".to_string(),
+            )
+        })?,
+    };
+    project_engine_artifact(transaction, &draft.scope, draft.run_id, value).await?;
+    Ok(())
+}
+
+async fn project_engine_artifact(
+    transaction: &mut Transaction<'_, Postgres>,
+    scope: &RunScope,
+    run_id: Uuid,
+    value: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), RunStoreError> {
+    let artifact_uri = match value.get("artifactUri") {
+        Some(serde_json::Value::String(uri)) => Some(uri.clone()),
+        _ => None,
+    };
+    let document_id = match value.get("documentId") {
+        Some(serde_json::Value::String(raw)) => Some(
+            Uuid::parse_str(raw).map_err(|_| {
+                RunStoreError::InvalidData(
+                    "engine artifact documentId is not a UUID".to_string(),
+                )
+            })?,
+        ),
+        _ => None,
+    };
+    let source_ref_id = match value.get("sourceRefId") {
+        Some(serde_json::Value::String(raw)) => Some(raw.clone()),
+        _ => None,
+    };
+    if document_id.is_none() && artifact_uri.is_none() && source_ref_id.is_none() {
+        return Err(RunStoreError::InvalidData(
+            "engine artifact event carries no reference".to_string(),
+        ));
+    }
+    let purpose = value
+        .get("purpose")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| RunStoreError::InvalidData("engine artifact is missing purpose".to_string()))?
+        .to_string();
+    let state = value
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| RunStoreError::InvalidData("engine artifact is missing state".to_string()))?
+        .to_string();
+
+    // Engine artifacts are identified by source_ref_id; the unique index on
+    // (run_id, source_ref_id) makes this idempotent under redelivery. Engine
+    // references never invent a URI, so a missing URI stays NULL rather than a
+    // fabricated virtual:// path.
+    // The engine owns the payload shape; the projection preserves the reference
+    // it used to bind rather than re-deriving one. The run's immutable scope is
+    // the matter binding, not a matter id inside the payload.
+    let lineage = serde_json::json!({
+        "engine": "engine",
+        "source": "engine_event",
+        "sourceRefId": value.get("sourceRefId").cloned().unwrap_or(serde_json::Value::Null),
+        "documentId": value.get("documentId").cloned().unwrap_or(serde_json::Value::Null),
+        "artifactUri": value.get("artifactUri").cloned().unwrap_or(serde_json::Value::Null),
+        "purpose": value.get("purpose").cloned().unwrap_or(serde_json::Value::Null),
+        "state": value.get("state").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    record_artifact_in_transaction(
+        transaction,
+        CreateRunArtifact {
+            run_id,
+            scope: scope.clone(),
+            source_ref_id,
+            document_id,
+            artifact_uri,
+            purpose,
+            state,
+            lineage,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 fn validate_event_batch(events: &[RunEventDraft]) -> Result<(), RunStoreError> {
@@ -3067,40 +3154,6 @@ fn row_to_event(row: sqlx::postgres::PgRow) -> Result<StoredRunEvent, RunStoreEr
                 )))
             }
         },
-    })
-}
-
-fn row_to_artifact(row: sqlx::postgres::PgRow) -> Result<RunArtifactReference, RunStoreError> {
-    Ok(RunArtifactReference {
-        run_id: row
-            .try_get("run_id")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        tenant_id: TenantId(
-            row.try_get("tenant_id")
-                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        ),
-        matter_id: MatterId(
-            row.try_get("matter_id")
-                .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        ),
-        source_ref_id: row
-            .try_get("source_ref_id")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        document_id: row
-            .try_get("document_id")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        artifact_uri: row
-            .try_get("artifact_uri")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        purpose: row
-            .try_get("purpose")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        state: row
-            .try_get("state")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
-        lineage: row
-            .try_get("lineage")
-            .map_err(|e| RunStoreError::InvalidData(e.to_string()))?,
     })
 }
 

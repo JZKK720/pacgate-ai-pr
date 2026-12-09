@@ -31,7 +31,7 @@ pub use run_types::{
     transition_run_status, AgentEngine, CancelRun, CancelRunResponse, ContinueRun,
     ContinueRunInput, CreateRun, CreateRunArtifact, CreateRunInput, CreateRunResponse,
     EngineEventBatch, EngineEventInput, EngineRunRegistration, EngineRunResponse, EngineStateInput,
-    EngineStateResponse, RunActor, RunArtifactReference, RunEventDraft, RunEventRedaction,
+    EngineStateResponse, RunActor, RunEventDraft, RunEventRedaction,
     RunEventSource, RunRecord, RunScope, RunStatus, RunTransitionError, StoredRunEvent,
     EngineStateProjection,
 };
