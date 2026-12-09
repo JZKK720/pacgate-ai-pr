@@ -3747,7 +3747,7 @@ async fn run_direct_legacy_secret_error_code_is_normalized_on_read() {
     sqlx::query(
         "UPDATE agent_runs
          SET status = 'failed',
-             error_code = 'sk-direct-database-secret',
+             error_code = 'legacy-direct-error-code',
              error_message = 'legacy unsafe message',
              finished_at = NOW()
          WHERE id = $1",
@@ -3765,7 +3765,7 @@ async fn run_direct_legacy_secret_error_code_is_normalized_on_read() {
     assert_eq!(record.error_code.as_deref(), Some("internal_error"));
     assert_eq!(record.error_message.as_deref(), Some("The run failed."));
     let serialized = serde_json::to_string(&record).expect("serialize legacy direct DB row");
-    assert!(!serialized.contains("sk-direct-database-secret"));
+    assert!(!serialized.contains("legacy-direct-error-code"));
     assert!(!serialized.contains("legacy unsafe message"));
 
     cleanup_fixture(&fixture).await;
