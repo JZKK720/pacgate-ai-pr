@@ -546,7 +546,7 @@ pub async fn open_url_action(
         .run_store
         .append_client_action_idempotent(draft)
         .await
-        .map_err(map_open_url_action_store_error)?;
+        .map_err(|error| map_audit_store_error("open-url", error))?;
     let status = if receipt.created {
         StatusCode::CREATED
     } else {
@@ -591,7 +591,7 @@ fn validate_bounded_text(label: &str, value: &str, max: usize) -> Result<String,
     if trimmed.len() > max {
         return Err(ApiError::bad_request(format!("{label} is too long")));
     }
-    if trimmed.chars().any(|ch| ch.is_control() && ch != '\t') {
+    if trimmed.chars().any(char::is_control) {
         return Err(ApiError::bad_request(format!("{label} contains control characters")));
     }
     Ok(trimmed.to_string())
@@ -653,7 +653,7 @@ pub async fn open_ui_action(
         .run_store
         .append_client_action_idempotent(draft)
         .await
-        .map_err(map_open_url_action_store_error)?;
+        .map_err(|error| map_audit_store_error("openui", error))?;
 
     // The continuation reuses the caller-supplied client run key space with an
     // `openui:` prefix so the audited action and its continuation are always
@@ -2137,10 +2137,10 @@ pub(crate) fn map_store_error(error: RunStoreError) -> ApiError {
     }
 }
 
-fn map_open_url_action_store_error(error: RunStoreError) -> ApiError {
+fn map_audit_store_error(action: &str, error: RunStoreError) -> ApiError {
     match error {
         RunStoreError::Database(error) => {
-            tracing::error!(%error, "failed to persist run open-url audit action");
+            tracing::error!(%error, action, "failed to persist run action audit");
             ApiError::service_unavailable("run action audit is temporarily unavailable")
         }
         RunStoreError::InvalidData(_) => {
