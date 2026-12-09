@@ -62,7 +62,7 @@ $checks = @(
     #
     # A coverage table that omits a component is the same failure class as one
     # with hardcoded verdicts: it reads green because it never looked.
-    [pscustomobject]@{ Component = 'ollama-models.txt';         Needs = 'pull MISSING tags on update';         Any = @('Reconciling Ollama models against ollama-models.txt') }
+    [pscustomobject]@{ Component = 'ollama-models.txt';         Needs = 'pull MISSING tags on update';         Any = @('Reconciling Ollama models for ', 'Reconciling Ollama models against ollama-models.txt') }
     [pscustomobject]@{ Component = 'personas/, patches/*.py';   Needs = 'container restart';                   Any = @('restart deer-flow') }
     [pscustomobject]@{ Component = 'deer-flow-config.yaml';     Needs = 'container restart';                   Any = @('restart deer-flow') }
     # Added 2026-10-13 with deploy/frontend-patches/files/next.config.js. That file

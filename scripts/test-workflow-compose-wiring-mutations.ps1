@@ -179,7 +179,7 @@ Assert-Case 'half-wired detected (A1)' 1 ($inj -and ([System.IO.File]::ReadAllTe
 Write-Host ''
 Write-Host '=== fault 2: wrong-service mount - put it back on deer-flow ===' -ForegroundColor Cyan
 Restore-Baseline
-$inj = Insert-InBlock -Path $prod -Service 'deer-flow' -AfterPattern 'deer-flow-config\.yaml:/app/backend/config\.yaml:ro' -NewLine '      - ./workflows:/app/workflows:ro'
+$inj = Insert-InBlock -Path $prod -Service 'deer-flow' -AfterPattern ':/app/backend/config\.yaml:ro' -NewLine '      - ./workflows:/app/workflows:ro'
 Assert-Case 'wrong-service mount detected (A2)' 1 $inj (Invoke-Guard) 'A2'
 
 Write-Host ''

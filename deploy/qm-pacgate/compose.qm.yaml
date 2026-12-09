@@ -182,7 +182,7 @@ services:
       # publishes `ghcr.io/jzkk720/qm-pacgate-sandbox-local:<release>`, so the pin
       # below is what a client actually runs. The installer still builds a local
       # fallback for a machine that is offline.
-      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.19}
+      LOCAL_SANDBOX_IMAGE: ${LOCAL_SANDBOX_IMAGE:-ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.20}
       FLY_SANDBOX_APP_NAME: pacgate-sandboxes
       # nginx routes the metadata API under /pacgate/; sandbox tools follow suit.
       #
