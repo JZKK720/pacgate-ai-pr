@@ -9,9 +9,11 @@ returns 401 until deer-flow itself is restarted. deer-flow runs for days, so
 this surfaced as "Memory update failed: 401 Unauthorized" in the logs after
 every pacgate-api restart.
 
-Fix: on a 401 response, if we hold email/password credentials, re-login once
-and retry the request. A genuinely-bad credential re-fails with the original
-401 (login raises), so there is no retry loop.
+Fix: on a 401 response, if the token was acquired by password login and those
+credentials are still held, re-login once and retry. A configured
+PACGATE_JWT_TOKEN is a matter-scoped service token: it deliberately has no
+password fallback, because that would silently replace its scope with the
+broader user account.
 """
 
 import os
@@ -40,6 +42,7 @@ class PacgateApiClient:
         )
         self.email = email or os.environ.get("PACGATE_API_EMAIL", "")
         self.password = password or os.environ.get("PACGATE_API_PASSWORD", "")
+        self._service_token_configured = bool(self.jwt_token)
         self._client = httpx.Client(timeout=30.0)
 
         if not self.jwt_token and self.email and self.password:
@@ -58,7 +61,13 @@ class PacgateApiClient:
         performs a login and returns None to mean "retry", and a caller that
         recurses on None can loop forever - that was the 2026-11-05 defect.
         """
-        if resp.status_code != 401 or not (self.email and self.password):
+        # A configured service token must expire closed. Retrying with the
+        # companion password would discard its matter allow-list.
+        if (
+            resp.status_code != 401
+            or self._service_token_configured
+            or not (self.email and self.password)
+        ):
             return resp
         self.jwt_token = self.login(self.email, self.password)
         return None
@@ -103,7 +112,12 @@ class PacgateApiClient:
             )
             if attempt:
                 return resp
-            if resp.status_code != 401 or not (self.email and self.password):
+            # Preserve the exact same boundary in the bounded retry path.
+            if (
+                resp.status_code != 401
+                or self._service_token_configured
+                or not (self.email and self.password)
+            ):
                 return resp
             self.jwt_token = self.login(self.email, self.password)
 

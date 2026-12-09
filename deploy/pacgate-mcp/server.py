@@ -143,12 +143,14 @@ class PacgateApi:
             self.email = os.environ.get("PACGATE_API_EMAIL", "")
             self.password = os.environ.get("PACGATE_API_PASSWORD", "")
             self.jwt_token = os.environ.get("PACGATE_JWT_TOKEN", "")
+            self._service_token_configured = bool(self.jwt_token)
         else:
             # An actor client holds its OWN principal's credential. It never
             # inherits PACGATE_JWT_TOKEN (which is the service token) and never
             # inherits the service email/password.
             self.email, self.password = _actor_credential(actor)
             self.jwt_token = ""
+            self._service_token_configured = bool(_service_token_for(actor))
         self.timeout = float(os.environ.get("PACGATE_MCP_TIMEOUT", "60"))
         self._client = httpx.Client(timeout=self.timeout)
         # An ACTOR holding a scoped service token has no password and must still
@@ -240,11 +242,12 @@ class PacgateApi:
         Without a re-login every tool call 401s from the 24-hour mark until the
         container is recreated.
 
-        Only possible when credentials are held: a deployment configured with
-        PACGATE_JWT_TOKEN alone has nothing to log in with, and keeps the old
-        behaviour (surface the 401 rather than spin).
+        Only possible when the current token was acquired through login. A
+        configured service token has deliberately narrower matter scope, so
+        falling back to its companion password would turn one scoped rejection
+        into a broader user-credential retry.
         """
-        if not (self.email and self.password):
+        if self._service_token_configured or not (self.email and self.password):
             return
         self.jwt_token = self._login()
 
@@ -306,7 +309,12 @@ class PacgateApi:
             return self._client.request(method, f"{self.base_url}{path}", **kwargs)
 
         resp = send()
-        if resp.status_code == 401 and self.email and self.password:
+        if (
+            resp.status_code == 401
+            and not self._service_token_configured
+            and self.email
+            and self.password
+        ):
             logger.info("pacgate-api returned 401; re-authenticating and retrying once")
             self._relogin()
             resp = send()
