@@ -149,7 +149,7 @@ def render_md(md_path: Path, chrome_exe: str, html_dir: Path | None = None) -> t
     print(f"Wrote {html_path}  ({html_path.stat().st_size:,} bytes)")
 
     pdf_path = PDF_DIR / f"{md_path.stem}.pdf"
-    file_url = html_path.resolve().as_uri()
+    file_url = "file:///" + str(html_path).replace("\\", "/").lstrip("/")
     cmd = [
         chrome_exe, "--headless", "--no-sandbox", "--disable-gpu",
         "--no-pdf-header-footer",

@@ -41,7 +41,7 @@ services:
     restart: unless-stopped
 
   pacgate-api:
-    image: ghcr.io/jzkk720/pacgate-api:0.3.20
+    image: ghcr.io/jzkk720/pacgate-api:0.3.19
     healthcheck:
       # No curl and no wget in this image (measured 2026-10-14), so the probe
       # uses bash's /dev/tcp. /health is the one route that needs no auth
@@ -145,7 +145,7 @@ services:
     restart: unless-stopped
 
   deer-flow:
-    image: ghcr.io/jzkk720/deer-flow-pacgate:0.3.20
+    image: ghcr.io/jzkk720/deer-flow-pacgate:0.3.19
     healthcheck:
       # :8001 is the gateway nginx proxies to; /health verified 200.
       test:
@@ -244,7 +244,7 @@ services:
       # 2026-11-24 (2.2.0): mount dropped - loop_detection_middleware.py was rewritten upstream in v2.2.0 (per-run keyed counters).
       - ./patches/deer-flow-sandbox-audit.py:/app/backend/packages/harness/deerflow/agents/middlewares/sandbox_audit_middleware.py:ro
       # 2026-11-24 (2.2.0): recursion clamp is now upstream's. recursion_limit /
-      # max_recursion_limit live in the shipped config (800 ceiling); the gateway
+      # max_recursion_limit live in the shipped config (2000 ceiling); the gateway
       # clamps client values at the call site. See compose.prod.yaml for the measurements.
       # Pacgate 2026-10-07: mirror max_tokens into extra_body for Ollama targets
       # (langchain-openai renames it to max_completion_tokens, which Ollama's
@@ -381,7 +381,7 @@ services:
     restart: unless-stopped
 
   deer-flow-frontend:
-    image: ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.20
+    image: ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.19
     healthcheck:
       # NO bash in this image (only sh), so /dev/tcp is unavailable. It does have
       # node v22, so the probe uses fetch. Verified: exits 0 against :3000 and 1
@@ -423,7 +423,7 @@ services:
     restart: unless-stopped
 
   pacgate-mcp:
-    image: ghcr.io/jzkk720/pacgate-mcp:0.3.20
+    image: ghcr.io/jzkk720/pacgate-mcp:0.3.19
     healthcheck:
       # A real MCP `initialize` handshake, not a TCP connect. The image has no
       # curl; it does have python3, so the probe speaks the protocol and
@@ -501,7 +501,7 @@ services:
     # Models are pre-staged, never downloaded at runtime: HF_HUB_OFFLINE=1 plus a
     # mounted model directory. A client machine must not reach huggingface.co.
     profiles: ["laya"]
-    image: ${LAYA_IMAGE:-ghcr.io/jzkk720/laya-serve:0.3.20}
+    image: ${LAYA_IMAGE:-ghcr.io/jzkk720/laya-serve:0.3.19}
     healthcheck:
       # /health is documented by laya. start_period is long because with
       # LAYA_PRELOAD=1 the first boot loads a 1.2 GB checkpoint into memory, and a
@@ -549,7 +549,7 @@ services:
     restart: unless-stopped
 
   ocr-service:
-    image: ghcr.io/jzkk720/ocr-service:0.3.20
+    image: ghcr.io/jzkk720/ocr-service:0.3.19
     healthcheck:
       # /health verified 200. python3, not curl - the image has no curl.
       # start_period is long on purpose: this service downloads its model on
@@ -570,7 +570,7 @@ services:
     restart: unless-stopped
 
   openviking:
-    image: ghcr.io/jzkk720/openviking-postgres:0.3.20
+    image: ghcr.io/jzkk720/openviking-postgres:0.3.19
     container_name: openviking
     ports:
       - "1933:1933"

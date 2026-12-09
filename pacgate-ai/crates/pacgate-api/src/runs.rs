@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     error::ApiError,
     principal::{Caller, MatterPrincipal},
-    run_events::{open_url_action_draft, openui_action_draft},
+    run_events::open_url_action_draft,
     run_store::{RunStore, RunStoreError},
     run_types::{
         AgentEngine, CancelRun, CancelRunResponse, ContinueRun, ContinueRunInput, CreateRun,
@@ -84,36 +84,6 @@ fn default_open_url_action_type() -> String {
 pub(crate) struct OpenUrlActionResponse {
     pub audit_ref: Uuid,
     pub run_id: Uuid,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct OpenUiActionInput {
-    /// Correlation id supplied by the card interaction. Reused as the continuation
-    /// run clientRunKey so a double-click cannot fork two continuations.
-    pub action_id: String,
-    #[serde(default = "default_open_ui_action_type")]
-    pub action_type: String,
-    /// Human-readable label shown on the clicked control.
-    pub label: String,
-    /// The sanitized prompt the caller wants continued. Kept out of the audit
-    /// event body (the audit stores only its digest) but is the continuation prompt.
-    pub prompt: String,
-    #[serde(default)]
-    pub thread_id: Option<String>,
-}
-
-fn default_open_ui_action_type() -> String {
-    "continue_conversation".to_string()
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct OpenUiActionResponse {
-    pub audit_ref: Uuid,
-    pub run_id: Uuid,
-    pub continuation_run_id: Uuid,
-    pub events_url: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -561,138 +531,6 @@ pub async fn open_url_action(
     ))
 }
 
-const MAX_OPEN_UI_PROMPT_BYTES: usize = 16 * 1024;
-const MAX_OPEN_UI_LABEL_BYTES: usize = 1024;
-const MAX_OPEN_UI_ACTION_ID_BYTES: usize = 256;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut digest = String::with_capacity(7 + 64);
-    digest.push_str("sha256:");
-    for byte in Sha256::digest(bytes) {
-        let _ = write!(&mut digest, "{byte:02x}");
-    }
-    digest
-}
-
-fn validate_open_ui_type(value: &str) -> Result<(), ApiError> {
-    match value {
-        "continue_conversation" | "continue_with_context" => Ok(()),
-        _ => Err(ApiError::bad_request(
-            "actionType must be continue_conversation or continue_with_context",
-        )),
-    }
-}
-
-fn validate_bounded_text(label: &str, value: &str, max: usize) -> Result<String, ApiError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::bad_request(format!("{label} must not be empty")));
-    }
-    if trimmed.len() > max {
-        return Err(ApiError::bad_request(format!("{label} is too long")));
-    }
-    if trimmed.chars().any(|ch| ch.is_control() && ch != '\t') {
-        return Err(ApiError::bad_request(format!("{label} contains control characters")));
-    }
-    Ok(trimmed.to_string())
-}
-
-pub async fn open_ui_action(
-    State(state): State<AppState>,
-    principal: MatterPrincipal,
-    Path(run_id): Path<String>,
-    Query(query): Query<RunScopeQuery>,
-    input: Result<Json<OpenUiActionInput>, JsonRejection>,
-) -> Result<(StatusCode, Json<OpenUiActionResponse>), ApiError> {
-    let Json(input) = input.map_err(|rejection| {
-        ApiError::bad_request(format!(
-            "invalid openui action request: {}",
-            rejection.body_text()
-        ))
-    })?;
-    let run_id = parse_run_id(&run_id)?;
-    let record = locate_scoped_run(
-        &state.run_store,
-        &principal,
-        run_id,
-        query.matter_id.as_deref(),
-    )
-    .await?;
-    validate_open_ui_type(&input.action_type)?;
-    // Keep the action id short enough that the continuation key
-    // (`openui:{actionId}`) stays inside the run-store client_run_key bound.
-    let action_id = validate_bounded_text("actionId", &input.action_id, MAX_OPEN_UI_ACTION_ID_BYTES)?;
-    let label = validate_bounded_text("label", &input.label, MAX_OPEN_UI_LABEL_BYTES)?;
-    let prompt = validate_bounded_text("prompt", &input.prompt, MAX_OPEN_UI_PROMPT_BYTES)?;
-    let thread_id = match input.thread_id.as_deref() {
-        Some(value) => validate_bounded_text("threadId", value, 512)?,
-        None => record.thread_id.clone(),
-    };
-    if record.thread_id != thread_id {
-        // The card is bound to the thread that produced it. A caller must not be
-        // able to redirect an OpenUI action at a different thread by passing one.
-        return Err(ApiError::bad_request(
-            "threadId does not match the run the action was issued against",
-        ));
-    }
-
-    let actor = run_actor(&principal)?;
-    let action_digest = sha256_hex(prompt.as_bytes());
-    let draft = openui_action_draft(
-        run_id,
-        record.scope(),
-        &actor,
-        &action_id,
-        &input.action_type,
-        &label,
-        &action_digest,
-        &thread_id,
-        &action_id,
-    );
-    let receipt = state
-        .run_store
-        .append_client_action_idempotent(draft)
-        .await
-        .map_err(map_open_url_action_store_error)?;
-
-    // The continuation reuses the caller-supplied client run key space with an
-    // `openui:` prefix so the audited action and its continuation are always
-    // correlatable without exposing a second client identity.
-    let continuation_key = format!("openui:{action_id}");
-    let continued = state
-        .run_store
-        .continue_run(ContinueRun {
-            parent_run_id: run_id,
-            scope: record.scope(),
-            actor,
-            thread_id: thread_id.clone(),
-            action_id: action_id.clone(),
-            action_payload: serde_json::json!({
-                "prompt": prompt,
-                "label": label,
-                "actionType": input.action_type,
-                "openuiActionDigest": action_digest,
-            }),
-            client_run_key: continuation_key,
-        })
-        .await
-        .map_err(map_store_error)?;
-
-    let status = if receipt.created {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    Ok((
-        status,
-        Json(OpenUiActionResponse {
-            audit_ref: receipt.audit_ref,
-            run_id,
-            continuation_run_id: continued.run_id,
-            events_url: format!("/api/runs/{}/events", continued.run_id),
-        }),
-    ))
-}
 pub(crate) async fn no_store_run_responses(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let is_run_surface = path == "/api/runs" || path.starts_with("/api/runs/");
