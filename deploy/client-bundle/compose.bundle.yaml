@@ -165,6 +165,11 @@ services:
       PACGATE_API_PASSWORD: ${PACGATE_API_PASSWORD}
       PACGATE_MCP_ACTOR_TOKENS: ${PACGATE_MCP_ACTOR_TOKENS:-}
       PACGATE_MATTER_ID: ${PACGATE_MATTER_ID}
+      # Run-plane bridge. Default shadow: bind runs, record gaps, never block
+      # the graph. Set PACGATE_RUN_PLANE_MODE=required only once a deployment
+      # is known to reach pacgate-api from deer-flow.
+      PACGATE_RUN_PLANE_MODE: ${PACGATE_RUN_PLANE_MODE:-shadow}
+      PACGATE_RUN_PLANE_CANCEL_POLL_MS: ${PACGATE_RUN_PLANE_CANCEL_POLL_MS:-1000}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       DEER_FLOW_EXTENSIONS_CONFIG_PATH: /app/deer-flow-extensions-config.json
       # Allow the browser (via the frontend proxy) to call auth routes. The
@@ -363,6 +368,11 @@ services:
       # interceptor (see compose.prod.yaml). Mounted explicitly so the loaded
       # file is the one in this repo; parity is gated by
       # scripts/test-adapter-mount-parity.ps1.
+      # Pacgate 2026-12-08: run-plane adapter (PacgateRunPlaneAdapter). The
+      # worker imports it lazily and only binds runs whose server-pinned
+      # context carries pacgate_run_plane; unmounted, the worker logs and runs
+      # natively. Bind-mounted so the image needs no rebuild to ship it.
+      - ./patches/pacgate-adapter-run-plane.py:/app/adapters/pacgate_deerflow_adapter/run_plane.py:ro
       - ./patches/pacgate-adapter-virtual-path-interceptor.py:/app/adapters/pacgate_deerflow_adapter/virtual_path_interceptor.py:ro
       # Persist deer-flow's own SQLite state (threads/runs/admin account) across
       # container recreation. Without this, every `docker compose up -d` resets

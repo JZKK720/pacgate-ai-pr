@@ -44,4 +44,8 @@ except RuntimeError:  # deer-flow >= 2.2.0: storage.py raises on instantiation o
 else:
     __all__.append("PacgateMemoryStorage")
 
+from .run_plane import PacgateRunPlaneAdapter
+
+__all__.append("PacgateRunPlaneAdapter")
+
 __version__ = "0.2.0"

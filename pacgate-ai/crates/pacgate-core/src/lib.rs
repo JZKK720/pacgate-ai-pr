@@ -1407,6 +1407,9 @@ use async_trait::async_trait;
 /// Document storage trait — implemented by `FsDocumentStore` in `pacgate-docx`.
 #[async_trait]
 pub trait DocumentStore: Send + Sync {
+    async fn matter_for_document(&self, _id: &DocumentId) -> Result<Option<MatterId>> {
+        Ok(None)
+    }
     async fn read(&self, id: &DocumentId) -> Result<String>;
     async fn read_version(&self, id: &DocumentId, version: u32) -> Result<String>;
     async fn list_for_matter(&self, matter_id: &MatterId) -> Result<Vec<Document>>;

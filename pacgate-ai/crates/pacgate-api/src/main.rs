@@ -3,10 +3,10 @@
 //! Wires the Postgres pool, document store, matter store, tenant store,
 //! LLM router, and agent loop into `AppState`, then starts the Axum server.
 
-use std::sync::Arc;
+use std::{future::IntoFuture, sync::Arc};
 
 use pacgate_agent::{AgentLoop, ToolDispatcher};
-use pacgate_api::{build_router, AppConfig, AppState};
+use pacgate_api::{build_router, AppConfig, AppState, RunStore};
 use pacgate_docx::FsDocumentStore;
 use pacgate_llm::LlmRouter;
 use pacgate_tenant::{run_migrations, MatterStore, TenantStore};
@@ -116,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
         config.jwt_secret.clone(),
         pool.clone(),
     ));
+    let run_store = Arc::new(RunStore::new(pool.clone()));
 
     // Create LLM router with default local config, honoring OLLAMA_BASE_URL and
     // the per-tier model overrides (PACGATE_MODEL_MAIN / _MID / _LOW).
@@ -302,6 +303,7 @@ async fn main() -> anyhow::Result<()> {
         search,
         rag,
         embedding: embed_svc,
+        run_store,
         db: pool,
         // Admission control for the NER detector allocation. Built once and
         // shared by every request through the Arc in AppState. See
@@ -311,13 +313,85 @@ async fn main() -> anyhow::Result<()> {
         )),
     };
 
+    let run_worker = state.run_worker();
+
     // Build and start the Axum server
     let app = build_router(state);
-    let addr = "0.0.0.0:8080";
+    // Port is env-overridable so a scratch instance can run beside a live stack.
+    let addr = std::env::var("PACGATE_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     tracing::info!("Listening on http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    let (shutdown_tx, worker_shutdown) = tokio::sync::watch::channel(false);
+    let mut server_shutdown = shutdown_tx.subscribe();
+
+    // Durable execution is process-owned: HTTP disconnect and PACGATE_AGUI_ENABLED
+    // only affect transport. PACGATE_RUN_WORKER_POLL_MS controls idle polling
+    // (default 250 ms); the worker itself executes one leased Pacgate run at a
+    // time and heartbeats throughout model and tool waits. Retain and supervise
+    // the handle so controlled shutdown can await lease cleanup.
+    let mut worker_handle =
+        tokio::spawn(async move { run_worker.run_until_shutdown(worker_shutdown).await });
+
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            loop {
+                if *server_shutdown.borrow() {
+                    break;
+                }
+                if server_shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .into_future();
+    tokio::pin!(server);
+
+    let server_result = tokio::select! {
+        result = &mut server => {
+            let _ = shutdown_tx.send(true);
+            worker_handle
+                .await
+                .map_err(|error| anyhow::anyhow!("run worker join failed: {error}"))??;
+            result
+        }
+        signal = process_shutdown_signal() => {
+            signal?;
+            let _ = shutdown_tx.send(true);
+            let result = server.await;
+            worker_handle
+                .await
+                .map_err(|error| anyhow::anyhow!("run worker join failed: {error}"))??;
+            result
+        }
+        result = &mut worker_handle => {
+            let _ = shutdown_tx.send(true);
+            let server_result = server.await;
+            result
+                .map_err(|error| anyhow::anyhow!("run worker join failed: {error}"))??;
+            return Err(anyhow::anyhow!(
+                "run worker stopped unexpectedly after server shutdown began: {server_result:?}"
+            ));
+        }
+    };
+    server_result?;
 
     Ok(())
+}
+
+async fn process_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }

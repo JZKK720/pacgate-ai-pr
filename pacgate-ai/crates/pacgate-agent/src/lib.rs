@@ -9,12 +9,14 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use pacgate_core::{
     AgentMessage, CitationRef, DocumentId, LlmTier, MatterId, MessageId, PacgateError, Result,
     ToolCall, ToolResult,
 };
 use pacgate_llm::{ChatMessage, LlmRouter, OaiFunctionDef, OaiTool};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{info, instrument, warn};
 
 pub mod workflow_executor;
@@ -123,6 +125,20 @@ pub struct ToolDispatcher {
     pub search_router: Option<Arc<pacgate_search::SearchRouter>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ToolDispatchContext {
+    pub run_id: uuid::Uuid,
+    pub matter_id: MatterId,
+    pub operation_id: String,
+}
+
+pub fn is_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "generate_docx" | "edit_document" | "replicate_document"
+    )
+}
+
 impl ToolDispatcher {
     /// Case-insensitive `(line_number, context)` for each match, capped at 40.
     ///
@@ -223,6 +239,108 @@ impl ToolDispatcher {
                 }
             }
         }
+    }
+
+    #[instrument(
+        skip(self, context),
+        fields(
+            tool = %call.tool_name,
+            run_id = %context.run_id,
+            operation_id = %context.operation_id
+        )
+    )]
+    pub async fn dispatch_in_run(
+        &self,
+        call: &ToolCall,
+        context: &ToolDispatchContext,
+    ) -> ToolResult {
+        if let Err(error) = self.ensure_matter_scope(call, context).await {
+            warn!(
+                tool = %call.tool_name,
+                run_id = %context.run_id,
+                operation_id = %context.operation_id,
+                error = %error,
+                "tool execution refused by run matter scope"
+            );
+            return ToolResult {
+                tool_call_id: call.id.clone(),
+                content: serde_json::json!({ "error": error.to_string() }),
+                is_error: true,
+            };
+        }
+
+        self.dispatch(call).await
+    }
+
+    async fn ensure_matter_scope(
+        &self,
+        call: &ToolCall,
+        context: &ToolDispatchContext,
+    ) -> Result<()> {
+        if let Some(raw_matter_id) = call.arguments.get("matter_id") {
+            let raw_matter_id = raw_matter_id.as_str().ok_or_else(|| {
+                PacgateError::ValidationError(
+                    "invalid matter_id: expected a UUID string".to_string(),
+                )
+            })?;
+            let matter_id: MatterId = raw_matter_id
+                .parse()
+                .map_err(|e| PacgateError::ValidationError(format!("invalid matter_id: {e}")))?;
+
+            if matter_id != context.matter_id {
+                return Err(PacgateError::ValidationError(format!(
+                    "matter scope violation: tool requested matter {matter_id}, but this run is bound to {}",
+                    context.matter_id
+                )));
+            }
+        }
+
+        let mut document_ids = Vec::new();
+        if let Some(raw_document_id) = call.arguments.get("document_id") {
+            document_ids.push(Self::parse_document_id(raw_document_id, "document_id")?);
+        }
+        if let Some(raw_document_ids) = call.arguments.get("document_ids") {
+            let raw_document_ids = raw_document_ids.as_array().ok_or_else(|| {
+                PacgateError::ValidationError(
+                    "invalid document_ids: expected an array of UUID strings".to_string(),
+                )
+            })?;
+            for (index, raw_document_id) in raw_document_ids.iter().enumerate() {
+                document_ids.push(Self::parse_document_id(
+                    raw_document_id,
+                    &format!("document_ids[{index}]"),
+                )?);
+            }
+        }
+
+        for document_id in document_ids {
+            let persisted_matter_id = self
+                .docs
+                .matter_for_document(&document_id)
+                .await?
+                .ok_or_else(|| {
+                    PacgateError::ValidationError(format!(
+                        "matter scope violation: document {document_id} has no persisted matter scope"
+                    ))
+                })?;
+            if persisted_matter_id != context.matter_id {
+                return Err(PacgateError::ValidationError(format!(
+                    "matter scope violation: document {document_id} belongs to matter {persisted_matter_id}, not {}",
+                    context.matter_id
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn parse_document_id(value: &serde_json::Value, field: &str) -> Result<DocumentId> {
+        let raw_id = value.as_str().ok_or_else(|| {
+            PacgateError::ValidationError(format!("invalid {field}: expected a UUID string"))
+        })?;
+        raw_id
+            .parse()
+            .map_err(|e| PacgateError::ValidationError(format!("invalid {field}: {e}")))
     }
 
     async fn read_document(&self, call: &ToolCall) -> Result<serde_json::Value> {
@@ -654,6 +772,106 @@ pub struct AgentTurnResult {
     pub max_rounds_reached: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct AgentRunContext {
+    pub run_id: uuid::Uuid,
+    pub matter_id: MatterId,
+}
+
+impl AgentRunContext {
+    pub fn operation_id(
+        &self,
+        round_id: &str,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+    ) -> String {
+        let material = serde_json::json!({
+            "run_id": self.run_id,
+            "round_id": round_id,
+            "tool_name": tool_name,
+            "argument_digest": json_digest(arguments),
+        });
+        json_digest(&material)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEventKind {
+    RoundStart {
+        round: u32,
+    },
+    ToolArgs {
+        arguments: serde_json::Value,
+    },
+    ToolStart,
+    ToolEnd {
+        is_error: bool,
+    },
+    RoundEnd {
+        tool_call_count: usize,
+        had_error: bool,
+    },
+    Final {
+        result: AgentTurnResult,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentEventEnvelope {
+    pub engine_event_id: String,
+    pub matter_id: MatterId,
+    pub round_id: String,
+    pub tool_call_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub operation_id: Option<String>,
+    pub argument_digest: Option<String>,
+    pub result_digest: Option<String>,
+    pub kind: AgentEventKind,
+}
+
+impl AgentEventEnvelope {
+    pub fn complete_tool_result(mut self, result: &ToolResult) -> Self {
+        self.kind = AgentEventKind::ToolEnd {
+            is_error: result.is_error,
+        };
+        self.result_digest = Some(json_digest(&result.content));
+        self
+    }
+}
+
+#[async_trait]
+pub trait AgentEventSink: Send + Sync {
+    async fn append(&self, event: AgentEventEnvelope) -> Result<()>;
+
+    async fn append_many(&self, events: Vec<AgentEventEnvelope>) -> Result<()> {
+        for event in events {
+            self.append(event).await?;
+        }
+        Ok(())
+    }
+
+    async fn dispatch_tool(
+        &self,
+        dispatcher: &ToolDispatcher,
+        call: &ToolCall,
+        context: &ToolDispatchContext,
+        dispatch_events: Vec<AgentEventEnvelope>,
+        completion_event: AgentEventEnvelope,
+    ) -> Result<ToolResult> {
+        self.append_many(dispatch_events).await?;
+        let result = dispatcher.dispatch_in_run(call, context).await;
+        self.append(completion_event.complete_tool_result(&result))
+            .await?;
+        Ok(result)
+    }
+}
+
+#[async_trait]
+pub trait RunCancellation: Send + Sync {
+    async fn stop_requested(&self) -> Result<bool>;
+}
+
 pub struct AgentLoop {
     pub router: Arc<LlmRouter>,
     pub dispatcher: Arc<ToolDispatcher>,
@@ -673,18 +891,129 @@ pub struct AgentLoop {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    ToolStart { name: String },
-    ToolEnd { name: String, is_error: bool },
-    RoundStart { round: u32 },
+    ToolStart {
+        name: String,
+    },
+    ToolEnd {
+        name: String,
+        is_error: bool,
+    },
+    RoundStart {
+        round: u32,
+    },
     /// A pre-serialised terminal frame (text / citations / done / error).
     ///
     /// The concrete payload type lives in `pacgate-api`, so it is serialised where
     /// it is known and carried here opaquely. Keeping the final answer on the same
     /// channel as the progress frames is what stops it being dropped when the turn
     /// runs in a detached task.
-    Final { payload: String },
+    Final {
+        payload: String,
+    },
 }
 
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut keys = object.keys().collect::<Vec<_>>();
+            keys.sort_unstable();
+            let fields = keys
+                .into_iter()
+                .map(|key| {
+                    let encoded_key =
+                        serde_json::to_string(key).expect("JSON object key must serialize");
+                    let encoded_value = canonical_json(
+                        object
+                            .get(key)
+                            .expect("JSON object key was collected from the same object"),
+                    );
+                    format!("{encoded_key}:{encoded_value}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{fields}}}")
+        }
+        serde_json::Value::Array(items) => {
+            let items = items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{items}]")
+        }
+        value => serde_json::to_string(value).expect("JSON value must serialize"),
+    }
+}
+
+fn json_digest(value: &serde_json::Value) -> String {
+    let digest = Sha256::digest(canonical_json(value).as_bytes());
+    format!("{digest:x}")
+}
+
+fn tool_event_envelope(
+    context: &AgentRunContext,
+    round_id: &str,
+    call: &ToolCall,
+    kind: AgentEventKind,
+) -> AgentEventEnvelope {
+    let engine_event_id = match &kind {
+        AgentEventKind::ToolArgs { .. } => format!("{}:{}", context.run_id, call.id),
+        AgentEventKind::ToolStart => format!("{}:{}:start", context.run_id, call.id),
+        AgentEventKind::ToolEnd { .. } => format!("{}:{}:end", context.run_id, call.id),
+        _ => unreachable!("tool event envelopes only carry tool event kinds"),
+    };
+    let result_digest = match &kind {
+        AgentEventKind::ToolEnd { .. } => None,
+        _ => None,
+    };
+
+    AgentEventEnvelope {
+        engine_event_id,
+        matter_id: context.matter_id.clone(),
+        round_id: round_id.to_string(),
+        tool_call_id: Some(call.id.clone()),
+        tool_name: Some(call.tool_name.clone()),
+        operation_id: Some(context.operation_id(round_id, &call.tool_name, &call.arguments)),
+        argument_digest: Some(json_digest(&call.arguments)),
+        result_digest,
+        kind,
+    }
+}
+
+fn round_event_envelope(
+    context: &AgentRunContext,
+    round_id: &str,
+    kind: AgentEventKind,
+) -> AgentEventEnvelope {
+    let phase = match &kind {
+        AgentEventKind::RoundStart { .. } => "start",
+        AgentEventKind::RoundEnd { .. } => "end",
+        AgentEventKind::Final { .. } => "final",
+        _ => unreachable!("round event envelopes only carry round or final event kinds"),
+    };
+
+    AgentEventEnvelope {
+        engine_event_id: if matches!(&kind, AgentEventKind::Final { .. }) {
+            format!("{}:final", context.run_id)
+        } else {
+            format!("{}:{round_id}:{phase}", context.run_id)
+        },
+        matter_id: context.matter_id.clone(),
+        round_id: round_id.to_string(),
+        tool_call_id: None,
+        tool_name: None,
+        operation_id: None,
+        argument_digest: None,
+        result_digest: None,
+        kind,
+    }
+}
+
+struct DurableRunControl<'a> {
+    context: &'a AgentRunContext,
+    sink: &'a dyn AgentEventSink,
+    cancellation: &'a dyn RunCancellation,
+}
 
 impl AgentLoop {
     pub fn new(router: Arc<LlmRouter>, dispatcher: Arc<ToolDispatcher>) -> Self {
@@ -696,6 +1025,33 @@ impl AgentLoop {
         }
     }
 
+    async fn append_round_event(
+        control: Option<&DurableRunControl<'_>>,
+        round_id: &str,
+        kind: AgentEventKind,
+    ) -> Result<()> {
+        if let Some(control) = control {
+            let event = round_event_envelope(control.context, round_id, kind);
+            if matches!(&event.kind, AgentEventKind::Final { .. }) {
+                control.sink.append_many(vec![event]).await?;
+            } else {
+                control.sink.append(event).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_run_active(control: Option<&DurableRunControl<'_>>) -> Result<()> {
+        if let Some(control) = control {
+            if control.cancellation.stop_requested().await? {
+                return Err(PacgateError::Internal(anyhow::anyhow!(
+                    "agent run cancelled before the next step"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     #[instrument(skip(self, history, persona_prompt))]
     pub async fn run(
         &self,
@@ -704,8 +1060,14 @@ impl AgentLoop {
         persona_prompt: Option<&str>,
         matter_id: Option<&MatterId>,
     ) -> Result<AgentTurnResult> {
-        self.run_with_router(&self.router, history, user_message, persona_prompt, matter_id)
-            .await
+        self.run_with_router(
+            &self.router,
+            history,
+            user_message,
+            persona_prompt,
+            matter_id,
+        )
+        .await
     }
 
     /// Run one agent turn using an explicit router. Used by the API layer to
@@ -745,6 +1107,59 @@ impl AgentLoop {
         matter_id: Option<&MatterId>,
         progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
     ) -> Result<AgentTurnResult> {
+        self.run_with_router_inner(
+            router,
+            history,
+            user_message,
+            persona_prompt,
+            matter_id,
+            progress,
+            None,
+        )
+        .await
+    }
+
+    /// Run one controlled turn and durably append each event boundary before
+    /// continuing. This is deliberately separate from the lossy progress
+    /// callback used by ordinary chat streaming.
+    #[instrument(skip(self, router, history, persona_prompt, context, sink, cancellation))]
+    pub async fn run_with_router_and_control(
+        &self,
+        router: &Arc<LlmRouter>,
+        history: Vec<AgentMessage>,
+        user_message: &str,
+        persona_prompt: Option<&str>,
+        context: &AgentRunContext,
+        sink: &dyn AgentEventSink,
+        cancellation: &dyn RunCancellation,
+    ) -> Result<AgentTurnResult> {
+        let control = DurableRunControl {
+            context,
+            sink,
+            cancellation,
+        };
+        self.run_with_router_inner(
+            router,
+            history,
+            user_message,
+            persona_prompt,
+            Some(&context.matter_id),
+            None,
+            Some(&control),
+        )
+        .await
+    }
+
+    async fn run_with_router_inner(
+        &self,
+        router: &Arc<LlmRouter>,
+        history: Vec<AgentMessage>,
+        user_message: &str,
+        persona_prompt: Option<&str>,
+        matter_id: Option<&MatterId>,
+        progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
+        control: Option<&DurableRunControl<'_>>,
+    ) -> Result<AgentTurnResult> {
         let llm = router.get(self.tier)?;
         let tools = tool_definitions();
 
@@ -781,12 +1196,32 @@ impl AgentLoop {
             std::collections::HashSet::new();
         let mut consecutive_failed_rounds = 0u32;
         let mut last_model_text: Option<String> = None;
+        let mut rounds_started = 0u32;
 
         for round in 0..self.max_rounds {
+            let round_id = format!("round-{round}");
+            Self::ensure_run_active(control).await?;
+            Self::append_round_event(control, &round_id, AgentEventKind::RoundStart { round })
+                .await?;
+            rounds_started += 1;
             if let Some(emit) = progress {
                 emit(AgentEvent::RoundStart { round });
             }
-            let (content, tool_calls) = llm.complete(messages.clone(), tools.clone()).await?;
+            let (content, tool_calls) = match llm.complete(messages.clone(), tools.clone()).await {
+                Ok(response) => response,
+                Err(error) => {
+                    Self::append_round_event(
+                        control,
+                        &round_id,
+                        AgentEventKind::RoundEnd {
+                            tool_call_count: 0,
+                            had_error: true,
+                        },
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
 
             // Retained so a turn that ends without a closing message can still say
             // something truthful. The model often narrates before calling a tool.
@@ -814,14 +1249,41 @@ impl AgentLoop {
                     // something truthful to say - prefer that over an error.
                     if let Some(ref prior) = last_model_text {
                         let citations = extract_citations(prior.as_str());
-                        return Ok(AgentTurnResult {
+                        let result = AgentTurnResult {
                             message_id: MessageId::new(),
                             content: last_model_text.clone(),
                             citations,
                             tool_calls_made,
                             max_rounds_reached: false,
-                        });
+                        };
+                        Self::append_round_event(
+                            control,
+                            &round_id,
+                            AgentEventKind::RoundEnd {
+                                tool_call_count: 0,
+                                had_error: false,
+                            },
+                        )
+                        .await?;
+                        Self::append_round_event(
+                            control,
+                            &round_id,
+                            AgentEventKind::Final {
+                                result: result.clone(),
+                            },
+                        )
+                        .await?;
+                        return Ok(result);
                     }
+                    Self::append_round_event(
+                        control,
+                        &round_id,
+                        AgentEventKind::RoundEnd {
+                            tool_call_count: 0,
+                            had_error: true,
+                        },
+                    )
+                    .await?;
                     return Err(pacgate_core::PacgateError::LlmError(
                         "the model returned an empty final answer and no tool call \
                          produced any text; there is nothing to show the user"
@@ -830,13 +1292,31 @@ impl AgentLoop {
                 }
 
                 let citations = extract_citations(text);
-                return Ok(AgentTurnResult {
+                let result = AgentTurnResult {
                     message_id: MessageId::new(),
                     content,
                     citations,
                     tool_calls_made,
                     max_rounds_reached: false,
-                });
+                };
+                Self::append_round_event(
+                    control,
+                    &round_id,
+                    AgentEventKind::RoundEnd {
+                        tool_call_count: 0,
+                        had_error: false,
+                    },
+                )
+                .await?;
+                Self::append_round_event(
+                    control,
+                    &round_id,
+                    AgentEventKind::Final {
+                        result: result.clone(),
+                    },
+                )
+                .await?;
+                return Ok(result);
             }
 
             // ── Runaway regeneration detection ────────────────────────────────
@@ -875,6 +1355,15 @@ impl AgentLoop {
                     "the model repeated an identical tool call; asking for the final \
                      answer instead of dispatching it again"
                 );
+                Self::append_round_event(
+                    control,
+                    &round_id,
+                    AgentEventKind::RoundEnd {
+                        tool_call_count: 0,
+                        had_error: false,
+                    },
+                )
+                .await?;
                 break;
             }
 
@@ -905,12 +1394,71 @@ impl AgentLoop {
             // Execute each tool and push results
             let mut round_had_error = false;
             for tc in &tool_calls {
+                Self::ensure_run_active(control).await?;
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolStart {
                         name: tc.tool_name.clone(),
                     });
                 }
-                let result = self.dispatcher.dispatch(tc).await;
+                let result = if let Some(control) = control {
+                    let dispatch_context = ToolDispatchContext {
+                        run_id: control.context.run_id,
+                        matter_id: control.context.matter_id.clone(),
+                        operation_id: control.context.operation_id(
+                            &round_id,
+                            &tc.tool_name,
+                            &tc.arguments,
+                        ),
+                    };
+                    let dispatch_events = vec![
+                        tool_event_envelope(
+                            control.context,
+                            &round_id,
+                            tc,
+                            AgentEventKind::ToolStart,
+                        ),
+                        tool_event_envelope(
+                            control.context,
+                            &round_id,
+                            tc,
+                            AgentEventKind::ToolArgs {
+                                arguments: tc.arguments.clone(),
+                            },
+                        ),
+                    ];
+                    let completion_event = tool_event_envelope(
+                        control.context,
+                        &round_id,
+                        tc,
+                        AgentEventKind::ToolEnd { is_error: false },
+                    );
+                    if is_mutating_tool(&tc.tool_name) {
+                        control
+                            .sink
+                            .dispatch_tool(
+                                &self.dispatcher,
+                                tc,
+                                &dispatch_context,
+                                dispatch_events,
+                                completion_event,
+                            )
+                            .await?
+                    } else {
+                        control.sink.append_many(dispatch_events).await?;
+                        // Read-only work is not covered by the mutating dispatch
+                        // fence, so retain the boundary cancellation check
+                        // between journaling and dispatch.
+                        Self::ensure_run_active(Some(control)).await?;
+                        let result = self.dispatcher.dispatch_in_run(tc, &dispatch_context).await;
+                        control
+                            .sink
+                            .append(completion_event.complete_tool_result(&result))
+                            .await?;
+                        result
+                    }
+                } else {
+                    self.dispatcher.dispatch(tc).await
+                };
                 let is_error = result.content.get("error").is_some();
                 if is_error {
                     round_had_error = true;
@@ -936,6 +1484,16 @@ impl AgentLoop {
                     name: None,
                 });
             }
+
+            Self::append_round_event(
+                control,
+                &round_id,
+                AgentEventKind::RoundEnd {
+                    tool_call_count: tool_calls.len(),
+                    had_error: round_had_error,
+                },
+            )
+            .await?;
 
             // ── Stop retrying calls that cannot succeed ────────────────────────
             //
@@ -988,13 +1546,33 @@ impl AgentLoop {
         // in text. A failure here is NOT fatal: the turn's real work is already done
         // and its tool log is intact, so the error is logged and the turn is still
         // returned with the flag set.
-        let closing = match llm.complete(messages.clone(), Vec::new()).await {
-            Ok((content, _)) => content,
+        let closing_round = rounds_started;
+        let closing_round_id = format!("round-{closing_round}");
+        Self::ensure_run_active(control).await?;
+        Self::append_round_event(
+            control,
+            &closing_round_id,
+            AgentEventKind::RoundStart {
+                round: closing_round,
+            },
+        )
+        .await?;
+        let (closing, closing_had_error) = match llm.complete(messages.clone(), Vec::new()).await {
+            Ok((content, _)) => (content, false),
             Err(e) => {
                 tracing::warn!(error = %e, "the forced final-answer pass failed; returning the turn without a closing message");
-                None
+                (None, true)
             }
         };
+        Self::append_round_event(
+            control,
+            &closing_round_id,
+            AgentEventKind::RoundEnd {
+                tool_call_count: 0,
+                had_error: closing_had_error,
+            },
+        )
+        .await?;
 
         // An EMPTY closing message is not an answer.
         //
@@ -1008,9 +1586,11 @@ impl AgentLoop {
                 // Fall back to whatever the last round's model message said. The
                 // model often explains itself before emitting tool calls, and that
                 // text is real content the user has not seen.
-                last_model_text.filter(|t| !t.trim().is_empty()).or_else(|| {
-                    Some(self.fallback_message(&tool_calls_made, consecutive_failed_rounds))
-                })
+                last_model_text
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        Some(self.fallback_message(&tool_calls_made, consecutive_failed_rounds))
+                    })
             }
         };
 
@@ -1020,13 +1600,22 @@ impl AgentLoop {
             answered = closing.is_some(),
             "agent loop stopped before a natural close; returning the turn produced so far"
         );
-        Ok(AgentTurnResult {
+        let result = AgentTurnResult {
             message_id: MessageId::new(),
             content: closing,
             citations: Vec::new(),
             tool_calls_made,
             max_rounds_reached: true,
-        })
+        };
+        Self::append_round_event(
+            control,
+            &closing_round_id,
+            AgentEventKind::Final {
+                result: result.clone(),
+            },
+        )
+        .await?;
+        Ok(result)
     }
 
     /// A truthful, non-empty message for a turn that ran tools but never produced a
@@ -1173,6 +1762,521 @@ fn extract_citations(text: &str) -> Vec<CitationRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ScopeTrackingStore {
+        document_matter_id: MatterId,
+        reads: Arc<AtomicUsize>,
+        edits: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl pacgate_core::DocumentStore for ScopeTrackingStore {
+        async fn matter_for_document(&self, _: &DocumentId) -> Result<Option<MatterId>> {
+            Ok(Some(self.document_matter_id.clone()))
+        }
+
+        async fn read(&self, _: &DocumentId) -> Result<String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Err(PacgateError::StorageError("test read reached store".into()))
+        }
+
+        async fn read_version(&self, _: &DocumentId, _: u32) -> Result<String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Err(PacgateError::StorageError("test read reached store".into()))
+        }
+
+        async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+
+        async fn find_in(&self, _: &DocumentId, _: &str) -> Result<Vec<pacgate_core::FindResult>> {
+            Ok(Vec::new())
+        }
+
+        async fn create_from_structure(
+            &self,
+            _: &MatterId,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<pacgate_core::Document> {
+            Err(PacgateError::StorageError(
+                "test create reached store".into(),
+            ))
+        }
+
+        async fn apply_edit(
+            &self,
+            _: &DocumentId,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<pacgate_core::Document> {
+            self.edits.fetch_add(1, Ordering::SeqCst);
+            Err(PacgateError::StorageError("test edit reached store".into()))
+        }
+
+        async fn replicate(&self, _: &DocumentId, _: u32) -> Result<Vec<pacgate_core::Document>> {
+            Err(PacgateError::StorageError(
+                "test replicate reached store".into(),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl pacgate_core::WorkflowStore for ScopeTrackingStore {
+        async fn get_prompt(&self, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl pacgate_core::KbStore for ScopeTrackingStore {
+        async fn sanitised_text(&self, _: &DocumentId) -> Result<Option<String>> {
+            Ok(Some(String::new()))
+        }
+
+        async fn search(
+            &self,
+            _: &MatterId,
+            _: &str,
+            _: u32,
+        ) -> Result<Vec<pacgate_core::KbChunk>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn scope_tracking_dispatcher(
+        document_matter_id: MatterId,
+    ) -> (ToolDispatcher, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let edits = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(ScopeTrackingStore {
+            document_matter_id,
+            reads: reads.clone(),
+            edits: edits.clone(),
+        });
+        (
+            ToolDispatcher::new(store.clone(), store.clone(), store),
+            reads,
+            edits,
+        )
+    }
+
+    #[tokio::test]
+    async fn explicit_other_matter_id_is_refused() {
+        let run_matter =
+            MatterId(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
+        let other_matter =
+            MatterId(uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap());
+        let (dispatcher, reads, edits) = scope_tracking_dispatcher(run_matter.clone());
+        let call = ToolCall {
+            id: "call-explicit-matter".into(),
+            tool_name: "edit_document".into(),
+            arguments: serde_json::json!({
+                "matter_id": other_matter.0,
+                "document_id": "33333333-3333-3333-3333-333333333333",
+                "find": "old",
+                "replace": "new"
+            }),
+        };
+        let context = ToolDispatchContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: run_matter,
+            operation_id: "operation-explicit-matter".into(),
+        };
+
+        let result = dispatcher.dispatch_in_run(&call, &context).await;
+
+        assert!(result.is_error);
+        assert!(
+            result
+                .content
+                .to_string()
+                .contains("matter scope violation"),
+            "unexpected refusal: {}",
+            result.content
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(edits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn document_from_other_matter_is_refused_before_store_read() {
+        let run_matter =
+            MatterId(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
+        let other_matter =
+            MatterId(uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap());
+        let (dispatcher, reads, edits) = scope_tracking_dispatcher(other_matter);
+        let call = ToolCall {
+            id: "call-other-document".into(),
+            tool_name: "read_document".into(),
+            arguments: serde_json::json!({
+                "document_id": "33333333-3333-3333-3333-333333333333",
+                "version": 1
+            }),
+        };
+        let context = ToolDispatchContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: run_matter,
+            operation_id: "operation-other-document".into(),
+        };
+
+        let result = dispatcher.dispatch_in_run(&call, &context).await;
+
+        assert!(result.is_error);
+        assert!(
+            result
+                .content
+                .to_string()
+                .contains("matter scope violation"),
+            "unexpected refusal: {}",
+            result.content
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(edits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_missing_document_uuid_is_not_a_scope_bypass() {
+        let run_matter =
+            MatterId(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
+        let (dispatcher, reads, edits) = scope_tracking_dispatcher(run_matter.clone());
+        let context = ToolDispatchContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: run_matter,
+            operation_id: "operation-invalid-document".into(),
+        };
+
+        for arguments in [
+            serde_json::json!({ "version": 1 }),
+            serde_json::json!({ "document_id": "not-a-uuid", "version": 1 }),
+        ] {
+            let call = ToolCall {
+                id: "call-invalid-document".into(),
+                tool_name: "read_document".into(),
+                arguments,
+            };
+            let result = dispatcher.dispatch_in_run(&call, &context).await;
+
+            assert!(result.is_error);
+            assert!(
+                !result
+                    .content
+                    .to_string()
+                    .contains("matter scope violation"),
+                "invalid UUIDs are validation errors, not scope classifications: {}",
+                result.content
+            );
+        }
+
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(edits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mutating_tool_classification_is_exact() {
+        assert!(is_mutating_tool("generate_docx"));
+        assert!(is_mutating_tool("edit_document"));
+        assert!(is_mutating_tool("replicate_document"));
+        assert!(!is_mutating_tool("read_document"));
+        assert!(!is_mutating_tool("list_documents"));
+        assert!(!is_mutating_tool("unknown"));
+    }
+
+    #[test]
+    fn durable_events_keep_model_tool_identity() {
+        let context = AgentRunContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: MatterId(
+                uuid::Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap(),
+            ),
+        };
+        let model_call = ToolCall {
+            id: "model-call-17".to_string(),
+            tool_name: "edit_document".to_string(),
+            arguments: serde_json::json!({
+                "document_id": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "find": "old",
+                "replace": "new"
+            }),
+        };
+
+        let event = tool_event_envelope(
+            &context,
+            "round-2",
+            &model_call,
+            AgentEventKind::ToolArgs {
+                arguments: model_call.arguments.clone(),
+            },
+        );
+
+        assert_eq!(event.tool_call_id, Some(model_call.id.clone()));
+        assert_eq!(
+            event.engine_event_id,
+            format!("{}:{}", context.run_id, model_call.id)
+        );
+        assert_eq!(
+            event.operation_id,
+            Some(context.operation_id("round-2", "edit_document", &model_call.arguments))
+        );
+        assert_eq!(event.round_id, "round-2");
+        assert_eq!(event.matter_id, context.matter_id);
+    }
+
+    #[test]
+    fn operation_id_is_stable_for_one_run_and_call() {
+        let context = AgentRunContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id: MatterId(
+                uuid::Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap(),
+            ),
+        };
+        let arguments =
+            serde_json::json!({"replace": "new", "find": "old", "document_id": "doc-1"});
+        let reordered_arguments =
+            serde_json::json!({"document_id": "doc-1", "find": "old", "replace": "new"});
+
+        let first = context.operation_id("round-2", "edit_document", &arguments);
+        let replayed = context.operation_id("round-2", "edit_document", &reordered_arguments);
+
+        assert_eq!(first, replayed);
+        assert_ne!(
+            first,
+            context.operation_id("round-3", "edit_document", &arguments)
+        );
+        assert_ne!(
+            first,
+            context.operation_id("round-2", "generate_docx", &arguments)
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_tool_end_digests_track_distinct_result_content() {
+        struct DistinctReadStore {
+            matter_id: MatterId,
+        }
+
+        #[async_trait::async_trait]
+        impl DocumentStore for DistinctReadStore {
+            async fn matter_for_document(&self, _: &DocumentId) -> Result<Option<MatterId>> {
+                Ok(Some(self.matter_id.clone()))
+            }
+
+            async fn read(&self, id: &DocumentId) -> Result<String> {
+                Ok(format!("document content for {id}"))
+            }
+
+            async fn read_version(&self, id: &DocumentId, version: u32) -> Result<String> {
+                Ok(format!("document content for {id} version {version}"))
+            }
+
+            async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
+                Ok(Vec::new())
+            }
+
+            async fn find_in(
+                &self,
+                _: &DocumentId,
+                _: &str,
+            ) -> Result<Vec<pacgate_core::FindResult>> {
+                Ok(Vec::new())
+            }
+
+            async fn create_from_structure(
+                &self,
+                _: &MatterId,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<pacgate_core::Document> {
+                Err(PacgateError::StorageError("not used".into()))
+            }
+
+            async fn apply_edit(
+                &self,
+                _: &DocumentId,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<pacgate_core::Document> {
+                Err(PacgateError::StorageError("not used".into()))
+            }
+
+            async fn replicate(
+                &self,
+                _: &DocumentId,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::Document>> {
+                Ok(Vec::new())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl WorkflowStore for DistinctReadStore {
+            async fn get_prompt(&self, _: &str) -> Result<String> {
+                Ok(String::new())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl KbStore for DistinctReadStore {
+            async fn sanitised_text(&self, _: &DocumentId) -> Result<Option<String>> {
+                Ok(None)
+            }
+
+            async fn search(
+                &self,
+                _: &MatterId,
+                _: &str,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::KbChunk>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct RecordingSink {
+            events: std::sync::Mutex<Vec<AgentEventEnvelope>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentEventSink for RecordingSink {
+            async fn append(&self, event: AgentEventEnvelope) -> Result<()> {
+                self.events.lock().unwrap().push(event);
+                Ok(())
+            }
+        }
+
+        struct ActiveRun;
+
+        #[async_trait::async_trait]
+        impl RunCancellation for ActiveRun {
+            async fn stop_requested(&self) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind digest model server");
+        let port = listener.local_addr().unwrap().port();
+        let first_document =
+            DocumentId(uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
+        let second_document =
+            DocumentId(uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap());
+        std::thread::spawn(move || {
+            for request_index in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept digest model request");
+                let mut request = [0u8; 65536];
+                let _ = stream.read(&mut request);
+                let body = if request_index == 0 {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "digest-call-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_document",
+                                            "arguments": serde_json::json!({
+                                                "document_id": first_document,
+                                                "version": 1
+                                            }).to_string()
+                                        }
+                                    },
+                                    {
+                                        "id": "digest-call-2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_document",
+                                            "arguments": serde_json::json!({
+                                                "document_id": second_document,
+                                                "version": 1
+                                            }).to_string()
+                                        }
+                                    }
+                                ]
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "The distinct document results were compared."
+                            }
+                        }]
+                    })
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write digest model response");
+                stream.flush().expect("flush digest model response");
+            }
+        });
+
+        let matter_id =
+            MatterId(uuid::Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap());
+        let store = Arc::new(DistinctReadStore {
+            matter_id: matter_id.clone(),
+        });
+        let dispatcher = Arc::new(ToolDispatcher::new(store.clone(), store.clone(), store));
+        let router = Arc::new(test_router(&format!("http://127.0.0.1:{port}")));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher,
+            tier: LlmTier::Main,
+            max_rounds: 3,
+        };
+        let context = AgentRunContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id,
+        };
+        let sink = RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+
+        agent
+            .run_with_router_and_control(
+                &router,
+                Vec::new(),
+                "compare the two documents",
+                None,
+                &context,
+                &sink,
+                &ActiveRun,
+            )
+            .await
+            .expect("complete distinct-result digest run");
+
+        let events = sink.events.lock().unwrap();
+        let digests = events
+            .iter()
+            .filter(|event| matches!(event.kind, AgentEventKind::ToolEnd { .. }))
+            .map(|event| {
+                event
+                    .result_digest
+                    .clone()
+                    .expect("ToolEnd must carry a result digest")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(digests.len(), 2);
+        assert_ne!(
+            digests[0], digests[1],
+            "successful results with distinct content must not share a digest"
+        );
+    }
 
     #[test]
     fn system_prompt_includes_matter_context() {
@@ -1204,7 +2308,6 @@ mod tests {
 
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     /// Accept exactly one connection and answer with a tool call, forever.
@@ -1266,13 +2369,95 @@ mod tests {
             temperature: 0.1,
         };
         LlmRouter::new(
-            vec![
-                cfg(LlmTier::Main),
-                cfg(LlmTier::Mid),
-                cfg(LlmTier::Low),
-            ],
+            vec![cfg(LlmTier::Main), cfg(LlmTier::Mid), cfg(LlmTier::Low)],
             std::collections::HashMap::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn append_failure_stops_before_tool_dispatch() {
+        struct RejectToolStartSink {
+            batches: std::sync::Mutex<Vec<Vec<&'static str>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentEventSink for RejectToolStartSink {
+            async fn append(&self, event: AgentEventEnvelope) -> Result<()> {
+                if matches!(event.kind, AgentEventKind::ToolStart) {
+                    return Err(PacgateError::StorageError(
+                        "durable TOOL_CALL_START append failed".into(),
+                    ));
+                }
+                Ok(())
+            }
+
+            async fn append_many(&self, events: Vec<AgentEventEnvelope>) -> Result<()> {
+                let labels = events
+                    .iter()
+                    .map(|event| match event.kind {
+                        AgentEventKind::ToolStart => "tool_start",
+                        AgentEventKind::ToolArgs { .. } => "tool_args",
+                        _ => "other",
+                    })
+                    .collect();
+                self.batches.lock().unwrap().push(labels);
+                Err(PacgateError::StorageError(
+                    "durable TOOL_CALL_START batch append failed".into(),
+                ))
+            }
+        }
+
+        struct ActiveRun;
+
+        #[async_trait::async_trait]
+        impl RunCancellation for ActiveRun {
+            async fn stop_requested(&self) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let matter_id =
+            MatterId(uuid::Uuid::parse_str("bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa").unwrap());
+        let (dispatcher, dispatches, _) = scope_tracking_dispatcher(matter_id.clone());
+        let (base, _hits) = spawn_tool_calling_server();
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: Arc::new(dispatcher),
+            tier: LlmTier::Main,
+            max_rounds: 3,
+        };
+        let context = AgentRunContext {
+            run_id: uuid::Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
+            matter_id,
+        };
+        let sink = RejectToolStartSink {
+            batches: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let result = agent
+            .run_with_router_and_control(
+                &router,
+                Vec::new(),
+                "list the matter documents",
+                None,
+                &context,
+                &sink,
+                &ActiveRun,
+            )
+            .await;
+
+        assert!(result.is_err(), "the durable append error must propagate");
+        assert_eq!(
+            dispatches.load(Ordering::SeqCst),
+            0,
+            "tool dispatch must not occur after TOOL_CALL_START persistence fails"
+        );
+        assert_eq!(
+            *sink.batches.lock().unwrap(),
+            vec![vec!["tool_start", "tool_args"]],
+            "controlled dispatch must append START and ARGS in one ordered batch"
+        );
     }
 
     fn dispatcher() -> Arc<ToolDispatcher> {
@@ -1288,16 +2473,28 @@ mod tests {
         #[async_trait::async_trait]
         impl pacgate_core::DocumentStore for NoStore {
             async fn read(&self, _: &DocumentId) -> Result<String> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
             async fn read_version(&self, _: &DocumentId, _: u32) -> Result<String> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
             async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
-            async fn find_in(&self, _: &DocumentId, _: &str) -> Result<Vec<pacgate_core::FindResult>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+            async fn find_in(
+                &self,
+                _: &DocumentId,
+                _: &str,
+            ) -> Result<Vec<pacgate_core::FindResult>> {
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
             async fn create_from_structure(
                 &self,
@@ -1305,7 +2502,9 @@ mod tests {
                 _: &str,
                 _: &serde_json::Value,
             ) -> Result<pacgate_core::Document> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
             async fn apply_edit(
                 &self,
@@ -1315,25 +2514,34 @@ mod tests {
                 _: Option<&str>,
                 _: Option<&str>,
             ) -> Result<pacgate_core::Document> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
-            async fn replicate(&self, _: &DocumentId, _: u32) -> Result<Vec<pacgate_core::Document>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+            async fn replicate(
+                &self,
+                _: &DocumentId,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::Document>> {
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
         }
         #[async_trait::async_trait]
         impl pacgate_core::WorkflowStore for NoStore {
             async fn get_prompt(&self, _: &str) -> Result<String> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
         }
         #[async_trait::async_trait]
         impl pacgate_core::KbStore for NoStore {
-            async fn sanitised_text(
-                &self,
-                _: &pacgate_core::DocumentId,
-            ) -> Result<Option<String>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+            async fn sanitised_text(&self, _: &pacgate_core::DocumentId) -> Result<Option<String>> {
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
 
             async fn search(
@@ -1342,7 +2550,9 @@ mod tests {
                 _: &str,
                 _: u32,
             ) -> Result<Vec<pacgate_core::KbChunk>> {
-                Err(PacgateError::StorageError("test double: unreachable by design".into()))
+                Err(PacgateError::StorageError(
+                    "test double: unreachable by design".into(),
+                ))
             }
         }
         Arc::new(ToolDispatcher::new(
@@ -1369,7 +2579,11 @@ mod tests {
             async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
                 Ok(Vec::new())
             }
-            async fn find_in(&self, _: &DocumentId, _: &str) -> Result<Vec<pacgate_core::FindResult>> {
+            async fn find_in(
+                &self,
+                _: &DocumentId,
+                _: &str,
+            ) -> Result<Vec<pacgate_core::FindResult>> {
                 Ok(Vec::new())
             }
             async fn create_from_structure(
@@ -1390,7 +2604,11 @@ mod tests {
             ) -> Result<pacgate_core::Document> {
                 Err(PacgateError::StorageError("test double".into()))
             }
-            async fn replicate(&self, _: &DocumentId, _: u32) -> Result<Vec<pacgate_core::Document>> {
+            async fn replicate(
+                &self,
+                _: &DocumentId,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::Document>> {
                 Ok(Vec::new())
             }
         }
@@ -1438,7 +2656,11 @@ mod tests {
             async fn list_for_matter(&self, _: &MatterId) -> Result<Vec<pacgate_core::Document>> {
                 Err(PacgateError::StorageError(REFUSAL.into()))
             }
-            async fn find_in(&self, _: &DocumentId, _: &str) -> Result<Vec<pacgate_core::FindResult>> {
+            async fn find_in(
+                &self,
+                _: &DocumentId,
+                _: &str,
+            ) -> Result<Vec<pacgate_core::FindResult>> {
                 Err(PacgateError::StorageError(REFUSAL.into()))
             }
             async fn create_from_structure(
@@ -1459,7 +2681,11 @@ mod tests {
             ) -> Result<pacgate_core::Document> {
                 Err(PacgateError::StorageError(REFUSAL.into()))
             }
-            async fn replicate(&self, _: &DocumentId, _: u32) -> Result<Vec<pacgate_core::Document>> {
+            async fn replicate(
+                &self,
+                _: &DocumentId,
+                _: u32,
+            ) -> Result<Vec<pacgate_core::Document>> {
                 Err(PacgateError::StorageError(REFUSAL.into()))
             }
         }
@@ -1519,14 +2745,7 @@ mod tests {
         };
 
         let _ = agent
-            .run_with_router_and_progress(
-                &router,
-                vec![],
-                "do the thing",
-                None,
-                None,
-                Some(&emit),
-            )
+            .run_with_router_and_progress(&router, vec![], "do the thing", None, None, Some(&emit))
             .await;
 
         let log = seen.lock().unwrap().clone();
@@ -1545,7 +2764,10 @@ mod tests {
         let starts = log.iter().filter(|s| s.starts_with("start:")).count();
         let ends = log.iter().filter(|s| s.starts_with("end:")).count();
         assert!(starts > 0, "the test server returns tool calls: {log:?}");
-        assert_eq!(starts, ends, "an unbalanced tool event leaves the UI spinning: {log:?}");
+        assert_eq!(
+            starts, ends,
+            "an unbalanced tool event leaves the UI spinning: {log:?}"
+        );
     }
 
     /// Measured 2026-11-03, the user's own question. Reading a `pending` document is
@@ -1586,7 +2808,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hitting_max_rounds_returns_the_turn_instead_of_discarding_it() {        let (base, _hits) = spawn_tool_calling_server();
+    async fn hitting_max_rounds_returns_the_turn_instead_of_discarding_it() {
+        let (base, _hits) = spawn_tool_calling_server();
         let router = Arc::new(test_router(&base));
 
         let agent = AgentLoop {
@@ -1647,7 +2870,10 @@ mod tests {
                     .get(served)
                     .or_else(|| bodies.last())
                     .cloned()
-                    .unwrap_or_else(|| r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#.to_string());
+                    .unwrap_or_else(|| {
+                        r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#
+                            .to_string()
+                    });
                 served += 1;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1685,7 +2911,10 @@ mod tests {
             .await
             .expect("a looping model must not become an error");
 
-        assert!(turn.max_rounds_reached, "the caller must know the loop was cut short");
+        assert!(
+            turn.max_rounds_reached,
+            "the caller must know the loop was cut short"
+        );
         assert!(
             turn.tool_calls_made.len() < 5,
             "identical calls must stop the loop early, not consume the whole cap; made {} calls",
@@ -1718,7 +2947,11 @@ mod tests {
 
         assert!(!turn.max_rounds_reached, "distinct calls are not a loop");
         assert_eq!(turn.content.as_deref(), Some("finished"));
-        assert_eq!(turn.tool_calls_made.len(), 3, "all three calls should have run");
+        assert_eq!(
+            turn.tool_calls_made.len(),
+            3,
+            "all three calls should have run"
+        );
     }
 
     #[tokio::test]
@@ -1766,4 +2999,3 @@ mod tests {
         assert!(turn.tool_calls_made.is_empty());
     }
 }
-

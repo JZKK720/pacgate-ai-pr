@@ -273,6 +273,7 @@ mod tests {
             search: Arc::new(pacgate_search::default_router()),
             rag: None,
             embedding: pacgate_rag::EmbeddingService::new("http://127.0.0.1:1", "nomic-embed-text"),
+            run_store: Arc::new(pacgate_api::RunStore::new(pool.clone())),
             // Cloned, not moved: the PATCH section below promotes a test user to
             // admin through this same pool, so the handle must outlive the state.
             db: pool.clone(),
@@ -1627,6 +1628,7 @@ mod tests {
             search: Arc::new(pacgate_search::default_router()),
             rag: None,
             embedding: pacgate_rag::EmbeddingService::new("http://127.0.0.1:1", "nomic-embed-text"),
+            run_store: Arc::new(pacgate_api::RunStore::new(pool.clone())),
             db: pool,
             // A test harness gets its own semaphore. Size is irrelevant here:
             // these tests drive one request at a time.
@@ -1796,6 +1798,7 @@ mod tests {
             search: Arc::new(pacgate_search::default_router()),
             rag: None,
             embedding: pacgate_rag::EmbeddingService::new("http://127.0.0.1:1", "nomic-embed-text"),
+            run_store: Arc::new(pacgate_api::RunStore::new(pool.clone())),
             db: pool,
             sanitize_slots: Arc::new(tokio::sync::Semaphore::new(
                 pacgate_api::SANITIZE_MAX_CONCURRENT,

@@ -195,6 +195,47 @@ Check 'the added text is READ BACK from the document' ($viewR -match 'GATEMARKER
 Check 'query returns structured JSON the agent can use' ($queryP -and $queryP.success -eq $true -and @($queryP.data.results).Count -ge 1) `
     "query did not return structured results the agent can read"
 
+# ── Regression: the prompt's own batch sample must be executable ──────────────
+# The normal gate above proves individual MCP calls. Branded document generation
+# uses the prompt's documented batch JSON instead, so keep this at the real
+# consumer boundary: render the literal snippet the prompt teaches, feed it to the
+# shipped officecli binary, and verify the write is visible in the saved DOCX.
+$promptPath = Join-Path $repoRoot 'deploy/client-bundle/patches/deer-flow-prompt.py'
+$promptSource = Get-Content $promptPath -Raw
+$promptBatchMatch = [regex]::Match(
+    $promptSource,
+    'write a JSON array to a file, e\.g\.\r?\n(?<sample>.*?)\r?\n\s*then run:',
+    [Text.RegularExpressions.RegexOptions]::Singleline
+)
+Check 'the prompt contains its batch JSON sample' $promptBatchMatch.Success
+
+if ($promptBatchMatch.Success) {
+    $promptBatchJson = $promptBatchMatch.Groups['sample'].Value.Trim().Replace('{{', '{').Replace('}}', '}')
+    $promptBatchJson = $promptBatchJson -replace '"text":"\.\.\."', '"text":"PROMPT_BATCH_MARKER"'
+    $promptBatchPath = Join-Path $work 'prompt-batch.json'
+    [IO.File]::WriteAllText(
+        $promptBatchPath,
+        $promptBatchJson,
+        [Text.UTF8Encoding]::new($false)
+    )
+
+    $promptBatchDocument = 'prompt-batch.docx'
+    $out = Invoke-OfficeCliMcp -Commands @(
+        ,@('create', "/w/$promptBatchDocument")
+        ,@('batch', "/w/$promptBatchDocument", '--input', '/w/prompt-batch.json')
+        ,@('view', "/w/$promptBatchDocument", 'text')
+    )
+
+    $batchPromptR = Get-Claim 3
+    $batchPromptViewR = Get-Claim 4
+    Check 'the prompt batch sample is accepted by officecli' `
+        ($batchPromptR -match '"isError":false') `
+        "prompt-driven batch failed: $($batchPromptR.Substring(0, [Math]::Min(240, $batchPromptR.Length)))"
+    Check 'the prompt batch sample writes visible document text' `
+        ($batchPromptViewR -match 'PROMPT_BATCH_MARKER') `
+        "batch view did not contain the prompt marker: $($batchPromptViewR.Substring(0, [Math]::Min(240, $batchPromptViewR.Length)))"
+}
+
 # ── Cleanup ────────────────────────────────────────────────────────────────────
 if (-not $KeepArtifacts) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
 else { Write-Host "  artifacts kept: $work" -ForegroundColor DarkGray }

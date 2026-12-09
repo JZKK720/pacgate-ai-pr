@@ -44,6 +44,35 @@ from typing import Any, Final, Literal, cast
 # generous.
 _STREAM_IDLE_TIMEOUT_SECONDS = float(os.environ.get("DEERFLOW_STREAM_IDLE_TIMEOUT_S", "420") or 420)
 
+# Pacgate 2026-12-08: optional run-plane bridge. Imported lazily and
+# defensively so a bundle without the adapter mount keeps today's behaviour
+# byte-for-byte; the module never raises at import time.
+try:  # pragma: no cover - import shape depends on bundle contents
+    from pacgate_deerflow_adapter import run_plane as _pacgate_run_plane
+except Exception:  # noqa: BLE001 - absence must not break deer-flow boot
+    try:
+        import importlib.util as _ilu
+        import pathlib as _pathlib
+
+        _spec = _ilu.spec_from_file_location(
+            "pacgate_run_plane_patch",
+            _pathlib.Path(__file__).with_name("pacgate-adapter-run-plane.py"),
+        )
+        _mod = _ilu.module_from_spec(_spec) if _spec else None
+        if _mod is not None and _spec is not None and _spec.loader is not None:
+            _spec.loader.exec_module(_mod)
+            _pacgate_run_plane = _mod
+        else:  # pragma: no cover
+            _pacgate_run_plane = None
+    except Exception:
+        _pacgate_run_plane = None
+
+# The run-plane scope key the adapter reads. Kept as a module constant so the
+# server-owned allowlist and the pinning helper cannot drift from the adapter's
+# contract. Not an import from the adapter: the constant must resolve even when
+# the adapter is absent.
+PACGATE_RUN_PLANE_CONTEXT_KEY: Final[str] = "pacgate_run_plane"
+
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langgraph.checkpoint.base import empty_checkpoint
@@ -633,6 +662,11 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             "__run_loop_detection_recorder",
             "__run_tool_promotion_recorder",
             "__run_tool_progress_recorder",
+            # Pacgate run-plane scope. The matter binding is the worker's own
+            # deployment fact (PACGATE_MATTER_ID), never a caller claim: a
+            # caller-supplied block naming another matter must not survive the
+            # merge, or the run would be projected into that matter's plane.
+            PACGATE_RUN_PLANE_CONTEXT_KEY,
             # The Gateway pins the run's project snapshot under this key at
             # admission (spec §7.1); a caller-supplied value in
             # ``config['context']`` must never be merged (§12).
@@ -789,6 +823,53 @@ def _pin_admission_project_context(config: dict, runtime_context: dict[str, Any]
     caller_context = config.get("context")
     if isinstance(caller_context, dict) and PROJECT_CONTEXT_KEY in caller_context:
         runtime_context[PROJECT_CONTEXT_KEY] = caller_context[PROJECT_CONTEXT_KEY]
+
+
+def _pin_matter_run_plane(runtime_context: dict[str, Any]) -> None:
+    """Mirror the deployment-pinned scope into the runtime context."""
+    scope = _pinned_run_plane_scope()
+    if scope is None:
+        runtime_context.pop(PACGATE_RUN_PLANE_CONTEXT_KEY, None)
+        return
+    runtime_context[PACGATE_RUN_PLANE_CONTEXT_KEY] = dict(scope)
+
+
+def _pin_matter_run_plane_in_config(config: dict[str, Any]) -> None:
+    """Pin the run-plane scope into the raw ``config['context']``.
+
+    The run-plane adapter binds from the raw config context at the top of
+    ``run_agent`` — before the runtime context is built — and the gateway does
+    not strip unknown caller keys, so the pin has to happen here, before any
+    read of the config, or a caller-supplied scope would win. ``None`` erases
+    the key entirely so the adapter stays inactive for this deployment.
+    """
+    context = config.get("context")
+    if not isinstance(context, dict):
+        context = {}
+        config["context"] = context
+    scope = _pinned_run_plane_scope()
+    if scope is None:
+        context.pop(PACGATE_RUN_PLANE_CONTEXT_KEY, None)
+        return
+    context[PACGATE_RUN_PLANE_CONTEXT_KEY] = dict(scope)
+
+
+def _pinned_run_plane_scope() -> dict[str, str] | None:
+    """Return the deployment-pinned scope, or ``None`` when the plane is off.
+
+    The DeerFlow worker is dedicated to one matter per deployment
+    (``PACGATE_MATTER_ID``). The scope is a deployment fact: the run is bound to
+    the matter this worker serves, and nothing a client sends can widen or
+    redirect it.
+    """
+    matter_id = (os.environ.get("PACGATE_MATTER_ID") or "").strip()
+    if not matter_id:
+        return None
+    scope = {"matterId": matter_id}
+    model_id = (os.environ.get("PACGATE_MODEL_MAIN") or "").strip()
+    if model_id:
+        scope["modelId"] = model_id
+    return scope
 
 
 @dataclass(frozen=True)
@@ -1086,6 +1167,11 @@ async def run_agent(
 ) -> None:
     """Execute an agent in the background, publishing events to *bridge*."""
 
+    # Bind the run-plane scope before anything reads ``config``: overwrite any
+    # caller-supplied ``pacgate_run_plane`` with the deployment-pinned matter.
+    # Gateway preserves unknown caller keys, so without this a caller could
+    # impersonate a matter the moment the adapter reads the context.
+    _pin_matter_run_plane_in_config(config)
     # Unpack infrastructure dependencies from RunContext.
     checkpointer = ctx.checkpointer
     store = ctx.store
@@ -1163,6 +1249,11 @@ async def run_agent(
     # streaming starts and flushed in the finally block. Pre-bound to None so the
     # finally is safe even if an exception fires before streaming begins.
     subagent_events: _SubagentEventBuffer | None = None
+    # Pacgate run-plane session (None when unmanaged, shadow-gap, or adapter
+    # absent) plus the cancellation poller task. Cleaned up in the final
+    # finally alongside the other run-scoped references.
+    pacgate_session = None
+    pacgate_cancel_task: "asyncio.Task[None] | None" = None
     started = False
     stream_producer_lease_started = False
 
@@ -1257,6 +1348,52 @@ async def run_agent(
             )
             if "messages-tuple" in requested_modes:
                 partial_assistant_response = _PartialAssistantResponseAccumulator()
+
+        # Pacgate 2026-12-08: bind this run to the Pacgate run plane before any
+        # side effect. Absent scope or a shadow-mode failure leaves native
+        # DeerFlow behaviour untouched; required mode aborts the run before the
+        # graph starts so a half-reported run never executes tools.
+        if _pacgate_run_plane is None and os.environ.get("PACGATE_RUN_PLANE_MODE", "").strip().lower() == "required":
+            logger.error(
+                "Run %s refused to start: PACGATE_RUN_PLANE_MODE=required but the pacgate run-plane adapter is not importable",
+                run_id,
+            )
+            await run_manager.set_status(
+                run_id,
+                RunStatus.error,
+                error="The pacgate run-plane adapter is not available in this deployment.",
+                **terminal_status_kwargs,
+            )
+            return
+        if _pacgate_run_plane is not None:
+            try:
+                pacgate_session = _pacgate_run_plane.open_session(
+                    config=config if isinstance(config, dict) else {},
+                    record=record,
+                    logger=logger,
+                )
+            except _pacgate_run_plane.RunPlaneRequiredError as exc:
+                logger.error("Run %s refused to start: %s", run_id, exc)
+                await run_manager.set_status(
+                    run_id,
+                    RunStatus.error,
+                    error="The run could not be registered with the pacgate control plane.",
+                    **terminal_status_kwargs,
+                )
+                return
+            except Exception:
+                logger.exception("Run plane session setup failed unexpectedly for %s", run_id)
+                pacgate_session = None
+            if pacgate_session is not None and pacgate_session.active:
+                cancel_poll_ms = _pacgate_cancel_poll_ms()
+                pacgate_cancel_task = asyncio.create_task(
+                    _pacgate_run_plane.watch_for_cancellation(
+                        pacgate_session.adapter,
+                        record,
+                        interval_seconds=cancel_poll_ms / 1000.0,
+                    ),
+                    name=f"pacgate-run-plane-cancel-watch-{run_id}",
+                )
 
         # Keep cancellable preflight work under the worker's terminal guard so
         # cancellation cannot strand a pending RunRecord or stream subscriber.
@@ -1422,6 +1559,7 @@ async def run_agent(
             config["metadata"] = checkpoint_metadata
         checkpoint_metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] = DEFAULT_AGENT_NAME_METADATA_VALUE if checkpoint_agent_name is None else checkpoint_agent_name
         _pin_admission_project_context(config, runtime_ctx)
+        _pin_matter_run_plane(runtime_ctx)
         if knowledge_scope is not None:
             runtime_ctx[KNOWLEDGE_SCOPE_RUNTIME_KEY] = execution_scope(knowledge_scope)
         deerflow_trace_id = _bind_trace_id(config, runtime_ctx)
@@ -1659,6 +1797,15 @@ async def run_agent(
                                     llm_error_fallback_message = llm_error_fallback_message or _extract_llm_error_fallback_message(chunk, pre_existing_message_ids)
                                 sse_event = _lg_mode_to_sse_event(single_mode)
                                 single_payload = serialize(chunk, mode=single_mode)
+                                # Pacgate run plane (2026-12-08): single-mode branch
+                                # bypasses _publish_stream_item, so project here too.
+                                _project_and_publish(
+                                    session=pacgate_session,
+                                    mode=single_mode,
+                                    payload=single_payload,
+                                    source_id=None,
+                                    run_id=run_id,
+                                )
                                 if single_mode == "values" and seq_stamper is not None:
                                     single_payload = await seq_stamper.stamp(single_payload)
                                 await bridge.publish(run_id, sse_event, single_payload)
@@ -1728,6 +1875,7 @@ async def run_agent(
                                 file_tool_chunk_batcher=file_tool_chunk_batcher,
                                 subagent_events=subagent_events,
                                 seq_stamper=seq_stamper,
+                                pacgate_session=pacgate_session,
                             )
                             if not namespace and mode == "messages" and partial_assistant_response is not None:
                                 partial_assistant_response.observe(chunk)
@@ -2044,6 +2192,42 @@ async def run_agent(
                     receipt_persisted = await _persist_delivery_receipt(event_store, thread_id=thread_id, run_id=run_id, content=delivery_content)
                     if produced_output_paths and record.status == RunStatus.success and not receipt_persisted:
                         await run_manager.set_status(run_id, RunStatus.error, error=_DELIVERY_RECEIPT_FAILED_ERROR, persist=False)
+                    # Pacgate run plane: publish artifacts as references only. No
+                    # bytes leave this process; source_ref_id is stable for the
+                    # (run, output path) pair so redelivery of the same artifact
+                    # deduplicates downstream. Delivery state rides on `state`.
+                    if pacgate_session is not None and getattr(pacgate_session, "active", False):
+                        try:
+                            journal_generation = getattr(journal, "generation", None) or getattr(journal, "journal_generation", None)
+                            if isinstance(journal_generation, int):
+                                pacgate_session.adapter.set_journal_generation(journal_generation)
+                            pacgate_run_id = getattr(pacgate_session.adapter, "run_id", None)
+                            for output_path in (produced_output_paths or []):
+                                digest = _pacgate_artifact_digest(output_path, pacgate_run_id)
+                                pacgate_session.adapter.publish_projected(
+                                    [
+                                        {
+                                            "type": "CUSTOM",
+                                            "payload": {
+                                                "name": "artifact",
+                                                "value": {
+                                                    "sourceRefId": digest,
+                                                    "purpose": "delivery",
+                                                    "state": "ready" if receipt_persisted else "pending",
+                                                },
+                                            },
+                                        }
+                                    ]
+                                )
+                            pacgate_session.adapter.sync_state(
+                                _pacgate_terminal_state(record, pre_run_checkpoint_id)
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Run plane artifact/terminal sync failed for %s (non-fatal)",
+                                run_id,
+                                exc_info=True,
+                            )
 
                 if not record.ownership_lost and journal is not None and persist_completion:
                     try:
@@ -2394,6 +2578,25 @@ async def run_agent(
                     # through RunStore.
                     _create_contextless_task(run_manager.cleanup(run_id))
                     _schedule_terminal_cycle_collection()
+
+                    # Pacgate run plane: stop polling for cancellation and tell
+                    # the control plane how this run actually ended. Best
+                    # effort by contract - never raises out of the finalizer.
+                    if pacgate_cancel_task is not None:
+                        pacgate_cancel_task.cancel()
+                        try:
+                            await pacgate_cancel_task
+                        except BaseException:
+                            pass
+                    if pacgate_session is not None and _pacgate_run_plane is not None:
+                        try:
+                            _pacgate_run_plane.ack_terminal_outcome(pacgate_session, record, logger)
+                        except Exception:
+                            logger.warning(
+                                "Run plane acknowledgement raised for %s (non-fatal)",
+                                run_id,
+                                exc_info=True,
+                            )
 
                     if lease_cleanup_interrupt is not None:
                         raise lease_cleanup_interrupt
@@ -3937,6 +4140,105 @@ def _build_seq_stamper(event_store: Any, thread_id: str, journal: Any) -> _Messa
     )
 
 
+def _pacgate_artifact_digest(output_path: str, run_id: str | None = None) -> str:
+    """Stable, content-free sourceRefId for a produced artifact.
+
+    Identity is the run plus the output path: the same file produced by this
+    run always digests the same, so a redelivery after the receipt lands (or
+    after the verdict flips) matches the unique index on
+    agent_run_artifacts(run_id, source_ref_id) instead of inserting a twin.
+    Delivery state belongs on the event's `state` field, not in identity.
+    Hashing file bytes is deliberately avoided: the run plane tracks
+    references, not payloads, and this runs on the finalize hot path.
+    """
+    import hashlib
+
+    material = f"{run_id or ''}|{output_path}".encode("utf-8", "replace")
+    return "sha256:" + hashlib.sha256(material).hexdigest()
+
+
+def _pacgate_cancel_poll_ms() -> float:
+    """Poll interval for the cancellation watcher, in milliseconds.
+
+    Out-of-range or unparsable values fall back to 1000 ms rather than to the
+    adapter's 2 s default, so the env contract the compose files advertise is
+    the one in force. Clamped at 100 ms floor so a typo cannot spin the loop.
+    """
+    raw = os.environ.get("PACGATE_RUN_PLANE_CANCEL_POLL_MS", "").strip()
+    try:
+        value = float(raw) if raw else 1000.0
+    except ValueError:
+        return 1000.0
+    if value < 100.0:
+        return 100.0
+    return value
+
+
+def _pacgate_terminal_state(record: Any, pre_run_checkpoint_id: str | None) -> dict[str, Any]:
+    """Build the EngineStateInput body from the terminal DeerFlow record.
+
+    Maps DeerFlow's RunStatus onto the engine vocabulary the run plane
+    accepts. Unknown values fall back to ``error`` rather than guessing a
+    friendly status: the run plane is the system of record for the public
+    status projection and will reconcile what it cannot interpret.
+    """
+    mapping = {
+        "success": "success",
+        "error": "error",
+        "interrupted": "interrupted",
+        "pending": "pending",
+        "running": "running",
+    }
+    status = getattr(record, "status", None)
+    raw = getattr(status, "value", None) or str(status or "")
+    return {
+        "status": mapping.get(raw, "error"),
+        "checkpointId": pre_run_checkpoint_id,
+        "leaseOwner": None,
+        "receiptId": None,
+        "errorCode": None,
+        "errorMessage": None,
+    }
+
+
+def _project_and_publish(
+    *,
+    session: Any,
+    mode: str,
+    payload: Any,
+    source_id: str | None,
+    run_id: str,
+) -> None:
+    """Project one root stream frame into the Pacgate run plane.
+
+    Shadow mode logs and continues on failure; required mode re-raises so the
+    run fails closed rather than half-reporting. Subgraph frames are never
+    projected here - callers must not invoke this for namespaced items.
+    """
+    if session is None or not getattr(session, "active", False):
+        return
+    adapter = session.adapter
+    projector = getattr(_pacgate_run_plane, "project_deerflow_event", None) if _pacgate_run_plane else None
+    if projector is None:
+        return
+    try:
+        context = adapter.projection_context()
+        projected = projector(mode, payload, source_id, context)
+    except Exception:
+        logger.warning("Run plane projection failed for %s (mode=%s)", run_id, mode, exc_info=True)
+        if getattr(session, "mode", None) == "required":
+            raise
+        return
+    if not projected:
+        return
+    try:
+        adapter.publish_projected(projected)
+    except Exception:
+        logger.warning("Run plane publish failed for %s (mode=%s)", run_id, session.mode, exc_info=True)
+        if session.mode == "required":
+            raise
+
+
 async def _publish_stream_item(
     *,
     bridge: Any,
@@ -3947,6 +4249,7 @@ async def _publish_stream_item(
     file_tool_chunk_batcher: Any,
     subagent_events: Any,
     seq_stamper: Any = None,
+    pacgate_session: Any = None,
 ) -> None:
     """Publish one stream frame, preserving the subgraph namespace.
 
@@ -3958,6 +4261,16 @@ async def _publish_stream_item(
     event persistence — task_* lifecycle events are root frames already).
     """
     sse_event = _compose_sse_event(_lg_mode_to_sse_event(mode), namespace)
+    # Pacgate run plane (2026-12-08): project root frames only. Subgraph
+    # frames are namespaced and stay out of the root run's event log.
+    if not namespace:
+        _project_and_publish(
+            session=pacgate_session,
+            mode=mode,
+            payload=serialize(chunk, mode=mode),
+            source_id=None,
+            run_id=run_id,
+        )
     if namespace:
         await bridge.publish(run_id, sse_event, serialize(chunk, mode=mode))
         return

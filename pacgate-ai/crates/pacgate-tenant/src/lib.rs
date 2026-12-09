@@ -143,6 +143,32 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), TenantError> {
             .await
             .map_err(|e| TenantError::Migration(e.to_string()))?;
 
+        let agent_run_plane = include_str!("../../../migrations/011_agent_run_plane.sql");
+        sqlx::raw_sql(agent_run_plane)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| TenantError::Migration(e.to_string()))?;
+
+        let deerflow_run_plane = include_str!("../../../migrations/012_deerflow_run_plane.sql");
+        sqlx::raw_sql(deerflow_run_plane)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| TenantError::Migration(e.to_string()))?;
+
+        let deerflow_engine_receipt =
+            include_str!("../../../migrations/013_deerflow_engine_receipt.sql");
+        sqlx::raw_sql(deerflow_engine_receipt)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| TenantError::Migration(e.to_string()))?;
+
+        let engine_artifact_source_ref =
+            include_str!("../../../migrations/014_engine_artifact_source_ref.sql");
+        sqlx::raw_sql(engine_artifact_source_ref)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| TenantError::Migration(e.to_string()))?;
+
         Ok::<(), TenantError>(())
     }
     .await;

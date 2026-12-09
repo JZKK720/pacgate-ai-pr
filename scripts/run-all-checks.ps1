@@ -333,6 +333,14 @@ $gates = @(    'scripts/test-install-render.ps1'
     # passed only when a human typed the command. Discovery is checked too, so a
     # moved suite fails loudly instead of reporting a vacuous green.
     'scripts/test-adapter-python.ps1'
+    # Gates the DeerFlow -> Pacgate run-plane adapter (pacgate-run-plane.py):
+    # explicit matter scope from the server-pinned pacgate_run_plane context
+    # block (never inferred from thread/project names), deterministic source
+    # locators, in-process replay suppression, and registration idempotency.
+    # A regression here means a DeerFlow run either binds to the wrong matter or
+    # double-publishes events into the run plane - both silent. Stdlib-only
+    # unittest, like the adapter suite above.
+    'scripts/test-deerflow-run-plane-adapter.ps1'
     # Gates the pacgate-mcp 401-retry behaviour test. Same gap again, and it
     # matters more here: the defect this guards is INVISIBLE until pacgate-api's
     # 24-hour JWT expires. A regression would not appear in any smoke test, any
@@ -558,6 +566,12 @@ $gates = @(    'scripts/test-install-render.ps1'
     # prompt now teaches officecli batch --input, which puts the selector in a file.
     # Static, plus a live probe of the real validator.
     'scripts/test-prompt-officecli-selectors.ps1'
+    # NO HAND-ASSEMBLED OOXML, registered 2026-12-07. A branded Word deliverable
+    # sent one run through 3 x 2,000 tool calls and an empty first draft because
+    # the agent built word/document.xml by hand and then wrote one-off probe
+    # scripts to inspect its own output. The prompt now forbids that path and
+    # names officecli batch / pandoc as the supported ones; this gate keeps it.
+    'scripts/test-prompt-ooxml-handassembly.ps1'
 
     # An empty `kb_search` must say WHY it is empty. Registered 2026-10-24, after
     # a lawyer asked for the firm's 互联网+/电商合规 material and got `[]` eighteen

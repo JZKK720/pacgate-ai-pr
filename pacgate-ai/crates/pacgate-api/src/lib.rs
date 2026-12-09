@@ -1,7 +1,7 @@
 //! pacgate-api — Axum HTTP server with SSE streaming, REST endpoints, and middleware.
 
-mod auth;
 mod agui;
+mod auth;
 mod chat;
 mod documents;
 mod egress;
@@ -10,6 +10,11 @@ mod extract;
 mod matters;
 mod memory_scope;
 mod principal;
+pub mod run_events;
+pub mod run_store;
+pub mod run_types;
+pub mod run_worker;
+mod runs;
 mod sanitize;
 mod search;
 mod state;
@@ -17,9 +22,23 @@ mod text_extract;
 mod workflows;
 mod workspace;
 
-pub use egress::{assert_readable, admit, BodySource, ReadAdmission, ReadContext, ReadPurpose};
+pub use egress::{admit, assert_readable, BodySource, ReadAdmission, ReadContext, ReadPurpose};
 pub use error::ApiError;
 pub use memory_scope::{check_memory_scope, MemoryScopeViolation, MEMORY_MAX_BYTES};
+pub use run_events::RunEventSink;
+pub use run_store::{RunStore, RunStoreError};
+pub use run_types::{
+    transition_run_status, AgentEngine, CancelRun, CancelRunResponse, ContinueRun,
+    ContinueRunInput, CreateRun, CreateRunArtifact, CreateRunInput, CreateRunResponse,
+    EngineEventBatch, EngineEventInput, EngineRunRegistration, EngineRunResponse, EngineStateInput,
+    EngineStateResponse, RunActor, RunEventDraft, RunEventRedaction,
+    RunEventSource, RunRecord, RunScope, RunStatus, RunTransitionError, StoredRunEvent,
+    EngineStateProjection,
+};
+pub use run_worker::{
+    PacgateRunInput, RunExecutionOutcome, RunStoreCancellation, RunWorker, RunWorkerExecutor,
+    DEFAULT_RUN_WORKER_LEASE_TTL, DEFAULT_RUN_WORKER_POLL_MS,
+};
 pub use state::{AppConfig, AppState, SANITIZE_MAX_CONCURRENT};
 // Re-exported rather than left module-private so the extractor's public surface is
 // reachable from outside the crate. `mod text_extract;` is private like its
@@ -53,6 +72,33 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chat", post(chat::chat_handler))
         .route("/api/chat/stream", post(chat::chat_stream_handler))
         .route("/api/agui/run", post(agui::run))
+        // Durable run lifecycle remains separate from PACGATE_AGUI_ENABLED.
+        .route("/api/runs", post(runs::create_run))
+        .route("/api/runs/engine", post(runs::register_engine_run))
+        .route(
+            "/api/runs/by-engine/:engine/:engine_run_id",
+            get(runs::get_engine_run),
+        )
+        .route("/api/runs/:id", get(runs::get_run))
+        .route("/api/runs/:id/events", get(runs::list_run_events))
+        .route(
+            "/api/runs/:id/engine-events",
+            post(runs::append_engine_events),
+        )
+        .route(
+            "/api/runs/:id/engine-state",
+            post(runs::update_engine_state),
+        )
+        .route(
+            "/api/runs/:id/engine-cancel-ack",
+            post(runs::acknowledge_engine_cancel),
+        )
+        .route("/api/runs/:id/cancel", post(runs::cancel_run))
+        .route("/api/runs/:id/continue", post(runs::continue_run))
+        .route(
+            "/api/runs/:id/actions/open-url",
+            post(runs::open_url_action),
+        )
         // Documents
         .route("/api/documents", post(documents::upload_document))
         .route("/api/documents/:id", get(documents::get_document))
@@ -199,10 +245,7 @@ pub fn build_router(state: AppState) -> Router {
         // HTTP 500 - not a 401. A 500 for an unauthenticated request is a defect in
         // its own right (it leaks that a route exists and skips the middleware that
         // was supposed to guard it), and every other guarded route returns 401.
-        .route(
-            "/api/auth/service-tokens",
-            post(auth::create_service_token),
-        )
+        .route("/api/auth/service-tokens", post(auth::create_service_token))
         // Apply auth middleware (verifies JWT, injects Claims)
         // then SOUL resolver (resolves soul_id → SoulPersona, injects into extensions)
         .layer(middleware::from_fn_with_state(
@@ -261,6 +304,7 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(cors),
         )
         .with_state(state)
+        .layer(middleware::from_fn(runs::no_store_run_responses))
 }
 
 #[cfg(test)]
@@ -297,7 +341,9 @@ mod router_placement_tests {
     /// `Extension<Claims>`; anything outside it does not.
     fn protected_router_routes() -> &'static str {
         let router = router_fn();
-        let start = router.find("let protected = Router::new()").expect("protected router");
+        let start = router
+            .find("let protected = Router::new()")
+            .expect("protected router");
         let rest = &router[start..];
         let end = rest
             .find("pacgate_auth::auth_middleware")
@@ -353,7 +399,11 @@ mod router_placement_tests {
         // Any handler that names `Claims` must live inside the protected body, or the
         // extractor fails and axum answers 500.
         let protected = protected_router_routes();
-        for handler in ["auth::me", "auth::create_user", "auth::create_service_token"] {
+        for handler in [
+            "auth::me",
+            "auth::create_user",
+            "auth::create_service_token",
+        ] {
             assert!(
                 protected.contains(handler),
                 "{handler} takes Claims and must be routed on the protected layer"
