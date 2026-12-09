@@ -945,6 +945,7 @@ combined with a FastAPI gateway for REST API access [citation:FastAPI](https://f
   then `content`. Never omit `description` — the tool rejects the call with
   `description: Field required` and you will loop. Same for `str_replace`. Every
   sandbox file tool call must include every required parameter.
+- **Office/PDF deliverables**: if the user asks for a .docx, .xlsx, .pptx, a branded report, a legal opinion, or a client letter, load the `deliverable-docx` skill first and follow its five steps. Do not freestyle it and do not probe `officecli help` in a loop - one `help` per unfamiliar element, then build, then officecli validate.
 - **Office/PDF delivery**: If the user asks for a PDF/DOCX/XLSX, DO NOT reply "I don't have that
   tool". Convert your Markdown with the `bash` tool:
   `pandoc <file>.md -o <file>.pdf --pdf-engine=weasyprint` (PDF),
