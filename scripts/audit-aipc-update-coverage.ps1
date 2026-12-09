@@ -62,7 +62,15 @@ $checks = @(
     #
     # A coverage table that omits a component is the same failure class as one
     # with hardcoded verdicts: it reads green because it never looked.
-    [pscustomobject]@{ Component = 'ollama-models.txt';         Needs = 'pull MISSING tags on update';         Any = @('Reconciling Ollama models against ollama-models.txt') }
+    #
+    # The marker is the message install.ps1 actually prints. It was
+    # 'Reconciling Ollama models against ollama-models.txt' until 0.3.16 reworded
+    # the line to 'Reconciling Ollama models for $Profile...' when the Aipc32
+    # profile gained its own model list. The reconciliation itself did NOT go
+    # away - only the wording did - so the stale marker reported a GAP for a
+    # component that is covered, and the mutation suite that asserts this table
+    # is honest then failed on a correct installer. Match the shipped wording.
+    [pscustomobject]@{ Component = 'ollama-models.txt';         Needs = 'pull MISSING tags on update';         Any = @('Reconciling Ollama models for') }
     [pscustomobject]@{ Component = 'personas/, patches/*.py';   Needs = 'container restart';                   Any = @('restart deer-flow') }
     [pscustomobject]@{ Component = 'deer-flow-config.yaml';     Needs = 'container restart';                   Any = @('restart deer-flow') }
     # Added 2026-10-13 with deploy/frontend-patches/files/next.config.js. That file

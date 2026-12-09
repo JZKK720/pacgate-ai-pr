@@ -179,7 +179,13 @@ Assert-Case 'half-wired detected (A1)' 1 ($inj -and ([System.IO.File]::ReadAllTe
 Write-Host ''
 Write-Host '=== fault 2: wrong-service mount - put it back on deer-flow ===' -ForegroundColor Cyan
 Restore-Baseline
-$inj = Insert-InBlock -Path $prod -Service 'deer-flow' -AfterPattern 'deer-flow-config\.yaml:/app/backend/config\.yaml:ro' -NewLine '      - ./workflows:/app/workflows:ro'
+# The anchor is the deer-flow config mount. It became a VARIABLE in 0.3.16
+# (`${DEER_FLOW_CONFIG_FILE:-./deer-flow-config.yaml}:/app/backend/config.yaml:ro`)
+# so the Aipc32 profile can point at its own config. The old literal anchor
+# stopped matching, the injection silently did nothing, and this case reported
+# INJECT-FAILED - which proves nothing about the guard. Anchor on the part that
+# did not change: the container-side target.
+$inj = Insert-InBlock -Path $prod -Service 'deer-flow' -AfterPattern ':/app/backend/config\.yaml:ro' -NewLine '      - ./workflows:/app/workflows:ro'
 Assert-Case 'wrong-service mount detected (A2)' 1 $inj (Invoke-Guard) 'A2'
 
 Write-Host ''
