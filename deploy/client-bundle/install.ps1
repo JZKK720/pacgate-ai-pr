@@ -50,37 +50,6 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-
-# Run a native command that may write to stderr WITHOUT the Windows built-in
-# PowerShell 5.1 turning that stderr into a terminating error.
-#
-# THE DEFECT THIS EXISTS FOR (measured on this box, not theorised):
-#   This script sets $ErrorActionPreference = "Stop" (above). On PowerShell 5.1,
-#   ANY native command that writes to stderr becomes a TERMINATING error when a
-#   redirection is attached - `2>&1`, `2>$null` and `*>` are ALL affected.
-#   `docker compose up -d` writes its progress ("Volume ... Creating",
-#   "Container ... Running") to stderr on EVERY run, so the installer died at
-#   the compose-up step with a NativeCommandError and never reached the tenant
-#   or admin bootstrap. PowerShell 7 does not do this, which is why a dev box
-#   running pwsh never saw it and a client AIPC running the built-in shell did.
-#
-#   try/catch does NOT help: the error is caught, but the remainder of the try
-#   block is skipped and any assignment in flight is silently lost. Verified.
-#
-# WHAT THIS DOES: lowers the preference to "Continue" for the duration of the
-#   scriptblock so stderr is non-terminating, then restores it. $LASTEXITCODE is
-#   preserved across the boundary, so the explicit exit-code checks that follow
-#   still work. A `2>$null` capture is byte-identical to PowerShell 7's.
-#
-# WHAT THIS DOES NOT DO: it does not make a `2>&1 | Out-String` capture match
-#   PowerShell 7 - PS 5.1 still injects NativeCommandError decoration into that
-#   text. That is why the capture sites below use `2>$null`, never `2>&1`.
-function Invoke-WithNativeStderr {
-    param([Parameter(Mandatory = $true)][scriptblock]$Script)
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try { & $Script } finally { $ErrorActionPreference = $previous }
-}
 $DataDir = ".\data"
 $ModelProfileWasRequested = $PSBoundParameters.ContainsKey('ModelProfile')
 
@@ -656,6 +625,36 @@ function Get-OllamaResidencyProfile {
     }
 }
 
+# Run a native command that may write to stderr WITHOUT the Windows built-in
+# PowerShell 5.1 turning that stderr into a terminating error.
+#
+# THE DEFECT THIS EXISTS FOR (measured on this box, not theorised):
+#   This script sets $ErrorActionPreference = "Stop" (above). On PowerShell 5.1,
+#   ANY native command that writes to stderr becomes a TERMINATING error when a
+#   redirection is attached - `2>&1`, `2>$null` and `*>` are ALL affected.
+#   `docker compose up -d` writes its progress ("Volume ... Creating",
+#   "Container ... Running") to stderr on EVERY run, so the installer died at
+#   the compose-up step with a NativeCommandError and never reached the tenant
+#   or admin bootstrap. PowerShell 7 does not do this, which is why a dev box
+#   running pwsh never saw it and a client AIPC running the built-in shell did.
+#
+#   try/catch does NOT help: the error is caught, but the remainder of the try
+#   block is skipped and any assignment in flight is silently lost. Verified.
+#
+# WHAT THIS DOES: lowers the preference to "Continue" for the duration of the
+#   scriptblock so stderr is non-terminating, then restores it. $LASTEXITCODE is
+#   preserved across the boundary, so the explicit exit-code checks that follow
+#   still work. A `2>$null` capture is byte-identical to PowerShell 7's.
+#
+# WHAT THIS DOES NOT DO: it does not make a `2>&1 | Out-String` capture match
+#   PowerShell 7 - PS 5.1 still injects NativeCommandError decoration into that
+#   text. That is why the capture sites below use `2>$null`, never `2>&1`.
+function Invoke-WithNativeStderr {
+    param([Parameter(Mandatory = $true)][scriptblock]$Script)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { & $Script } finally { $ErrorActionPreference = $previous }
+}
 
 # Invoke an HTTP request and report its status code and body WITHOUT relying on
 # PowerShell 7-only parameters.
@@ -3812,4 +3811,3 @@ Write-Host "Manage:" -ForegroundColor Cyan
 Write-Host "  docker compose -f compose.prod.yaml logs -f    (view logs)" -ForegroundColor Gray
 Write-Host "  docker compose -f compose.prod.yaml down       (stop)" -ForegroundColor Gray
 Write-Host "  .\install.ps1 -Update                            (update to new version)" -ForegroundColor Gray
-

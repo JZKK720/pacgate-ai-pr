@@ -198,42 +198,6 @@ pub(crate) fn open_url_action_draft(
     }
 }
 
-/// Build the audited client-side OpenUI action event for a conversational
-/// card click. `body_sha256` is the digest of the sanitized prompt the caller
-/// will dispatch as a continuation, so the audit row proves what was sent
-/// without storing the prompt text itself (prompts can carry matter facts).
-pub(crate) fn openui_action_draft(
-    run_id: Uuid,
-    scope: RunScope,
-    actor: &RunActor,
-    action_id: &str,
-    action_type: &str,
-    label: &str,
-    body_sha256: &str,
-    thread_id: &str,
-    continuation_action_id: &str,
-) -> StoreRunEventDraft {
-    StoreRunEventDraft {
-        run_id,
-        scope,
-        kind: "CUSTOM".to_string(),
-        payload: json!({
-            "name": "openui_action",
-            "actionId": action_id,
-            "actor": actor.subject,
-            "actionType": action_type,
-            "label": label,
-            "threadId": thread_id,
-            "bodySha256": body_sha256,
-            "continuationActionId": continuation_action_id,
-        }),
-        engine_event_id: Some(client_action_engine_event_id(action_id)),
-        operation_id: None,
-        event_source: RunEventSource::Client,
-        redaction_class: RunEventRedaction::Safe,
-    }
-}
-
 pub(crate) fn client_action_engine_event_id(action_id: &str) -> String {
     format!("{CLIENT_ACTION_ENGINE_EVENT_PREFIX}{action_id}")
 }

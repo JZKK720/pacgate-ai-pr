@@ -1393,16 +1393,7 @@ impl RunStore {
             });
         }
 
-        match draft
-            .payload
-            .get("actionType")
-            .and_then(Value::as_str)
-        {
-            Some("continue_conversation") | Some("continue_with_context") => {
-                validate_openui_conversational_action_draft(&draft)?
-            }
-            _ => validate_open_url_action_draft(&draft)?,
-        }
+        validate_open_url_action_draft(&draft)?;
         let audit_ref = Uuid::new_v4();
         let mut insert = draft;
         insert.operation_id = Some(audit_ref.to_string());
@@ -2780,86 +2771,6 @@ fn validate_client_action_draft_base(event: &RunEventDraft) -> Result<(), RunSto
     if event.operation_id.is_some() {
         return Err(RunStoreError::InvalidInput(
             "client actions cannot provide an audit reference".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_openui_conversational_action_draft(event: &RunEventDraft) -> Result<(), RunStoreError> {
-    if event.kind != "CUSTOM"
-        || event.event_source != RunEventSource::Client
-        || event.redaction_class != RunEventRedaction::Safe
-    {
-        return Err(RunStoreError::InvalidInput(
-            "client action metadata is invalid".into(),
-        ));
-    }
-    let payload = event.payload.as_object().ok_or_else(|| {
-        RunStoreError::InvalidInput("client action payload must be an object".into())
-    })?;
-    let expected_keys = [
-        "name",
-        "actionId",
-        "actor",
-        "actionType",
-        "label",
-        "threadId",
-        "bodySha256",
-        "continuationActionId",
-    ];
-    if payload.len() != expected_keys.len()
-        || expected_keys.iter().any(|key| !payload.contains_key(*key))
-    {
-        return Err(RunStoreError::InvalidInput(
-            "client action payload contains unsupported fields".into(),
-        ));
-    }
-    let required_string = |key: &str| {
-        payload
-            .get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| RunStoreError::InvalidInput(format!("{key} must be a string")))
-    };
-    if required_string("name")? != "openui_action" {
-        return Err(RunStoreError::InvalidInput(
-            "conversational client action must be an openui_action".into(),
-        ));
-    }
-    // The audit row records what the card said, not the prompt body; the
-    // digest must pin the prompt that was actually continued with.
-    let action_type = required_string("actionType")?;
-    if !matches!(action_type, "continue_conversation" | "continue_with_context") {
-        return Err(RunStoreError::InvalidInput(
-            "unsupported conversational action type".into(),
-        ));
-    }
-    let action_id = required_string("actionId")?;
-    let namespaced_action_id = crate::run_events::client_action_engine_event_id(action_id);
-    if event.engine_event_id.as_deref() != Some(namespaced_action_id.as_str()) {
-        return Err(RunStoreError::InvalidInput(
-            "actionId must match the client event identity".into(),
-        ));
-    }
-    let continuation_action_id = required_string("continuationActionId")?;
-    validate_safe_text("continuationActionId", continuation_action_id, 256)?;
-    let actor = required_string("actor")?;
-    validate_safe_text("actor", actor, 512)?;
-    let label = required_string("label")?;
-    validate_safe_text("label", label, 1024)?;
-    let thread_id = required_string("threadId")?;
-    validate_safe_text("threadId", thread_id, 512)?;
-    let Some(digest_hex) = required_string("bodySha256")?.strip_prefix("sha256:") else {
-        return Err(RunStoreError::InvalidInput(
-            "client action body digest is invalid".into(),
-        ));
-    };
-    if digest_hex.len() != 64
-        || !digest_hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(RunStoreError::InvalidInput(
-            "client action body digest is invalid".into(),
         ));
     }
     Ok(())
