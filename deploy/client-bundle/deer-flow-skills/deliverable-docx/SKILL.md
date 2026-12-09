@@ -21,6 +21,13 @@ Two failure modes this skill exists to prevent:
    content. A passing validate is not a deliverable. The check that matters is
    `query paragraph --compact` showing the body text, plus `header`/`footer`.
 
+`references/officecli-help.txt` (next to this file) holds the verbatim
+`officecli help` output captured on this stack (`officecli 1.0.164`): the global
+command list and the per-element property reference for `section`, `markdown`,
+`style`, `header`, `footer`, `diagram`, `toc`, `picture`, `paragraph`, `table`.
+Read it instead of calling `officecli help`. If a property you need is not in it,
+run `officecli help docx <element>` once.
+
 ## The whole job in one recipe
 
 Do these five steps in order. Do not interleave inspection with creation.
