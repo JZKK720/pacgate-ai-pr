@@ -132,8 +132,8 @@ python3 -c "import re;d=open('/tmp/<name>.pdf','rb').read();print('pages',len(re
 
 - **Font substitution - and the fix that closes most of it.** The image ships
   Noto CJK plus liberation/crosextra metric clones are available from Debian, so
-  install `fonts-crosextra-carlito fonts-crosextra-caladea fonts-liberation` if
-  you need Calibri/Arial/Times metrics: Carlito is metric-compatible with Calibri
+  ask for `fonts-crosextra-carlito fonts-crosextra-caladea fonts-liberation` to be
+  baked into the image if you need Calibri/Arial/Times metrics: Carlito is metric-compatible with Calibri
   and Liberation Serif with Times New Roman. `Georgia` has no metric clone, so it
   still falls back to DejaVu Serif. Say so
   explicitly rather than claiming the layout matches.
@@ -141,7 +141,7 @@ python3 -c "import re;d=open('/tmp/<name>.pdf','rb').read();print('pages',len(re
   by Word on open, not by officecli or weasyprint.
 
 So: deliver the proof, name those two caveats, and stop. Do not attempt to
-install fonts (no egress) and do not write your own renderer.
+do not try to install fonts at run time - ask for them to be baked into the image - and do not write your own renderer.
 
 ### Measured result (2026-12-10, this stack)
 
@@ -226,7 +226,10 @@ Then `cp` the file to `/mnt/user-data/outputs/` and call `present_files`.
   Two uses are sanctioned: the verification checklist, and the print proof
   (`view issues`, `view html` -> `weasyprint`). Everything else is a loop - do
   not re-read the file to "understand" it.
-- No `pip install`. The image has no egress; a pip attempt burns the run.
+- No `pip install`. The machine has egress but a run must not depend on it -
+  pip retries until the stream watchdog kills the run. Everything a document
+  task needs is already baked (markitdown, pandoc, weasyprint, officecli, and
+  PyMuPDF in `/app/backend/.venv`).
 - No hand-assembled OOXML, no `lxml`, no dumping `word/document.xml`. See the
   system prompt - that path produced a 0-paragraph document.
 - Total budget for a branded DOCX with a diagram and a TOC: ~15 tool calls. If
