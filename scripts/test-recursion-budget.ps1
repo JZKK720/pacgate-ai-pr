@@ -115,6 +115,46 @@ foreach ($cfg in @($bundleCfg, $bakedCfg)) {
     # this box, so it would abort document builds instead of bounding cost.
     Assert-That ($lb.MaxTokens -ge 1000000) "$cfg lead-agent token_budget.max_tokens is at least 1,000,000 (got $($lb.MaxTokens))"
 }
+
+# ── 1c. the RENDERED AIPC profile carries the budget ──────────────────────
+# Guards the gap that no gate covered until 2026-12-10.
+#
+# `deer-flow-config.aipc-32g.yaml` is gitignored and generated at install time by
+# render-model-profile.ps1 from the tracked `deer-flow-config.yaml`. That is the
+# correct design (a machine-local model picker must not drift into the repo), but
+# it means this gate suite's other checks - which read the tracked files - say
+# nothing about what a 32 GB AIPC actually runs. test-model-profile-install.ps1
+# stubs the renderer with `Copy-Item`, so even that never exercised the real one.
+#
+# What this asserts: rendering the tracked config through the REAL renderer
+# yields the same budget values, i.e. an AIPC install and an AIPC -Update both
+# land on 2000/3000 plus a live 2M lead-agent cap. A future edit that added the
+# keys to the tracked file but broke the renderer's pass-through would show up
+# here and nowhere else.
+Write-Host '1c. the rendered Aipc32 profile carries the same budget' -ForegroundColor White
+$renderer = Join-Path $PSScriptRoot '../deploy/client-bundle/render-model-profile.ps1'
+$trackedConfig = Join-Path $PSScriptRoot '../deploy/client-bundle/deer-flow-config.yaml'
+if ((Test-Path $renderer) -and (Test-Path $trackedConfig)) {
+    $rendered = Join-Path ([IO.Path]::GetTempPath()) ("aipc-budget-{0}.yaml" -f [guid]::NewGuid().ToString('N'))
+    try {
+        $renderLog = & powershell -NoProfile -ExecutionPolicy Bypass -File $renderer `
+            -Profile Aipc32 -SourceConfig $trackedConfig -OutputPath $rendered 2>&1
+        $renderOk = (Test-Path $rendered) -and ((Get-Content -LiteralPath $rendered -Raw).Length -gt 1000)
+        Assert-That $renderOk 'the real renderer produced an Aipc32 config'
+        if ($renderOk) {
+            $r = Get-Budget $rendered
+            Assert-That ($r.Default -eq $expectedDefault) "rendered Aipc32 recursion_limit is $expectedDefault (got $($r.Default))"
+            Assert-That ($r.Ceiling -eq $expectedCeiling) "rendered Aipc32 max_recursion_limit is $expectedCeiling (got $($r.Ceiling))"
+            $rlb = Get-LeadBudget $rendered
+            Assert-That $rlb.Enabled 'rendered Aipc32 has a top-level lead-agent token_budget'
+            Assert-That ($rlb.MaxTokens -ge 1000000) "rendered Aipc32 lead-agent budget is at least 1,000,000 (got $($rlb.MaxTokens))"
+        }
+    } finally {
+        Remove-Item -LiteralPath $rendered -ErrorAction SilentlyContinue
+    }
+} else {
+    Skip-That 'rendered Aipc32 profile' "renderer or tracked config missing (renderer=$(Test-Path $renderer), config=$(Test-Path $trackedConfig))"
+}
 Write-Output ''
 
 # ── 2. the deleted patch is really gone ───────────────────────────────────
