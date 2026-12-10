@@ -19,11 +19,19 @@ asserts the negative:
   3. multipart uploads keep httpx's generated multipart Content-Type; a JSON
      Content-Type here would make the server parse a multipart body as JSON and
      break every document upload
-  4. a PACGATE_JWT_TOKEN-only deployment (no credentials) does NOT retry -
-     there is nothing to re-login with, so the 401 surfaces exactly as before
+  4. a PACGATE_JWT_TOKEN-only deployment (no credentials) cannot renew, so the
+     401 surfaces exactly as before
   5. password-acquired user JWTs still re-authenticate once when they expire
-  6. a scoped service token with companion password credentials FAILS CLOSED -
-     it never replaces matter scope with the password account's authority
+  6. a scoped service token whose scope cannot be recovered FAILS CLOSED - it
+     never replaces matter scope with the password account's authority
+  7. an expired scoped service token IS renewed - by re-minting with its own
+     subject/user/matter allow-list, never by escalating to the user account
+
+Case 7 covers the 2026-12-10 defect: operator-minted service tokens carry an
+8 h TTL (POST /api/auth/service-tokens, expires_in_seconds 28800) and nothing
+renewed them. Measured live: the configured token had expired 2026-12-06 04:48
+UTC, and pacgate_list_matters / read_memory / get_workspace all returned 401
+while /health stayed 200 - so the stack looked healthy and only the agent saw it.
 
 The test stubs the MCP SDK (not installed on a dev box) and drives PacgateApi
 against a scripted httpx transport, so it needs neither pacgate-api nor Docker.
@@ -33,8 +41,10 @@ Run: python scripts/test-mcp-401-retry.py     (exit 0 = pass, 1 = fail)
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import io
+import json
 import os
 import sys
 import types
@@ -134,18 +144,26 @@ class ScriptedTransport(httpx.BaseTransport):
         return [c for c in self.calls if c["path"] == path]
 
 
+def _test_jwt(payload: dict) -> str:
+    """Build an unsigned JWT-shaped string. Decode-only; never verified."""
+    raw = json.dumps(payload).encode()
+    seg = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    return f"eyJhbGciOiJIUzI1NiJ9.{seg}.sig"
+
+
 def make_api(
     module,
     transport: ScriptedTransport,
     *,
     with_credentials: bool = True,
     service_token_configured: bool = True,
+    jwt_token: str = "STALE-TOKEN",
 ):
     env = {
         "PACGATE_API_URL": "http://pacgate-api:8080",
         # A jwt_token is present so __init__ does NOT attempt a login on the
         # real network; re-login is still possible because credentials exist.
-        "PACGATE_JWT_TOKEN": "STALE-TOKEN",
+        "PACGATE_JWT_TOKEN": jwt_token,
     }
     if with_credentials:
         env["PACGATE_API_EMAIL"] = "svc@pacgate.local"
@@ -243,7 +261,7 @@ def case_3_multipart_content_type(module) -> None:
 
 
 def case_4_token_only_does_not_retry(module) -> None:
-    print("\nCASE 4 - a PACGATE_JWT_TOKEN-only deployment does not retry")
+    print("\nCASE 4 - a PACGATE_JWT_TOKEN-only deployment cannot renew and does not retry")
     transport = ScriptedTransport(
         {
             "/api/auth/login": [(200, {"token": "UNREACHABLE"})],
@@ -294,7 +312,10 @@ def case_5_memory_write_sends_if_match(module) -> None:
 
 
 def case_6_service_token_plus_password_fails_closed(module) -> None:
-    print("\nCASE 6 - a scoped service token never falls back to password authority")
+    print(
+        "\nCASE 6 - a scoped service token with no recoverable scope never "
+        "falls back to password authority"
+    )
     transport = ScriptedTransport(
         {
             "/api/auth/login": [(200, {"token": "WIDER-USER-TOKEN"})],
@@ -309,6 +330,48 @@ def case_6_service_token_plus_password_fails_closed(module) -> None:
     check(resp.status_code == 401, f"401 surfaces without scope widening (got {resp.status_code})")
     check(len(attempts) == 1, f"exactly 1 matter attempt (got {len(attempts)})")
     check(len(logins) == 0, f"no password login attempted (got {len(logins)})")
+
+
+def case_7_service_token_is_renewed_with_its_own_scope(module) -> None:
+    """The 2026-12-10 defect: an 8h scoped token lapsed and every tool 401'd.
+
+    Measured live: the operator-minted token had expired 2026-12-06 04:48 UTC and
+    pacgate_list_matters / read_memory / get_workspace all returned 401 while
+    /health stayed 200. Renewal must re-mint with the SAME allow-list.
+    """
+    print("\nCASE 7 - an expired scoped token is re-minted with its own allow-list")
+    transport = ScriptedTransport(
+        {
+            "/api/auth/login": [(200, {"token": "ADMIN-TOKEN"})],
+            "/api/auth/service-tokens": [(200, {"token": "RENEWED-SCOPED-TOKEN"})],
+            "/api/matters/m-1/memory": [
+                (401, {"detail": "service token expired"}),
+                (200, {"revision": 9}),
+            ],
+        }
+    )
+    api = make_api(
+        module,
+        transport,
+        jwt_token=_test_jwt(
+            {
+                "sub": "deer-flow-frontend",
+                "user_id": "user-1",
+                "matter_ids": ["m-1"],
+                "exp": 1,
+            }
+        ),
+    )
+    resp = api.get("/api/matters/m-1/memory")
+    attempts = transport.calls_to("/api/matters/m-1/memory")
+    check(resp.status_code == 200, f"call recovered after renewal (got {resp.status_code})")
+    check(len(attempts) == 2, f"401 then one retry (got {len(attempts)})")
+    check(
+        attempts[-1]["auth"] == "Bearer RENEWED-SCOPED-TOKEN",
+        f"retry used the renewed token (got {attempts[-1]['auth']!r})",
+    )
+    mints = transport.calls_to("/api/auth/service-tokens")
+    check(len(mints) == 1, f"exactly one mint (got {len(mints)})")
 
 
 def main() -> int:
@@ -340,6 +403,7 @@ def main() -> int:
         case_4_token_only_does_not_retry,
         case_5_memory_write_sends_if_match,
         case_6_service_token_plus_password_fails_closed,
+        case_7_service_token_is_renewed_with_its_own_scope,
     ):
         try:
             case(module)

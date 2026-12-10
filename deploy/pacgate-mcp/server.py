@@ -115,6 +115,22 @@ mcp = FastMCP(
 )
 
 
+def _token_claims(token: str) -> dict[str, Any]:
+    """Best-effort decode of a JWT payload. Never raises, never verifies.
+
+    Used only to carry a service token's scope (subject/user_id/matter_ids)
+    across a renewal, and to decide whether it has lapsed. Verification is
+    pacgate-api's job - this must never be treated as an authorization check.
+    """
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return claims if isinstance(claims, dict) else {}
+    except Exception:
+        return {}
+
+
 class ActorUnresolved(PermissionError):
     """An attested caller could not be resolved to a pacgate principal.
 
@@ -234,22 +250,66 @@ class PacgateApi:
             raise ValueError("pacgate-api login did not return a token")
         return token
 
-    def _relogin(self) -> None:
-        """Re-acquire a JWT after a 401.
+    def _relogin(self) -> bool:
+        """Re-acquire credentials after a 401.
 
-        pacgate-api issues 24-hour tokens (pacgate-core/src/lib.rs:
+        pacgate-api issues 24-hour user tokens (pacgate-core/src/lib.rs:
         `Duration::hours(24)`), but this client authenticates once at startup.
         Without a re-login every tool call 401s from the 24-hour mark until the
         container is recreated.
 
-        Only possible when the current token was acquired through login. A
-        configured service token has deliberately narrower matter scope, so
-        falling back to its companion password would turn one scoped rejection
-        into a broader user-credential retry.
+        Pacgate 2026-12-10: a configured SERVICE token is renewed by re-minting
+        with its own subject/user/matter allow-list, so the scope is preserved
+        exactly. This is not a fallback to the companion password - that would
+        turn one scoped rejection into a broader user-credential retry, which is
+        what this method refused to do before and still refuses.
+
+        Returns True when a fresh token was installed.
         """
-        if self._service_token_configured or not (self.email and self.password):
-            return
+        if self._service_token_configured:
+            return self._renew_service_token()
+        if not (self.email and self.password):
+            return False
         self.jwt_token = self._login()
+        return True
+
+    def _renew_service_token(self) -> bool:
+        """Re-mint the configured service token with its ORIGINAL scope.
+
+        The mint route needs an admin token, so email+password is used only to
+        obtain one; the request that follows still runs under the matter-scoped
+        service token. Returns False (leaving the 401 to surface) when the scope
+        cannot be recovered from the current token.
+        """
+        claims = _token_claims(self.jwt_token)
+        matter_ids = claims.get("matter_ids") or []
+        user_id = claims.get("user_id") or ""
+        subject = claims.get("sub") or "pacgate-mcp"
+        if not matter_ids or not user_id or not (self.email and self.password):
+            return False
+        try:
+            admin_token = self._login()
+            resp = self._client.post(
+                f"{self.base_url}/api/auth/service-tokens",
+                json={
+                    "subject": subject,
+                    "user_id": user_id,
+                    "matter_ids": list(matter_ids),
+                },
+                headers={
+                    "Authorization": f"Bearer {admin_token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            if resp.status_code != 200:
+                return False
+            fresh = resp.json().get("token", "")
+            if not fresh:
+                return False
+            self.jwt_token = fresh
+            return True
+        except Exception:
+            return False
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -309,12 +369,14 @@ class PacgateApi:
             return self._client.request(method, f"{self.base_url}{path}", **kwargs)
 
         resp = send()
-        if (
-            resp.status_code == 401
-            and not self._service_token_configured
-            and self.email
-            and self.password
-        ):
+        if resp.status_code == 401 and self._service_token_configured:
+            logger.info(
+                "pacgate-api returned 401 on a service token; renewing with the "
+                "same matter allow-list and retrying once"
+            )
+            if self._renew_service_token():
+                resp = send()
+        elif resp.status_code == 401 and self.email and self.password:
             logger.info("pacgate-api returned 401; re-authenticating and retrying once")
             self._relogin()
             resp = send()

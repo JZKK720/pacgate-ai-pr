@@ -14,16 +14,58 @@ credentials are still held, re-login once and retry. A configured
 PACGATE_JWT_TOKEN is a matter-scoped service token: it deliberately has no
 password fallback, because that would silently replace its scope with the
 broader user account.
+
+Pacgate patch 2026-12-10: self-renew a configured service token.
+
+Root cause (verified 2026-12-10): a configured PACGATE_JWT_TOKEN is minted with
+a finite TTL - 28800s (8h) from POST /api/auth/service-tokens - and there was
+no renewal path anywhere in the stack. `.env.example` said so plainly: "There
+is no refresh path yet; an expired token is an operator action." When it lapsed,
+EVERY matter-scoped tool returned 401 (pacgate_list_matters, read_memory,
+get_workspace) while /health stayed 200, so the stack looked healthy and only
+the agent saw the failure. Measured on the live stack: the configured token had
+expired 2026-12-06 04:48 UTC, four days before it was noticed, and the agent
+burned dozens of steps probing the filesystem for a credential that was already
+present and merely stale.
+
+Fix: renew by RE-MINTING with the same subject/user/matter allow-list, so the
+scope is preserved exactly - never by logging in as the wider user account,
+which is the degradation the earlier patch exists to prevent. It needs an admin
+token to call the mint route, so the companion email+password is used only to
+mint a replacement with the SAME allowed matters, never to make the request
+itself. Bounded to one renewal per call, same as the password path.
 """
 
+import base64
+import json
 import os
+import time
 from typing import Any
 
 import httpx
 
 
+def _token_claims(token: str) -> dict[str, Any]:
+    """Best-effort decode of a JWT payload. Never raises, never verifies.
+
+    Used only to carry a service token's scope (subject/user_id/matter_ids)
+    across a renewal, and to know whether it has lapsed yet. Verification is
+    pacgate-api's job - this must never be treated as an authorization check.
+    """
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return claims if isinstance(claims, dict) else {}
+    except Exception:
+        return {}
+
+
 class PacgateApiClient:
     """Thin HTTP client for pacgate-api endpoints."""
+
+    # Renew this many seconds early, so a call in flight does not race expiry.
+    _RENEW_SKEW_SECONDS = 300
 
     def __init__(
         self,
@@ -47,6 +89,61 @@ class PacgateApiClient:
 
         if not self.jwt_token and self.email and self.password:
             self.jwt_token = self.login(self.email, self.password)
+        elif self._service_token_configured:
+            self._renew_service_token_if_stale()
+
+    def _renew_service_token_if_stale(self) -> None:
+        """Renew a configured service token BEFORE it lapses, if we can.
+
+        Skipped silently when the scope cannot be recovered from the token or
+        when no companion credentials are configured - in those cases the 401
+        path below still reports the failure honestly.
+        """
+        claims = _token_claims(self.jwt_token)
+        expires_at = claims.get("exp")
+        if not isinstance(expires_at, (int, float)):
+            return
+        if expires_at - self._RENEW_SKEW_SECONDS > time.time():
+            return
+        self._renew_service_token()
+
+    def _renew_service_token(self) -> bool:
+        """Re-mint the configured service token with its ORIGINAL scope.
+
+        Returns True when a fresh token was installed. Uses email+password only
+        to obtain an admin token for the mint call; the request that follows
+        still runs under the matter-scoped service token, so the allow-list is
+        preserved. Never degrades to the wider user identity.
+        """
+        claims = _token_claims(self.jwt_token)
+        matter_ids = claims.get("matter_ids") or []
+        user_id = claims.get("user_id") or ""
+        subject = claims.get("sub") or "deer-flow-adapter"
+        if not matter_ids or not user_id or not (self.email and self.password):
+            return False
+        try:
+            admin_token = self.login(self.email, self.password)
+            resp = self._client.post(
+                f"{self.base_url}/api/auth/service-tokens",
+                json={
+                    "subject": subject,
+                    "user_id": user_id,
+                    "matter_ids": list(matter_ids),
+                },
+                headers={
+                    "Authorization": f"Bearer {admin_token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            if resp.status_code != 200:
+                return False
+            fresh = resp.json().get("token", "")
+            if not fresh:
+                return False
+            self.jwt_token = fresh
+            return True
+        except Exception:
+            return False
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -61,13 +158,14 @@ class PacgateApiClient:
         performs a login and returns None to mean "retry", and a caller that
         recurses on None can loop forever - that was the 2026-11-05 defect.
         """
-        # A configured service token must expire closed. Retrying with the
-        # companion password would discard its matter allow-list.
-        if (
-            resp.status_code != 401
-            or self._service_token_configured
-            or not (self.email and self.password)
-        ):
+        # A configured service token is renewed in place with its own
+        # allow-list; it never falls back to the companion password, which
+        # would discard the scope.
+        if resp.status_code != 401:
+            return resp
+        if self._service_token_configured:
+            return resp if not self._renew_service_token() else None
+        if not (self.email and self.password):
             return resp
         self.jwt_token = self.login(self.email, self.password)
         return None
@@ -99,6 +197,10 @@ class PacgateApiClient:
         `retried` is local to ONE call: one login, one retry, then the 401 is
         returned for the caller to surface. `login()` raises on bad credentials,
         so a genuinely-bad login fails immediately and never reaches the retry.
+
+        Pacgate 2026-12-10: a 401 on a CONFIGURED service token now renews it by
+        re-minting with the same allow-list instead of giving up. Still one
+        renewal, still one retry - the bound above still holds.
         """
         for attempt in range(2):
             merged = {**self._headers(), **(headers or {})}
@@ -112,12 +214,13 @@ class PacgateApiClient:
             )
             if attempt:
                 return resp
-            # Preserve the exact same boundary in the bounded retry path.
-            if (
-                resp.status_code != 401
-                or self._service_token_configured
-                or not (self.email and self.password)
-            ):
+            if resp.status_code != 401:
+                return resp
+            if self._service_token_configured:
+                if not self._renew_service_token():
+                    return resp
+                continue
+            if not (self.email and self.password):
                 return resp
             self.jwt_token = self.login(self.email, self.password)
 
