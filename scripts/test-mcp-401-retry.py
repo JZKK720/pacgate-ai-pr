@@ -9,7 +9,7 @@ every MCP tool call returned 401 until the container was recreated - observed
 live on AIPC #1 (login 09-28 07:33, first 401 09-29 08:05). The fix is a
 re-login plus one retry.
 
-This file proves the four properties that make the fix CORRECT, not merely
+This file proves the properties that make the fix CORRECT, not merely
 present. A check that cannot fail is worse than no check, so every case also
 asserts the negative:
 
@@ -21,6 +21,9 @@ asserts the negative:
      break every document upload
   4. a PACGATE_JWT_TOKEN-only deployment (no credentials) does NOT retry -
      there is nothing to re-login with, so the 401 surfaces exactly as before
+  5. password-acquired user JWTs still re-authenticate once when they expire
+  6. a scoped service token with companion password credentials FAILS CLOSED -
+     it never replaces matter scope with the password account's authority
 
 The test stubs the MCP SDK (not installed on a dev box) and drives PacgateApi
 against a scripted httpx transport, so it needs neither pacgate-api nor Docker.
@@ -131,7 +134,13 @@ class ScriptedTransport(httpx.BaseTransport):
         return [c for c in self.calls if c["path"] == path]
 
 
-def make_api(module, transport: ScriptedTransport, *, with_credentials: bool = True):
+def make_api(
+    module,
+    transport: ScriptedTransport,
+    *,
+    with_credentials: bool = True,
+    service_token_configured: bool = True,
+):
     env = {
         "PACGATE_API_URL": "http://pacgate-api:8080",
         # A jwt_token is present so __init__ does NOT attempt a login on the
@@ -152,6 +161,10 @@ def make_api(module, transport: ScriptedTransport, *, with_credentials: bool = T
 
     # Substitute the scripted transport; keep the client's other config.
     api._client = httpx.Client(transport=transport, timeout=5.0)
+    # This test script can model a password-acquired 24-hour JWT without making
+    # an initial network login. Production derives the same flag from the token's
+    # origin in __init__.
+    api._service_token_configured = service_token_configured
     return api
 
 
@@ -163,7 +176,7 @@ def case_1_retry_uses_new_token(module) -> None:
             "/api/matters": [(401, {"detail": "token expired"}), (200, {"items": []})],
         }
     )
-    api = make_api(module, transport)
+    api = make_api(module, transport, service_token_configured=False)
     resp = api.get("/api/matters")
 
     check(resp.status_code == 200, f"call succeeded after retry (got {resp.status_code})")
@@ -189,7 +202,7 @@ def case_2_no_infinite_loop(module) -> None:
             "/api/kb/search": [(401, {"detail": "nope"})],
         }
     )
-    api = make_api(module, transport)
+    api = make_api(module, transport, service_token_configured=False)
     resp = api.get("/api/kb/search")
 
     attempts = transport.calls_to("/api/kb/search")
@@ -207,7 +220,7 @@ def case_3_multipart_content_type(module) -> None:
             "/api/documents": [(200, {"id": "doc-1"})],
         }
     )
-    api = make_api(module, transport)
+    api = make_api(module, transport, service_token_configured=False)
     resp = api.post_multipart(
         "/api/documents",
         {"matter_id": "matter-1"},
@@ -258,7 +271,7 @@ def case_5_memory_write_sends_if_match(module) -> None:
             ],
         }
     )
-    api = make_api(module, transport)
+    api = make_api(module, transport, service_token_configured=False)
     # Drive the real tool body, not a hand-rolled post(): the bug this guards
     # against was a TypeError raised by the tool's own call signature.
     resp = api.post(
@@ -278,6 +291,24 @@ def case_5_memory_write_sends_if_match(module) -> None:
         attempts[-1]["auth"] == "Bearer FRESH-TOKEN",
         f"retry used the refreshed token (got {attempts[-1]['auth']!r})",
     )
+
+
+def case_6_service_token_plus_password_fails_closed(module) -> None:
+    print("\nCASE 6 - a scoped service token never falls back to password authority")
+    transport = ScriptedTransport(
+        {
+            "/api/auth/login": [(200, {"token": "WIDER-USER-TOKEN"})],
+            "/api/matters": [(401, {"detail": "service token expired"})],
+        }
+    )
+    api = make_api(module, transport)
+    resp = api.get("/api/matters")
+
+    attempts = transport.calls_to("/api/matters")
+    logins = transport.calls_to("/api/auth/login")
+    check(resp.status_code == 401, f"401 surfaces without scope widening (got {resp.status_code})")
+    check(len(attempts) == 1, f"exactly 1 matter attempt (got {len(attempts)})")
+    check(len(logins) == 0, f"no password login attempted (got {len(logins)})")
 
 
 def main() -> int:
@@ -308,6 +339,7 @@ def main() -> int:
         case_3_multipart_content_type,
         case_4_token_only_does_not_retry,
         case_5_memory_write_sends_if_match,
+        case_6_service_token_plus_password_fails_closed,
     ):
         try:
             case(module)
