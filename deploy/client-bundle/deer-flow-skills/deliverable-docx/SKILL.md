@@ -217,14 +217,20 @@ for i in range(d.page_count):
 If the document opens with an empty paragraph that carries a `<w:sectPr>` with
 `<w:type w:val="nextPage"/>`, that empty section consumes page 1 and the cover
 starts on page 2. Confirmed 2026-12-10 in BOTH weasyprint and LibreOffice, so it
-is a real defect rather than a renderer artifact - Word shows it too.
+is a real defect that Word shows too - not a renderer artifact.
 
-Check and fix with officecli, not by editing XML:
+Check it as step 2 of the look-at-the-pages pass above (a blank first page is
+visible at a glance). To fix, remove the offending paragraph with officecli -
+never by editing XML:
 
 ```bash
-officecli query <file> paragraph --compact | head -3   # is the first paragraph (empty)?
-officecli remove <file> <that paragraph path>          # then re-render and confirm
+officecli query <file> paragraph --compact | head -3   # first paragraph empty?
+officecli remove <file> <that paragraph path>          # then re-render to confirm
 ```
+
+Measured on the real 355 KB Legal-Journey report: removing that single empty
+paragraph took the render from 13 pages to **12** and moved the cover onto page 1.
+It is a one-command fix, not a redesign - do not spend more than one call on it.
 
 Measured: removing only that leading empty paragraph turned a 13-page render into
 12 pages and moved the cover onto page 1.
