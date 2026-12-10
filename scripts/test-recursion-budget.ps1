@@ -27,7 +27,7 @@
 #
 #   Static (always runs)
 #     1. the bundle and baked config set recursion_limit / max_recursion_limit to
-#        our chosen values (400 / 800) and the two agree.
+#        our chosen values (1000 / 2000) and the two agree.
 #     2. the compose lanes and Dockerfile no longer reference the deleted
 #        patches/deer-flow-run-recursion-cap.py, and the file is gone.
 #     3. the baked image's config.yaml carries the same two values.
@@ -69,8 +69,8 @@ $bakedCfg  = 'deploy/deer-flow-pacgate/config.yaml'
 $prod      = 'deploy/client-bundle/compose.prod.yaml'
 $bundle    = 'deploy/client-bundle/compose.bundle.yaml'
 $dockerfile = 'deploy/deer-flow-pacgate/Dockerfile'
-$expectedDefault  = 400
-$expectedCeiling  = 800
+$expectedDefault  = 1000
+$expectedCeiling  = 2000
 
 Write-Host '=== recursion budget: v2.2.0 clamp semantics ===' -ForegroundColor Cyan
 Write-Output ''
@@ -167,7 +167,12 @@ for label, payload in [
         $text = ($out | Out-String)
         $ceiling = $expectedCeiling
         $defaultV = $expectedDefault
-        if ($text -match 'ui_1000=(\d+)')     { Assert-That ([int]$Matches[1] -eq $ceiling) "client-sent 1000 clamps to the ceiling $ceiling (no floor in 2.2.0; got $($Matches[1]))" } else { Assert-That $false "probe did not report ui_1000 (output: $text)" }
+        # The chat UI sends 1000. 1000 is BELOW the 2000 ceiling, so the correct
+        # result is 1000 unchanged - asserting a clamp here would only re-test the
+        # over-ceiling case that follows. What this pins is that the UI value is
+        # neither raised nor silently replaced by the default.
+        $uiExpected = [Math]::Min(1000, $ceiling)
+        if ($text -match 'ui_1000=(\d+)')     { Assert-That ([int]$Matches[1] -eq $uiExpected) "client-sent 1000 is honoured unchanged ($uiExpected, under the $ceiling ceiling; got $($Matches[1]))" } else { Assert-That $false "probe did not report ui_1000 (output: $text)" }
         if ($text -match 'over_ceiling=(\d+)') { Assert-That ([int]$Matches[1] -eq $ceiling) "client-sent 99999 clamps to the ceiling $ceiling (got $($Matches[1]))" } else { Assert-That $false 'probe did not report over_ceiling' }
         if ($text -match 'junk=(\d+)')         { Assert-That ([int]$Matches[1] -eq $defaultV) "junk value falls back to the default $defaultV (got $($Matches[1]))" } else { Assert-That $false 'probe did not report junk' }
         if ($text -match 'zero=(\d+)')         { Assert-That ([int]$Matches[1] -eq $defaultV) "zero falls back to the default $defaultV (got $($Matches[1]))" } else { Assert-That $false 'probe did not report zero' }

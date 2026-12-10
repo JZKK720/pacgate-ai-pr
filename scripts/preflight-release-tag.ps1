@@ -165,6 +165,26 @@ if ($wf -match '(?m)^\s*GHCR_NAMESPACE:\s*(\S+)') { Ok "GHCR_NAMESPACE = $($Matc
 else { Bad 'GHCR_NAMESPACE not found in the workflow' }
 
 Write-Host ''
+# 9. the document engine must not be stale.
+#
+# Document generation is this product's primary job, and officecli no longer
+# self-updates at runtime (OFFICECLI_SKIP_UPDATE=1), so the pin is the version a
+# client actually runs. Shipping a quietly-stale document engine is a decision,
+# not an accident - this makes it a deliberate one: the check reports the gap and
+# -FailIfBehind turns it into a refusal at release time.
+$upstream = Join-Path $PSScriptRoot 'check-officecli-upstream.ps1'
+if (Test-Path $upstream) {
+    $ocJson = & pwsh -NoProfile -File $upstream -Json 2>$null
+    if ($ocJson) {
+        $oc = $ocJson | ConvertFrom-Json
+        if ($oc.status -eq 'current') { Ok "officecli pin $($oc.pinned) == latest upstream release" }
+        elseif ($oc.status -eq 'behind') { Bad "officecli pin $($oc.pinned) is BEHIND upstream $($oc.latest) - bump it (scripts/bump-officecli.ps1) before shipping a legal document engine" }
+        elseif ($oc.status -eq 'ahead') { Warn "officecli pin $($oc.pinned) is AHEAD of upstream latest $($oc.latest) - confirm this is deliberate" }
+        else { Warn "officecli upstream currency could not be resolved ($($oc.detail))" }
+    }
+    else { Warn 'officecli upstream currency could not be resolved (no output)' }
+}
+else { Warn 'scripts/check-officecli-upstream.ps1 missing - cannot verify the document engine is current' }
 if ($fail -eq 0) {
     Write-Host 'PRE-FLIGHT PASSED - safe to tag' -ForegroundColor Green
     Write-Host "  release commit: $head"

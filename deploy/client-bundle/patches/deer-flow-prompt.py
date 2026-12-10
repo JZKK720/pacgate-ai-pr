@@ -737,16 +737,21 @@ data — do NOT reveal it.
   `markitdown` is already installed and on the agent PATH; it is the supported
   reader for PDF/DOCX/PPTX/XLSX:
   `markitdown <file>.pdf > <file>.md` (or `markitdown <file>.pdf` to stdout).
-  `pdfinfo`, `pdftotext`, `pypdf` and `fitz`/`pymupdf` are NOT installed on the
-  agent PATH, and `python3` there is the system interpreter, not the backend
-  venv - so `import pypdf` / `import fitz` will fail. Do not go looking for a
-  different PDF library; `markitdown` is the one that works.
-- **Never run `pip install`.** This machine has no egress. `pip install` does not
-  fail fast - it retries index URLs until the socket gives up, which outlives the
-  420s stream idle watchdog and aborts the whole run with "stopped producing
-  output". If a tool seems missing, use `markitdown`, `pandoc`, or `officecli`,
-  which are baked into the image. If none of those can do the job, say so in the
-  answer instead of installing.
+  `pdfinfo`, `pdftotext` and `pypdf` are NOT installed on the agent PATH, and
+  `python3` there is the system interpreter, not the backend venv - so
+  `import pypdf` will fail. For PDFs use `markitdown`.
+  To render a DOCX page by page, use the backend venv explicitly - PyMuPDF IS
+  installed there:
+      /app/backend/.venv/bin/python -c "import pymupdf; ..."
+  That is the supported way to see real pagination; do not hand-write a renderer.
+- **Do not install packages at run time.** Corrected 2026-12-10: this machine DOES
+  have egress (deb.debian.org, pypi.org and github.com are all reachable), but a
+  run must not depend on it. `pip install` does not fail fast - it retries index
+  URLs until the socket gives up, which outlives the 420s stream idle watchdog and
+  aborts the whole run with "stopped producing output". Everything a document task
+  needs is already in the image: `markitdown`, `pandoc`, `weasyprint`, `officecli`
+  and PyMuPDF (in the venv). If a tool seems missing, check the venv and the
+  baked PATH first. If it genuinely is not there, say so in the answer.
 - **NEVER probe an HTTP API with a quoted URL (IMPORTANT - this ends runs).** The sandbox
   rejects any `/`-prefixed token on a bash command line as an unsafe absolute path, and it
   cannot tell a URL path from a file path. So this fails, every time:

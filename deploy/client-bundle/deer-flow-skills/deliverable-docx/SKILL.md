@@ -111,6 +111,98 @@ Do these five steps in order. Do not interleave inspection with creation.
    until opened in Word. That is expected, not a defect - say so when you
    deliver. Do not try to pre-render it.
 
+
+## Asking "how does it look when printed?" - do this, it works
+
+A print proof IS available on this stack, in two commands. Verified 2026-12-10
+on the 355 KB Legal-Journey report: 13-page PDF, 4 images, 8 tables, CJK intact.
+
+```bash
+officecli view <file> html -o /tmp/<name>.html    # self-contained HTML (images inlined)
+weasyprint /tmp/<name>.html /tmp/<name>.pdf       # -> real paginated PDF
+```
+
+Then check it and report:
+
+```bash
+python3 -c "import re;d=open('/tmp/<name>.pdf','rb').read();print('pages',len(re.findall(rb'/Type\s*/Page[^s]',d)))"
+```
+
+### What this proof does NOT tell you
+
+- **Font substitution - and the fix that closes most of it.** The image ships
+  Noto CJK plus liberation/crosextra metric clones are available from Debian, so
+  ask for `fonts-crosextra-carlito fonts-crosextra-caladea fonts-liberation` to be
+  baked into the image if you need Calibri/Arial/Times metrics: Carlito is metric-compatible with Calibri
+  and Liberation Serif with Times New Roman. `Georgia` has no metric clone, so it
+  still falls back to DejaVu Serif. Say so
+  explicitly rather than claiming the layout matches.
+- **Word-only fields.** `toc`, `PAGE`/`NUMPAGES` and cross-references are rebuilt
+  by Word on open, not by officecli or weasyprint.
+
+So: deliver the proof, name those two caveats, and stop. Do not attempt to
+do not try to install fonts at run time - ask for them to be baked into the image - and do not write your own renderer.
+
+### Measured result (2026-12-10, this stack)
+
+On the 355 KB Legal-Journey report the two commands above produced:
+`/tmp/lj.html` 641 KB (4 `<img>`, 8 `<table>`, images inlined as `data:image/png`)
+-> `/tmp/lj.pdf` 829 KB, **13 pages**. Use that as the sanity check: if the HTML
+has the images and tables, and weasyprint exits 0 with a multi-page PDF, the
+print layout is materially sound.
+### The defect list is a separate, faster check
+
+```bash
+officecli view <file> issues          # all print-relevant findings
+officecli view <file> issues --type format
+```
+
+Measured on that same report: 91 findings in one call (59 missing first-line
+indents, 31 mixed CJK/Latin punctuation, 1 empty paragraph). Fix what matters in
+one `officecli batch`, re-run `issues` once, re-render only if the fix changed
+pagination.
+### Rendering page images (verified working - do not write your own)
+
+A real per-page PNG is possible without LibreOffice or a browser, because PyMuPDF
+is already installed in the image venv:
+
+```bash
+officecli view <file> html -o /tmp/p.html
+weasyprint /tmp/p.html /tmp/p.pdf
+/app/backend/.venv/bin/python -c "import pymupdf; d=pymupdf.open('/tmp/p.pdf'); \
+  [d.load_page(i).get_pixmap(dpi=110).save(f'/tmp/p{i+1}.png') for i in range(d.page_count)]"
+```
+
+That is a genuine render of the document's layout. Measured 2026-12-10 on a
+355 KB report: 13 pages, 910x1287 px per page.
+
+Verify the result rather than trusting it - count empty pages and check where
+images landed:
+
+```bash
+/app/backend/.venv/bin/python -c "
+import pymupdf; d=pymupdf.open('/tmp/p.pdf')
+for i in range(d.page_count):
+    p=d.load_page(i); t=p.get_text().strip()
+    print(i+1, len(t), 'chars', len(p.get_image_info()), 'images', 'BLANK' if not t else '')"
+```
+
+### Known layout defect to check for: a blank page 1
+
+If the document opens with an empty paragraph that carries a `<w:sectPr>` with
+`<w:type w:val="nextPage"/>`, that empty section consumes page 1 and the cover
+starts on page 2. Confirmed 2026-12-10 in BOTH weasyprint and LibreOffice, so it
+is a real defect rather than a renderer artifact - Word shows it too.
+
+Check and fix with officecli, not by editing XML:
+
+```bash
+officecli query <file> paragraph --compact | head -3   # is the first paragraph (empty)?
+officecli remove <file> <that paragraph path>          # then re-render and confirm
+```
+
+Measured: removing only that leading empty paragraph turned a 13-page render into
+12 pages and moved the cover onto page 1.
 ## Verification (do this, nothing more)
 
 ```bash
@@ -130,13 +222,28 @@ Then `cp` the file to `/mnt/user-data/outputs/` and call `present_files`.
 
 - `officecli help <element>` **once** per element you have not used before in
   this run. Never twice for the same element.
-- `officecli view`, `raw`, `get`, `query` are for the final check above, not for
-  "understanding" the file mid-build.
-- No `pip install`. The image has no egress; a pip attempt burns the run.
+- `officecli view`, `raw`, `get`, `query` are the inspection interface.
+  Two uses are sanctioned: the verification checklist, and the print proof
+  (`view issues`, `view html` -> `weasyprint`). Everything else is a loop - do
+  not re-read the file to "understand" it.
+- No `pip install`. The machine has egress but a run must not depend on it -
+  pip retries until the stream watchdog kills the run. Everything a document
+  task needs is already baked (markitdown, pandoc, weasyprint, officecli, and
+  PyMuPDF in `/app/backend/.venv`).
 - No hand-assembled OOXML, no `lxml`, no dumping `word/document.xml`. See the
   system prompt - that path produced a 0-paragraph document.
 - Total budget for a branded DOCX with a diagram and a TOC: ~15 tool calls. If
   you are past 30 and have no file, stop and say what is blocking you.
+- **Never write your own inspection tooling.** Do not create `audit.py`,
+  `printaudit*.py`, `aspect*.py`, `imgsz*.py` or any script that parses the
+  OOXML to answer a question `officecli` already answers. `officecli query`,
+  `officecli view issues` and `officecli raw` ARE the inspection interface.
+  Measured 2026-12-09/10: twelve hand-written audit scripts across two runs is
+  exactly what consumed the step budget. If a question cannot be answered with
+  an `officecli` subcommand, say so and move on.
+- A verified deliverable already sitting in `outputs/` is a finished job.
+  Re-opening it to "improve" formatting after the user has it is the same loop
+  in different clothes. Answer the follow-up with `issues`, then stop.
 
 ## Known gotchas (measured on this stack, officecli 1.0.164)
 

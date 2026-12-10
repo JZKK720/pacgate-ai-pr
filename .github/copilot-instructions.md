@@ -9,6 +9,35 @@ Pacgate AI is currently a proposal-heavy repository with static presentation pag
 - Validate the touched slice immediately after the first substantive edit. Prefer focused checks over broad repo-wide commands.
 - Keep unrelated cleanup out of the diff. If you notice a separate issue, mention it instead of folding it into the same patch.
 
+## THE PRIMARY MISSION: DOCUMENT GENERATION
+
+**Pacgate AI is a legal-AI agent. Its single most important capability is producing
+documents.** Lawyers generate contracts, opinions, letters, memos and court forms
+continuously - it is the job. A regression in document generation is a P1 incident,
+above chat quality, retrieval, UI, and every other surface.
+
+Consequences for any change:
+
+- Treat the document path (deer-flow -> `deliverable-docx` skill -> officecli/
+  pandoc/weasyprint -> artifact -> pacgate-api) as production-critical. Never
+  merge a change that touches it without running
+  `scripts/test-document-generation-e2e.ps1` against a live stack.
+- The step/recursion budget is NOT the cost budget. `token_budget`,
+  `tool_freq_hard_limit` and summarization bound cost. A recursion ceiling that
+  cuts a run mid-build is a defect, not a safety feature. Before lowering one,
+  prove the runs it kills were idle - "produced little text" is not proof.
+- Never tell the agent a capability is missing without checking the live
+  container. Verified 2026-12-10, `deer-flow-pacgate` ships: officecli (pinned
+  v1.0.149 in the Dockerfile), pandoc, weasyprint, markitdown, fonts-noto-cjk.
+  It does NOT ship soffice/libreoffice/unoconv, a headless browser, the
+  officecli PDF-export plugin, or the 91 findings' worth of Word-only metrics.
+- A print proof IS possible: `officecli view <f> html -o x.html` then
+  `weasyprint x.html x.pdf` produces a real paginated PDF. It is not a Word
+  proof - fonts substitute (Calibri/Georgia -> DejaVu) and Word-only fields
+  rebuild on open. State both caveats; do not claim layout parity.
+- The correct answer to "how does it look when printed?" is the proof plus
+  `officecli view <file> issues`, never a hand-written OOXML parser. Twelve
+  such scripts caused the 2026-12-09/10 step-limit failures.
 ## Current Surface Priorities
 
 - Treat `docs/` as the primary presentation surface. Default to static HTML, CSS, and light JavaScript for those pages.

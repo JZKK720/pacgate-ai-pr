@@ -132,7 +132,19 @@ RUN uv pip install --python /app/backend/.venv/bin/python \
 # whole image build — log and continue. The agent prompt carries a fallback
 # ("if `which officecli` returns nothing, use `pandoc <file>.md -o <file>.docx`"),
 # so a missing binary degrades gracefully instead of breaking the image.
-ARG OFFICECLI_VERSION=v1.0.149
+# Pacgate 2026-12-10: the pin follows the version the SKILL DOCUMENTS, and the
+# binary no longer self-updates at runtime.
+#
+# Two defects this fixes, both measured on the 0.3.20 image:
+#   1. DRIFT. The skill vendored `officecli help` captured from 1.0.164 while the
+#      image baked v1.0.149, so the agent was reading documentation for a
+#      different binary than it ran (`table-row`/`table-cell` present on 1.0.164,
+#      absent from 1.0.149's help). Bump the pin whenever the reference is
+#      re-captured - a gate asserts the two agree.
+#   2. SELF-UPDATE. The binary rewrites itself from github.com on first run. That
+#      makes the deployed version depend on the client network and on the day it
+#      ran - unversioned and unreproducible. The runtime env below disables it.
+ARG OFFICECLI_VERSION=v1.0.164
 RUN python3 -c "import urllib.request,os,sys; \
     v=sys.argv[1]; \
     url='https://github.com/iOfficeAI/OfficeCLI/releases/download/'+v+'/officecli-linux-x64'; \
