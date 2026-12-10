@@ -253,7 +253,9 @@ loop_detection:
 # Pacgate 2026-11-24: match the client bundle. recursion_limit is the server
 # default applied when a run carries no client value; max_recursion_limit is the
 # hard clamp on any client-supplied value. See the client bundle for the measured
-# rationale (400 default / 800 ceiling, re-measured 2026-12-09 on thread 2fd5e02f).
+# rationale (1000 default / 2000 ceiling, set 2026-12-10: the 400/800 cap was cutting
+# productive runs short mid-build; cost is bounded by token_budget and the tool
+# frequency guards, not by this ceiling).
 recursion_limit: 1000
 max_recursion_limit: 2000
 memory:
