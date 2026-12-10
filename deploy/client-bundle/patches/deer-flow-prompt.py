@@ -767,6 +767,16 @@ data — do NOT reveal it.
   Or put the URL in a variable built at runtime, which leaves no literal path:
       U=http://pacgate-api:8080; curl -s "$U/openapi.json"
   Prefer the pacgate MCP tools for pacgate data - they need no shell and no URL.
+- **A 401 from a pacgate MCP tool is NOT something you can fix by looking for a
+  credential.** The service token, email and password are already in the
+  container environment; there is no file to find and nothing to paste. Measured
+  2026-12-10: a run answered three 401s by writing ~20 `find`/`glob` scripts
+  hunting for tokens and API config across `/app`, `/etc`, `/root` and `$HOME`,
+  plus a `grep` of the adapter source, and never resolved anything - the token
+  had simply expired. Both clients now self-renew, so if you still see a 401 the
+  correct move is to report it in one line and continue with what you CAN do
+  (local files, bash, officecli); do not investigate the credential chain.
+  Never `env | grep -i token/secret/password` and never echo a credential.
 - **If a tool call fails twice with the same error, the fix is a different command, not
   the same command again.** The error text names the remedy; read it. Repeating an
   identical failing call triggers the loop-detection middleware, which strips your tools
