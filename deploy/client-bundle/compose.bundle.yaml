@@ -172,6 +172,13 @@ services:
       PACGATE_RUN_PLANE_CANCEL_POLL_MS: ${PACGATE_RUN_PLANE_CANCEL_POLL_MS:-1000}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       DEER_FLOW_EXTENSIONS_CONFIG_PATH: /app/deer-flow-extensions-config.json
+      # Pacgate 2026-12-10: officecli ships pinned (see the Dockerfile ARG) and
+      # MUST NOT rewrite itself from github.com at runtime. Measured: without
+      # this, first invocation replaced the baked 1.0.149 binary with whatever
+      # upstream published that day (observed 1.0.164), so the deployed version
+      # depended on the client network and drifted from the documentation. Set
+      # empty to opt back in to self-update.
+      OFFICECLI_SKIP_UPDATE: ${OFFICECLI_SKIP_UPDATE:-1}
       # Allow the browser (via the frontend proxy) to call auth routes. The
       # gateway rejects cross-site auth POSTs unless the Origin is same-origin or
       # explicitly allowlisted; the frontend proxies /api/* internally so the

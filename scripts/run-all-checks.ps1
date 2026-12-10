@@ -134,6 +134,15 @@ $gates = @(    'scripts/test-install-render.ps1'
     # (when the container is the 2.2.0 build) probes the live clamp. The retired
     # back-port file is retained on disk only because the live container mounts it.
     'scripts/test-recursion-budget.ps1'
+    # OfficeCLI is the document-generation binary: it is what makes .docx/.xlsx/
+    # .pptx deliverables possible, and document generation is this product's
+    # primary job. Measured 2026-12-10: the skill documented 1.0.164 while the
+    # image baked 1.0.149, and the binary additionally SELF-UPDATED from
+    # github.com on first run, so the shipped version depended on the client
+    # network. This gate pins the Dockerfile ARG, the vendored help banner and
+    # both compose lanes together, and proves a second invocation does not
+    # replace the binary.
+    'scripts/test-officecli-version-coherence.ps1'
     # A run killed at the recursion ceiling is RECOVERABLE only because thread
     # outputs land on the /data bind mount and stay downloadable. Nothing asserted
     # that until now, and the property is easy to lose: a mount change or a

@@ -112,35 +112,52 @@ Do these five steps in order. Do not interleave inspection with creation.
    deliver. Do not try to pre-render it.
 
 
-## Asking "how does it look when printed?" - read this first
+## Asking "how does it look when printed?" - do this, it works
 
-**There is no renderer on this stack.** Verified 2026-12-10: no `soffice`, no
-`libreoffice`, no `unoconv`, no officecli PDF exporter plugin, no headless
-browser. `officecli view <file> pdf` fails with "No exporter plugin found";
-`screenshot` fails with "No headless browser available".
-
-So when the user asks whether pictures, tables, fonts or pagination will look
-right **in print**, you cannot answer by producing a PDF or an image. Do not try.
-Do not write a Python script that attempts to rasterise it either. That loop has
-already burned multiple 400-step runs.
-
-**The one command that answers the question is `issues`:**
+A print proof IS available on this stack, in two commands. Verified 2026-12-10
+on the 355 KB Legal-Journey report: 13-page PDF, 4 images, 8 tables, CJK intact.
 
 ```bash
-officecli view <file> issues              # all findings
-officecli view <file> issues --type format   # layout/typography only
-officecli view <file> issues --json          # structured, for a summary
+officecli view <file> html -o /tmp/<name>.html    # self-contained HTML (images inlined)
+weasyprint /tmp/<name>.html /tmp/<name>.pdf       # -> real paginated PDF
 ```
 
-It reports exactly the print-relevant defect classes - picture aspect ratio,
-pictures clipped by line spacing, missing first-line indent, mixed CJK/Latin
-punctuation, empty paragraphs, TOC/field not evaluated. Measured on the
-2026-12-09 Legal-Journey report (355 KB): 91 findings in one call.
+Then check it and report:
 
-Report those findings, fix what you can with a single `officecli batch`, re-run
-`issues` once, and stop. State plainly that pagination and font substitution can
-only be confirmed by opening the file in Word on the client machine.
+```bash
+python3 -c "import re;d=open('/tmp/<name>.pdf','rb').read();print('pages',len(re.findall(rb'/Type\s*/Page[^s]',d)))"
+```
 
+### What this proof does NOT tell you
+
+- **Font substitution.** The image ships Noto CJK, not Microsoft/Apple faces.
+  `Calibri` resolves to DejaVu Sans and `Georgia` to DejaVu Serif, so line widths
+  and page breaks in the proof DIFFER from Word on the user's machine. Say so
+  explicitly rather than claiming the layout matches.
+- **Word-only fields.** `toc`, `PAGE`/`NUMPAGES` and cross-references are rebuilt
+  by Word on open, not by officecli or weasyprint.
+
+So: deliver the proof, name those two caveats, and stop. Do not attempt to
+install fonts (no egress) and do not write your own renderer.
+
+### Measured result (2026-12-10, this stack)
+
+On the 355 KB Legal-Journey report the two commands above produced:
+`/tmp/lj.html` 641 KB (4 `<img>`, 8 `<table>`, images inlined as `data:image/png`)
+-> `/tmp/lj.pdf` 829 KB, **13 pages**. Use that as the sanity check: if the HTML
+has the images and tables, and weasyprint exits 0 with a multi-page PDF, the
+print layout is materially sound.
+### The defect list is a separate, faster check
+
+```bash
+officecli view <file> issues          # all print-relevant findings
+officecli view <file> issues --type format
+```
+
+Measured on that same report: 91 findings in one call (59 missing first-line
+indents, 31 mixed CJK/Latin punctuation, 1 empty paragraph). Fix what matters in
+one `officecli batch`, re-run `issues` once, re-render only if the fix changed
+pagination.
 ## Verification (do this, nothing more)
 
 ```bash
@@ -160,8 +177,10 @@ Then `cp` the file to `/mnt/user-data/outputs/` and call `present_files`.
 
 - `officecli help <element>` **once** per element you have not used before in
   this run. Never twice for the same element.
-- `officecli view`, `raw`, `get`, `query` are for the final check above, not for
-  "understanding" the file mid-build.
+- `officecli view`, `raw`, `get`, `query` are the inspection interface.
+  Two uses are sanctioned: the verification checklist, and the print proof
+  (`view issues`, `view html` -> `weasyprint`). Everything else is a loop - do
+  not re-read the file to "understand" it.
 - No `pip install`. The image has no egress; a pip attempt burns the run.
 - No hand-assembled OOXML, no `lxml`, no dumping `word/document.xml`. See the
   system prompt - that path produced a 0-paragraph document.
