@@ -99,6 +99,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/runs/:id/actions/open-url",
             post(runs::open_url_action),
         )
+        .route(
+            "/api/runs/:id/actions/openui",
+            post(runs::open_ui_action),
+        )
         // Documents
         .route("/api/documents", post(documents::upload_document))
         .route("/api/documents/:id", get(documents::get_document))
