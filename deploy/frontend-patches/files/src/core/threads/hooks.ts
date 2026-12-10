@@ -2868,7 +2868,9 @@ export function useThreadStream({
             // Upstream ships recursion_limit:1000 here; the gateway clamps it
             // against AppConfig.max_recursion_limit, but leaving it means every
             // run carries a budget the client chose. The server owns the budget
-            // (deer-flow-config.yaml: recursion_limit 2000 / max 4000), so the
+            // (deer-flow-config.yaml: recursion_limit 2000 / max 3000, set
+            // 2026-12-10 after measuring that the key counts GRAPH SUPER-STEPS -
+            // ~16 per agent turn - so the old 1000 was only ~63 turns), so the
             // key is omitted and the server default applies.
             context: buildRunContext({
               settings: context,

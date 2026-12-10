@@ -252,12 +252,23 @@ loop_detection:
 # single Ollama runner slot.
 # Pacgate 2026-11-24: match the client bundle. recursion_limit is the server
 # default applied when a run carries no client value; max_recursion_limit is the
-# hard clamp on any client-supplied value. See the client bundle for the measured
-# rationale (1000 default / 2000 ceiling, set 2026-12-10: the 400/800 cap was cutting
-# productive runs short mid-build; cost is bounded by token_budget and the tool
-# frequency guards, not by this ceiling).
-recursion_limit: 1000
-max_recursion_limit: 2000
+# hard clamp on any client-supplied value.
+# RE-MEASURED 2026-12-10 PM: 2000 default / 3000 ceiling. This key counts GRAPH
+# SUPER-STEPS, not tool calls - the shipped middleware stack burns ~16 per turn
+# (thread 46be0b39: 324 turns -> 5165 node traversals), so the old 1000 was only ~63
+# agent turns and five runs died mid-build at it. See the client bundle config.
+recursion_limit: 2000
+max_recursion_limit: 3000
+# Per-run cost ceiling for the lead agent. Must be TOP-LEVEL: the agent reads
+# `resolved_app_config.token_budget` (deer-flow-agent.py:811) and
+# TokenBudgetConfig.enabled defaults to False, so without this key the run that
+# builds the document has no spend cap. 2M is ~64 expensive turns; the
+# middleware's 200k default is only ~6 at the ~31k/turn measured here.
+token_budget:
+  enabled: true
+  max_tokens: 2000000
+  warn_threshold: 0.8
+  hard_stop_threshold: 1.0
 memory:
   mode: middleware
   manager_class: deermem

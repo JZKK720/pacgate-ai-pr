@@ -69,8 +69,8 @@ $bakedCfg  = 'deploy/deer-flow-pacgate/config.yaml'
 $prod      = 'deploy/client-bundle/compose.prod.yaml'
 $bundle    = 'deploy/client-bundle/compose.bundle.yaml'
 $dockerfile = 'deploy/deer-flow-pacgate/Dockerfile'
-$expectedDefault  = 1000
-$expectedCeiling  = 2000
+$expectedDefault  = 2000
+$expectedCeiling  = 3000
 
 Write-Host '=== recursion budget: v2.2.0 clamp semantics ===' -ForegroundColor Cyan
 Write-Output ''
@@ -93,6 +93,28 @@ Assert-That ($k.Default -eq $expectedDefault) "baked recursion_limit is $expecte
 Assert-That ($k.Ceiling -eq $expectedCeiling) "baked max_recursion_limit is $expectedCeiling (got $($k.Ceiling))"
 Assert-That ($b.Default -eq $k.Default -and $b.Ceiling -eq $k.Ceiling) 'bundle and baked configs agree (no drift between dev and shipped image)'
 Assert-That ($b.Ceiling -ge $b.Default) 'the ceiling is not below the default (that would silently shrink the budget)'
+
+# ── 1b. the LEAD agent has a token budget ─────────────────────────────────
+# Guards the 2026-12-10 defect: `token_budget` lived only under `subagents:`, and
+# TokenBudgetConfig.enabled defaults to False, so the run that builds the
+# document had no cost ceiling while child runs had a 200k one. Measured cost of
+# that gap: 32.4M tokens on a single thread across five killed runs.
+Write-Host '1b. the lead agent has a live per-run token budget' -ForegroundColor White
+function Get-LeadBudget($path) {
+    $t = if (Test-Path $path) { Get-Content -LiteralPath $path -Raw } else { '' }
+    # Top-level key only: no leading whitespace.
+    $block = if ($t -match '(?ms)^token_budget:\s*\n((?:[ \t]+.*\n)+)') { $Matches[1] } else { '' }
+    $enabled = $block -match '(?m)^\s*enabled:\s*true\b'
+    $max = if ($block -match '(?m)^\s*max_tokens:\s*(\d+)') { [int]$Matches[1] } else { 0 }
+    return @{ Enabled = $enabled; MaxTokens = $max }
+}
+foreach ($cfg in @($bundleCfg, $bakedCfg)) {
+    $lb = Get-LeadBudget $cfg
+    Assert-That $lb.Enabled "$cfg sets a top-level token_budget.enabled: true (lead agent is capped)"
+    # 200k (the middleware default) is only ~6 turns at the ~31k/turn measured on
+    # this box, so it would abort document builds instead of bounding cost.
+    Assert-That ($lb.MaxTokens -ge 1000000) "$cfg lead-agent token_budget.max_tokens is at least 1,000,000 (got $($lb.MaxTokens))"
+}
 Write-Output ''
 
 # ── 2. the deleted patch is really gone ───────────────────────────────────
@@ -167,7 +189,7 @@ for label, payload in [
         $text = ($out | Out-String)
         $ceiling = $expectedCeiling
         $defaultV = $expectedDefault
-        # The chat UI sends 1000. 1000 is BELOW the 2000 ceiling, so the correct
+        # The chat UI sends 1000. 1000 is BELOW the 3000 ceiling, so the correct
         # result is 1000 unchanged - asserting a clamp here would only re-test the
         # over-ceiling case that follows. What this pins is that the UI value is
         # neither raised nor silently replaced by the default.

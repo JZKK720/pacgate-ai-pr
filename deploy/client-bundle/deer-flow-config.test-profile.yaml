@@ -835,12 +835,14 @@ uploads:
 # key at all (deploy/frontend-patches/.../hooks.ts, 2026-11-07), so every run takes
 # this default.
 #
-# Same rationale as the client bundle: 1000 default / 2000 ceiling, set 2026-12-10
-# after the 400/800 cap was measured cutting productive runs short (run 0ae978cb hit
-# 400 in ~13 min mid-build). 1000 clears the deepest retained success (937).
-# Cost is bounded by token_budget/tool_freq/summarization, not by this ceiling.
-recursion_limit: 1000
-max_recursion_limit: 2000
+# 2000 default / 3000 ceiling (2026-12-10 PM, re-derived from the checkpoint DB).
+#
+# This key counts GRAPH SUPER-STEPS, not tool calls. Measured on thread 46be0b39:
+# 324 model turns traversed 5165 graph nodes = 15.94 super-steps per turn, so the old 1000
+# was ~63 agent turns. Five runs were killed mid-build before one got through.
+# Do NOT treat this as the cost bound - top-level token_budget below is.
+recursion_limit: 2000
+max_recursion_limit: 3000
 # Pacgate 2026-10-27: size the per-tool loop guard so it can tell productive work
 # from a loop.
 #
@@ -957,6 +959,16 @@ guardrails:
 # queue wait and runs-per-owner, but nothing bounded a single run.
 # 200k is the middleware default; warn at 80%, hard-stop at 100% by stripping
 # tool calls and forcing a final answer.
+# Per-run cost ceiling for the LEAD agent (see deer-flow-config.yaml for the
+# full rationale). Must exist at top level - `subagents.token_budget` below only
+# governs child runs, and `enabled` defaults to False, so without this key the
+# document-building run has no cost ceiling at all.
+token_budget:
+  enabled: true
+  max_tokens: 2000000
+  warn_threshold: 0.8
+  hard_stop_threshold: 1.0
+
 subagents:
   token_budget:
     enabled: true

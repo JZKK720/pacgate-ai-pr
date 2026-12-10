@@ -839,11 +839,22 @@ uploads:
 # tokens, tool_freq_hard_limit caps repeated tool calls, and summarization bounds
 # history. A recursion ceiling on top of those is a backstop, not the budget.
 #
-# 1000 default / 2000 ceiling: the deepest RETAINED success measured on this box
-# was 937 super-steps, so a default below that cuts successful runs. The ceiling
-# still terminates a genuinely wedged run far sooner than the old 4000.
-recursion_limit: 1000
-max_recursion_limit: 2000
+# 2000 default / 3000 ceiling (2026-12-10 PM, re-derived from the checkpoint DB).
+#
+# THIS KEY COUNTS GRAPH SUPER-STEPS, NOT TOOL CALLS OR LLM TURNS. The shipped
+# middleware stack burns many super-steps per turn, so the old 1000 was ~63
+# agent turns, not 1000 of anything a user can see. Measured on thread 46be0b39:
+# 324 model turns traversed 5165 graph nodes = 15.94 super-steps per turn. That is
+# why a run showing 59 UI steps died: 59 x 15.94 = 940. The number on the screen
+# and the number in this key were never the same unit.
+#
+# Five runs (12:53, 13:08, 13:40, 14:08) were killed mid-build at 63 turns each
+# before one got through at the old value. 2000 = ~117 turns.
+#
+# Do NOT treat this as the cost bound - token_budget below is, and it now
+# actually applies to the lead agent (it did not before; see that block).
+recursion_limit: 2000
+max_recursion_limit: 3000
 
 # Pacgate 2026-10-27: size the per-tool loop guard so it can tell productive work
 # from a loop.
@@ -961,6 +972,27 @@ guardrails:
 # queue wait and runs-per-owner, but nothing bounded a single run.
 # 200k is the middleware default; warn at 80%, hard-stop at 100% by stripping
 # tool calls and forcing a final answer.
+# Per-run cost ceiling.
+#
+# THE BUG THIS FIXES (found 2026-12-10 23:00): `token_budget` appeared here ONLY
+# under `subagents:`. The lead agent attaches its middleware from the TOP-LEVEL
+# key (patches/deer-flow-agent.py:811 reads `resolved_app_config.token_budget`),
+# and `TokenBudgetConfig.enabled` defaults to False. So subagents had a 200k
+# ceiling and the lead agent - the one that builds the document - had none.
+#
+# Measured consequence: thread 46be0b39 spent 32.4M tokens across five killed
+# runs plus a 59-step death with nothing stopping it.
+#
+# 2,000,000 rather than the middleware's 200k default, because 200k is unsafe
+# here for the opposite reason: one turn costs ~31k in these runs (measured:
+# 295 logged turns, 9.28M total, mean 31,451), so 200k is ~6 turns and would
+# abort nearly every document build.
+token_budget:
+  enabled: true
+  max_tokens: 2000000
+  warn_threshold: 0.8
+  hard_stop_threshold: 1.0
+
 subagents:
   token_budget:
     enabled: true

@@ -21,6 +21,7 @@ import gc
 import inspect
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
@@ -31,6 +32,7 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Final, Literal, cast
 
 # Pacgate 2026-11-06: no-progress watchdog for the astream consumer. When the
@@ -389,6 +391,31 @@ async def _persist_delivery_receipt(
 
 
 _DELIVERY_INCOMPLETE_ERROR = "Artifact delivery incomplete: no produced output artifact was presented"
+
+# A finished file that was never copied to ``outputs/`` is the single most
+# expensive failure on this stack, and it is not an inference problem - it is a
+# last-mile copy the agent simply ran out of budget to perform.
+#
+# Measured 2026-12-10 (thread 46be0b39): the rendered PDF landed in workspace at
+# 22:55:42 and the DOCX at 22:56:22. The thread already held a complete, valid
+# PDF from 22:08. The run then spent every remaining super-step on inspection
+# scripts (inspect_sect.py, qa_layout.py, qa_images.py, inspect_docx2/3.py,
+# inspect_order.py) and died at the recursion ceiling at 23:09 WITHOUT ever
+# copying to outputs/. The user saw "no output" while a finished deliverable sat
+# one ``cp`` away for 14 minutes.
+#
+# A prompt rule cannot fix this: the agent is out of budget by definition when
+# it fires. So the worker does the copy itself when it can prove the file is
+# complete. "Complete" deliberately means *stable*, not "looks good" - a partly
+# written file is exactly what this must not ship.
+_BACKSTOP_DELIVER_SUFFIXES: Final = frozenset({".docx", ".pdf", ".xlsx", ".pptx", ".md", ".html"})
+_BACKSTOP_DELIVER_MAX_FILES: Final = 8
+# A file written this recently may still be growing; never ship it.
+_BACKSTOP_DELIVER_MIN_AGE_SECONDS: Final = 30
+_BACKSTOP_DELIVER_RECHECK_SECONDS: Final = 2.0
+# Below this, treat the file as a probe/scratch artifact rather than a document.
+_BACKSTOP_DELIVER_MIN_BYTES: Final = 2048
+_BACKSTOP_DELIVER_SOURCE_STEMS: Final = frozenset({"report", "proof", "deliverable", "output"})
 _DELIVERY_RECEIPT_FAILED_ERROR = "Artifact delivery verification failed: terminal delivery receipt could not be persisted"
 _RECURSION_CAPPED_STOP_REASON = "recursion_capped"
 _RECURSION_CAPPED_LISTED_OUTPUTS = 5
@@ -404,7 +431,16 @@ def _recursion_capped_message(recursion_limit: object, delivery_content: dict[st
     message = f"The run stopped at its step limit{limit} before finishing."
     content = delivery_content or {}
     presented = set(content.get("matched_paths") or [])
-    unpresented = [path for path in content.get("produced_paths") or [] if path not in presented]
+    delivered = list(content.get("backstop_delivered") or [])
+    # A file the backstop just shipped is delivered, not "created but not
+    # presented" - listing it in both places contradicts itself.
+    rescued = {path for path in delivered}
+    unpresented = [path for path in content.get("produced_paths") or [] if path not in presented and path not in rescued]
+    if delivered:
+        # The run died, but a complete file was rescued from the workspace, so
+        # the honest message names it instead of implying nothing was produced.
+        listed = ", ".join(delivered[:_RECURSION_CAPPED_LISTED_OUTPUTS])
+        message += f" A finished file was delivered automatically: {listed}."
     if unpresented:
         listed = ", ".join(unpresented[:_RECURSION_CAPPED_LISTED_OUTPUTS])
         more = len(unpresented) - _RECURSION_CAPPED_LISTED_OUTPUTS
@@ -455,6 +491,119 @@ def _delivery_error(content: dict[str, Any]) -> str | None:
     if not content.get("produced_paths") or content.get("satisfied") is True:
         return None
     return _DELIVERY_INCOMPLETE_ERROR
+
+
+def _backstop_candidate_files(workspace: Path) -> list[Path]:
+    """Return completed-looking regular files directly in *workspace*.
+
+    Deliberately shallow - one directory, not a walk. A deliverable is built at
+    the top of the workspace by the recipe; anything nested is scratch.
+    """
+    found: list[Path] = []
+    try:
+        entries = list(os.scandir(workspace))
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if os.path.splitext(entry.name)[1].lower() not in _BACKSTOP_DELIVER_SUFFIXES:
+            continue
+        try:
+            if entry.stat(follow_symlinks=False).st_size < _BACKSTOP_DELIVER_MIN_BYTES:
+                continue
+        except OSError:
+            continue
+        found.append(Path(entry.path))
+    return found
+
+
+def _is_stable(path: Path) -> bool:
+    """Return whether *path* has stopped changing and is old enough to ship."""
+    try:
+        before = path.stat()
+    except OSError:
+        return False
+    if time.time() - (before.st_mtime_ns / 1_000_000_000) < _BACKSTOP_DELIVER_MIN_AGE_SECONDS:
+        return False
+    time.sleep(_BACKSTOP_DELIVER_RECHECK_SECONDS)
+    try:
+        after = path.stat()
+    except OSError:
+        return False
+    return after.st_size == before.st_size and after.st_mtime_ns == before.st_mtime_ns
+
+
+def _backstop_deliver_files(thread_id: str, *, user_id: str | None) -> list[str]:
+    """Copy completed-but-undelivered workspace files into ``outputs/``.
+
+    Returns the output-root-relative paths it actually delivered. Best effort:
+    an exception here must never turn a finished run into a crash, so every
+    failure is logged and yields an empty list.
+    """
+    from deerflow.config.paths import get_paths
+
+    try:
+        paths = get_paths()
+        workspace = paths.sandbox_work_dir(thread_id, user_id=user_id)
+        outputs = paths.sandbox_outputs_dir(thread_id, user_id=user_id)
+    except Exception:  # noqa: BLE001 - a failed derivation must not break the run
+        logger.warning("Delivery backstop skipped for thread %s: could not derive dirs", thread_id, exc_info=True)
+        return []
+
+    if not workspace.is_dir():
+        return []
+
+    stable: list[Path] = []
+    for path in _backstop_candidate_files(workspace):
+        if len(stable) >= _BACKSTOP_DELIVER_MAX_FILES:
+            break
+        if _is_stable(path):
+            stable.append(path)
+
+    if not stable:
+        return []
+
+    # Prefer a named deliverable over a generically named intermediate.
+    # `report.pdf` / `proof.pdf` are renders of the document, not the document;
+    # shipping them next to (or instead of) the real file hands the user the
+    # wrong thing. Only when EVERY candidate is generic do we ship them, because
+    # a generically-named PDF is still better than nothing.
+    generic = {path for path in stable if path.stem.lower() in _BACKSTOP_DELIVER_SOURCE_STEMS}
+    if generic and len(generic) < len(stable):
+        stable = [path for path in stable if path not in generic]
+
+    delivered: list[str] = []
+    try:
+        outputs.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        logger.warning("Delivery backstop could not create outputs dir for thread %s", thread_id, exc_info=True)
+        return []
+
+    for path in stable:
+        target = outputs / path.name
+        try:
+            if target.exists() and target.stat().st_size == path.stat().st_size and target.stat().st_mtime_ns >= path.stat().st_mtime_ns:
+                delivered.append(path.name)
+                continue
+            staged = outputs / f".{path.name}.backstop.tmp"
+            shutil.copyfile(path, staged)
+            os.replace(staged, target)
+        except OSError:
+            logger.warning("Delivery backstop could not copy %s for thread %s", path.name, thread_id, exc_info=True)
+            continue
+        delivered.append(path.name)
+
+    if delivered:
+        logger.warning(
+            "Delivery backstop: run produced no presented artifact, copied %s to outputs for thread %s",
+            ", ".join(delivered),
+            thread_id,
+        )
+    return delivered
 
 
 def _workspace_excluded_dir_names(app_config: AppConfig | None) -> frozenset[str]:
@@ -2054,6 +2203,21 @@ async def run_agent(
                 produced_output_paths,
                 pre_run_snapshot=pre_run_workspace_snapshot,
             )
+            if delivery_content.get("satisfied") is not True:
+                # The run is out of budget, so no prompt rule can help now. If a
+                # complete file is sitting in the workspace, ship it rather than
+                # reporting a step-limit failure next to a finished deliverable.
+                backstop_delivered = await asyncio.to_thread(
+                    _backstop_deliver_files,
+                    thread_id,
+                    user_id=workspace_changes_user_id,
+                )
+                if backstop_delivered:
+                    delivery_content = {
+                        **delivery_content,
+                        "backstop_delivered": backstop_delivered,
+                        "satisfied": True,
+                    }
             error_msg = _recursion_capped_message(config.get("recursion_limit"), delivery_content)
             if not record.abort_event.is_set():
                 await _prepare_goal_continuation_input(

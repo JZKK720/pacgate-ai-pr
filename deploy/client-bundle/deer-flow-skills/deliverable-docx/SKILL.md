@@ -461,8 +461,12 @@ Non-negotiable rules for an HTML deliverable:
   PyMuPDF in `/app/backend/.venv`).
 - No hand-assembled OOXML, no `lxml`, no dumping `word/document.xml`. See the
   system prompt - that path produced a 0-paragraph document.
-- Total budget for a branded DOCX with figures and a TOC: ~15 tool calls. If
-  you are past 30 and have no file, stop and say what is blocking you.
+- Total budget for a branded DOCX with figures and a TOC: aim for ~15-25 tool
+  calls for the build itself. If you are past 40 and have no valid file, stop and
+  say what is blocking you. (Earlier versions said "~15 tool calls" for the whole
+  job - that is wrong, and it made runs thrash trying to hit an impossible number.
+  A real document build is a few dozen calls; the danger is not the count, it is
+  spending them on measurement instead of assembly.)
 - **Never write your own inspection tooling.** Do not create `audit.py`,
   `printaudit*.py`, `aspect*.py`, `imgsz*.py` or any script that parses the
   OOXML to answer a question `officecli` already answers. `officecli query`,
@@ -470,6 +474,17 @@ Non-negotiable rules for an HTML deliverable:
   Measured 2026-12-09/10: twelve hand-written audit scripts across two runs is
   exactly what consumed the step budget. If a question cannot be answered with
   an `officecli` subcommand, say so and move on.
+- **Deliver the file you already have before you audit it again.** Measured
+  2026-12-10 (thread 46be0b39): the PDF was complete in the workspace at 22:55
+  and the DOCX at 22:56, and the run then spent every remaining step on
+  `inspect_sect.py`, `qa_layout.py`, `qa_images.py`, `inspect_docx2.py`,
+  `inspect_docx3.py`, `inspect_order.py` and died without delivering. A finished
+  file in `workspace/` is worth nothing to the user. If you have a valid file and
+  any doubt about the remaining budget, `cp` it to `outputs/` and call
+  `present_files` FIRST, then keep polishing - re-delivering later costs one
+  `cp`. The worker now ships a stable file automatically when a run dies, but do
+  not rely on it: it only fires on a crashed run, and it will not pick your
+  preferred file for you.
 - A verified deliverable already sitting in `outputs/` is a finished job.
   Re-opening it to "improve" formatting after the user has it is the same loop
   in different clothes. Answer the follow-up with `issues`, then stop.
