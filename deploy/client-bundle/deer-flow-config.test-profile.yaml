@@ -836,12 +836,13 @@ uploads:
 # this default.
 #
 # 937 of 1000 super-steps was the deepest RETAINED success on this box and 138-call
-# successes extrapolate past 1000, so the budget has to clear that with room: 2000.
-# The old floor enforced exactly this number; upstream has no floor, so the default
-# IS the floor - it must not be lowered without re-measuring, and doing so would
-# silently re-impose the 1000-ish wall that killed every client-budgeted run.
-recursion_limit: 2000
-max_recursion_limit: 4000
+# successes extrapolate past 1000, so the old 2000 default was chosen to clear both.
+# Re-measured 2026-12-09 on thread 2fd5e02f: three runs burned 1,786 super-steps and
+# hit the 2000 ceiling twice, producing 0 and 1,184 characters of assistant text.
+# The 800 ceiling is a deliberate trade: it stops wedged runs, and it will also
+# stop a productive run that would have exceeded 800 steps. Revisit with a measured run.
+recursion_limit: 400
+max_recursion_limit: 800
 
 # Pacgate 2026-10-27: size the per-tool loop guard so it can tell productive work
 # from a loop.

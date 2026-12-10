@@ -244,7 +244,7 @@ services:
       # 2026-11-24 (2.2.0): mount dropped - loop_detection_middleware.py was rewritten upstream in v2.2.0 (per-run keyed counters).
       - ./patches/deer-flow-sandbox-audit.py:/app/backend/packages/harness/deerflow/agents/middlewares/sandbox_audit_middleware.py:ro
       # 2026-11-24 (2.2.0): recursion clamp is now upstream's. recursion_limit /
-      # max_recursion_limit live in the shipped config (2000 ceiling); the gateway
+      # max_recursion_limit live in the shipped config (800 ceiling); the gateway
       # clamps client values at the call site. See compose.prod.yaml for the measurements.
       # Pacgate 2026-10-07: mirror max_tokens into extra_body for Ollama targets
       # (langchain-openai renames it to max_completion_tokens, which Ollama's
