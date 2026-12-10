@@ -822,16 +822,28 @@ uploads:
 # key at all (deploy/frontend-patches/.../hooks.ts, 2026-11-07), so every run takes
 # this default.
 #
-# 937 of 1000 super-steps was the deepest RETAINED success on this box and 138-call
-# successes extrapolate past 1000, so the old 2000 default was chosen to clear both.
-# Re-measured 2026-12-09 on thread 2fd5e02f: three runs burned 1,786 super-steps and
-# hit the 2000 ceiling twice, producing 0 and 1,184 characters of assistant text. A
-# ceiling that high does not rescue a non-converging run; it lets a wedged one keep
-# spending context and tool budget. The 800 ceiling is a deliberate trade, stated plainly: it stops wedged runs, and it will
-# also stop a productive run that would have exceeded 800 steps. Revisit upward only against
-# a measured productive run, recorded here with its run id.
-recursion_limit: 400
-max_recursion_limit: 800
+# MEASURED 2026-12-10. The previous 400/800 was WRONG.
+#
+# The 400 default was set on 2026-12-09 from three runs that produced almost no
+# assistant text, on the theory that the ceiling was too high. That diagnosis was
+# wrong. Those runs were not idle: they were looping on a question this stack
+# cannot answer by rendering (see the print-layout note in deliverable-docx). A
+# 355 KB report already existed in the thread outputs/ the whole time. The
+# ceiling did not cause that loop and could not have prevented it.
+#
+# What 400 did do is cut short legitimate work: run 0ae978cb (2026-12-10) and the
+# run before it each hit 400 in ~13 minutes while actively building the document,
+# then died with it unfinished.
+#
+# The limits that actually bound cost are not here: token_budget caps total
+# tokens, tool_freq_hard_limit caps repeated tool calls, and summarization bounds
+# history. A recursion ceiling on top of those is a backstop, not the budget.
+#
+# 1000 default / 2000 ceiling: the deepest RETAINED success measured on this box
+# was 937 super-steps, so a default below that cuts successful runs. The ceiling
+# still terminates a genuinely wedged run far sooner than the old 4000.
+recursion_limit: 1000
+max_recursion_limit: 2000
 
 # Pacgate 2026-10-27: size the per-tool loop guard so it can tell productive work
 # from a loop.

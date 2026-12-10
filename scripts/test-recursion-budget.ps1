@@ -27,7 +27,7 @@
 #
 #   Static (always runs)
 #     1. the bundle and baked config set recursion_limit / max_recursion_limit to
-#        our chosen values (400 / 800) and the two agree.
+#        our chosen values (1000 / 2000) and the two agree.
 #     2. the compose lanes and Dockerfile no longer reference the deleted
 #        patches/deer-flow-run-recursion-cap.py, and the file is gone.
 #     3. the baked image's config.yaml carries the same two values.
@@ -69,8 +69,8 @@ $bakedCfg  = 'deploy/deer-flow-pacgate/config.yaml'
 $prod      = 'deploy/client-bundle/compose.prod.yaml'
 $bundle    = 'deploy/client-bundle/compose.bundle.yaml'
 $dockerfile = 'deploy/deer-flow-pacgate/Dockerfile'
-$expectedDefault  = 400
-$expectedCeiling  = 800
+$expectedDefault  = 1000
+$expectedCeiling  = 2000
 
 Write-Host '=== recursion budget: v2.2.0 clamp semantics ===' -ForegroundColor Cyan
 Write-Output ''

@@ -111,6 +111,36 @@ Do these five steps in order. Do not interleave inspection with creation.
    until opened in Word. That is expected, not a defect - say so when you
    deliver. Do not try to pre-render it.
 
+
+## Asking "how does it look when printed?" - read this first
+
+**There is no renderer on this stack.** Verified 2026-12-10: no `soffice`, no
+`libreoffice`, no `unoconv`, no officecli PDF exporter plugin, no headless
+browser. `officecli view <file> pdf` fails with "No exporter plugin found";
+`screenshot` fails with "No headless browser available".
+
+So when the user asks whether pictures, tables, fonts or pagination will look
+right **in print**, you cannot answer by producing a PDF or an image. Do not try.
+Do not write a Python script that attempts to rasterise it either. That loop has
+already burned multiple 400-step runs.
+
+**The one command that answers the question is `issues`:**
+
+```bash
+officecli view <file> issues              # all findings
+officecli view <file> issues --type format   # layout/typography only
+officecli view <file> issues --json          # structured, for a summary
+```
+
+It reports exactly the print-relevant defect classes - picture aspect ratio,
+pictures clipped by line spacing, missing first-line indent, mixed CJK/Latin
+punctuation, empty paragraphs, TOC/field not evaluated. Measured on the
+2026-12-09 Legal-Journey report (355 KB): 91 findings in one call.
+
+Report those findings, fix what you can with a single `officecli batch`, re-run
+`issues` once, and stop. State plainly that pagination and font substitution can
+only be confirmed by opening the file in Word on the client machine.
+
 ## Verification (do this, nothing more)
 
 ```bash
@@ -137,6 +167,16 @@ Then `cp` the file to `/mnt/user-data/outputs/` and call `present_files`.
   system prompt - that path produced a 0-paragraph document.
 - Total budget for a branded DOCX with a diagram and a TOC: ~15 tool calls. If
   you are past 30 and have no file, stop and say what is blocking you.
+- **Never write your own inspection tooling.** Do not create `audit.py`,
+  `printaudit*.py`, `aspect*.py`, `imgsz*.py` or any script that parses the
+  OOXML to answer a question `officecli` already answers. `officecli query`,
+  `officecli view issues` and `officecli raw` ARE the inspection interface.
+  Measured 2026-12-09/10: twelve hand-written audit scripts across two runs is
+  exactly what consumed the step budget. If a question cannot be answered with
+  an `officecli` subcommand, say so and move on.
+- A verified deliverable already sitting in `outputs/` is a finished job.
+  Re-opening it to "improve" formatting after the user has it is the same loop
+  in different clothes. Answer the follow-up with `issues`, then stop.
 
 ## Known gotchas (measured on this stack, officecli 1.0.164)
 

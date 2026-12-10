@@ -254,9 +254,8 @@ loop_detection:
 # default applied when a run carries no client value; max_recursion_limit is the
 # hard clamp on any client-supplied value. See the client bundle for the measured
 # rationale (400 default / 800 ceiling, re-measured 2026-12-09 on thread 2fd5e02f).
-recursion_limit: 400
-max_recursion_limit: 800
-
+recursion_limit: 1000
+max_recursion_limit: 2000
 memory:
   mode: middleware
   manager_class: deermem

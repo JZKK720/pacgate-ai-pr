@@ -841,9 +841,8 @@ uploads:
 # hit the 2000 ceiling twice, producing 0 and 1,184 characters of assistant text.
 # The 800 ceiling is a deliberate trade: it stops wedged runs, and it will also
 # stop a productive run that would have exceeded 800 steps. Revisit with a measured run.
-recursion_limit: 400
-max_recursion_limit: 800
-
+recursion_limit: 1000
+max_recursion_limit: 2000
 # Pacgate 2026-10-27: size the per-tool loop guard so it can tell productive work
 # from a loop.
 #
