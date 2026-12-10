@@ -409,15 +409,26 @@ jobs:
         # never to "the required images never ran".
         timeout-minutes: 45
         run: |
+          # LAYA IS REQUIRED, so staging gets more than one chance. A 1.4 GB fetch
+          # from ModelScope was observed returning a short body on 2026-12-10
+          # (v0.3.21): the script per-file retry exhausted, the Dockerfile checksum
+          # gate correctly refused the truncated weights, and laya-serve silently did
+          # not publish. Retry the whole staging pass once - a fresh connection
+          # usually clears a mirror having a bad minute.
           ./scripts/stage-laya-models.ps1 -OutDir deploy/laya-serve/laya-weights
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "::warning::laya weight staging failed; laya-serve will be skipped this release"
+            Write-Host "::warning::laya staging failed on attempt 1; retrying once"
+            Start-Sleep -Seconds 30
+            Remove-Item -Recurse -Force deploy/laya-serve/laya-weights -ErrorAction SilentlyContinue
+            ./scripts/stage-laya-models.ps1 -OutDir deploy/laya-serve/laya-weights
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::laya staging failed after 2 attempts; laya-serve will not publish and the verify step fails the release"
           }
           $snap = "deploy/laya-serve/laya-weights/hub/models--convaiinnovations--laya/snapshots"
           if (-not (Test-Path "$snap/*/model.safetensors")) {
             Write-Host "::warning::staged weights are incomplete; the laya-serve build below will fail on COPY"
           }
-
       - name: Build & push laya-serve
         uses: docker/build-push-action@v6
         # LAYA IS A REQUIRED LEGAL-JOURNEY COMPONENT (corrected 2026-12-10).
