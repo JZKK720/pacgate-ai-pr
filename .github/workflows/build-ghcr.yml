@@ -8,7 +8,7 @@ name: Build & Push GHCR Images
 #   ghcr.io/jzkk720/pacgate-api:<tag>
 #   ghcr.io/jzkk720/pacgate-mcp:<tag>
 #   ghcr.io/jzkk720/ocr-service:<tag>
-#   ghcr.io/jzkk720/laya-serve:<tag>            (optional; behind the `laya` profile)
+#   ghcr.io/jzkk720/laya-serve:<tag>            (REQUIRED legal-journey decision engine)
 #   ghcr.io/jzkk720/deer-flow-pacgate:<tag>
 #   ghcr.io/jzkk720/deer-flow-frontend-pacgate:<tag>
 #
@@ -349,12 +349,12 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
 
-      # ── laya-serve (optional local decision engine) ──────────────────────
+      # ── laya-serve (REQUIRED local decision engine) ──────────────────────
       # Not a default service: it sits behind the `laya` compose profile and
       # costs a 1.2 GB checkpoint on the client. It is built and published on
       # every release anyway, because the only way a client can enable it is to
       # `docker compose pull` an image that already exists. An unpublished
-      # optional service is an optional service nobody can turn on.
+      # required service is a service nobody can get - so it is published every release.
       #
       # The weights ARE in the image from 0.2.13 (see deploy/laya-serve/Dockerfile):
       # the checkpoint is Apache-2.0, and baking removes a client-side staging step
@@ -366,9 +366,16 @@ jobs:
       #
       #   continue-on-error. This step pulls ~1.45 GB from ModelScope. A slow or
       #   unreachable mirror must not block the other five images in the release -
-      #   laya is the one optional service, and the BUILD below is the real gate.
-      #   If staging fails, the Dockerfile's COPY fails and this image alone is not
-      #   published. That is the correct blast radius.
+      #   continue-on-error. This step pulls ~1.45 GB from ModelScope. A slow or
+      #   unreachable mirror must not block the other six images in the release.
+      #
+      #   LAYA IS NOT OPTIONAL (corrected 2026-12-10). It is the local
+      #   clause/decision engine the legal journey depends on, shipped exactly as
+      #   OCR, officecli and OpenViking are. continue-on-error stays because one
+      #   mirror having a bad day must not block every other image - but a missing
+      #   laya-serve is a BROKEN RELEASE, not an acceptable omission. The verify
+      #   step below fails the run when it is absent, which is what makes this
+      #   visible instead of silently shipping a bundle without its decision engine.
       #
       #   Explicit failure message. Without it, a staging failure surfaces as an
       #   opaque "COPY failed: no source files were specified" minutes later, and
@@ -376,11 +383,11 @@ jobs:
       - name: Stage laya weights for baking
         shell: pwsh
         continue-on-error: true
-        # A CEILING ON THE OPTIONAL STEP, because it blocks the required ones.
+        # A CEILING ON THIS STEP, because a stall here blocks every later image.
         #
         # Every image is a sequential step in this one job, so anything that stalls
         # here stalls every build BELOW it - and this step is only here to bake
-        # weights for laya-serve, an OPTIONAL clause judgement service. Measured
+        # weights for laya-serve, the legal journey clause judgement engine. Measured
         # twice on 2026-11-09: the download is ~1.4 GB from ModelScope at ~0.59 MB/s,
         # it ran past 50 minutes, and while it ran, ocr-service, deer-flow-pacgate
         # and deer-flow-frontend-pacgate had not started at all.
@@ -413,21 +420,23 @@ jobs:
 
       - name: Build & push laya-serve
         uses: docker/build-push-action@v6
-        # LAYA IS OPT-IN, SO ITS BUILD MUST NOT DECIDE THE RELEASE.
+        # LAYA IS A REQUIRED LEGAL-JOURNEY COMPONENT (corrected 2026-12-10).
         #
-        # compose.prod.yaml puts laya behind `profiles: ["laya"]` and states that a
-        # machine without it is NOT broken - pacgate-mcp's clause tools report
-        # available=false and the rest of the stack is unaffected. preflight-install
-        # does not require its tag (measured: it lists exactly pacgate-api,
-        # pacgate-mcp, ocr-service, deer-flow-pacgate and deer-flow-frontend).
+        # It is the local clause/decision engine the legal journey depends on, shipped
+        # exactly as OCR, officecli and OpenViking are. The `profiles: ["laya"]` gate in
+        # compose exists only so `up -d` cannot start a half-staged container - it is not
+        # a statement that the service is optional.
         #
-        # Measured 2026-11-09 on run 42589302623: the staging step finished with
-        # INCOMPLETE weights, this build then failed on COPY, and because a failed
-        # step skips every later step in the job, ocr-service AND both deer-flow
-        # images were skipped - the optional service took down the required ones.
-        # That is strictly worse than not shipping laya at all.
+        # continue-on-error is KEPT, for a mechanical reason rather than a policy one:
+        # a failed step skips every later step in the job. Measured 2026-11-09 on run
+        # 42589302623, an incomplete weight staging made this build fail on COPY and took
+        # ocr-service AND both deer-flow images down with it - one bad mirror blocked
+        # three required images. The blast radius is contained here instead.
         #
-        # continue-on-error makes the optional image's failure non-fatal. The
+        # What catches the missing artifact is the MANIFEST VERIFY step, which now treats
+        # laya-serve as required and turns the run red. Do not restore the old "opt-in,
+        # warn only" behaviour: that silently shipped bundles without their decision
+        # engine (observed 2026-12-10, v0.3.21).
         # ::warning:: in the staging step (and the step's own log) still records
         # that laya was skipped, so the absence is visible rather than silent.
         continue-on-error: true
@@ -611,14 +620,18 @@ jobs:
 
           echo "Verifying ghcr.io/${PREFIX#ghcr.io/}/*:$TAG"
           for img in pacgate-api pacgate-mcp ocr-service laya-serve deer-flow-pacgate deer-flow-frontend-pacgate openviking-postgres qm-pacgate-sandbox-local; do
-            # laya-serve is OPT-IN (compose profile "laya") and its build step is
-            # continue-on-error, so its absence is a legitimate outcome that must not
-            # fail the run. Measured 2026-11-09 on run 42593956222: all five required
-            # images published, the opt-in one did not, and this loop turned a
-            # successful release into `failure` - which trains everyone to ignore a
-            # red build on a good release. It is still checked WHEN PRESENT: an
-            # absent optional image is fine, a present-but-private one is not.
-            case "$img" in laya-serve) is_required=0 ;; *) is_required=1 ;; esac
+            # EVERY image in this list is REQUIRED for the legal journey, laya-serve
+            # included: it is the local clause/decision engine, shipped exactly as OCR,
+            # officecli and OpenViking are. Its BUILD step keeps continue-on-error so a bad
+            # ModelScope mirror cannot block the other images, but its PRESENCE is checked
+            # here - a release that failed to bake the weights (truncated download,
+            # observed 2026-12-10) turns this run RED instead of quietly shipping a bundle
+            # without its decision engine.
+            #
+            # Historical note: an earlier version treated laya as opt-in and a good release
+            # went red when it was absent. The fix for that is to make the build reliable,
+            # not to stop checking the artifact the client needs.
+            case "$img" in *) is_required=1 ;; esac
             ok=0
             for attempt in 1 2 3 4 5; do
               tok=$(curl -s "https://ghcr.io/token?scope=repository:${PREFIX#ghcr.io/}/${img}:pull" | jq -r .token)
@@ -628,8 +641,8 @@ jobs:
                 "https://ghcr.io/v2/${PREFIX#ghcr.io/}/${img}/manifests/${TAG}")
               echo "attempt $attempt: ${PREFIX#ghcr.io/}/${img}:${TAG} => HTTP $code"
               if [ "$code" = "200" ]; then ok=1; break; fi
-              # A 404 on the OPTIONAL image is terminal - it was never pushed, so
-              # five retries only delay the release for no new information.
+              # A 404 means it was never pushed, so five retries only delay the
+              # release for no new information.
               if [ "$is_required" = "0" ] && [ "$code" = "404" ]; then break; fi
               sleep 10
             done
@@ -638,7 +651,11 @@ jobs:
               # between this workflow and the compose pins, or the tag never
               # reached the registry). 401 = the package is still private.
               if [ "$is_required" = "0" ] && [ "$code" = "404" ]; then
-                echo "::warning::${img}:${TAG} was not published (opt-in image; its build is continue-on-error) - not a release failure."
+              echo "::error::${img}:${TAG} was not published - this image is REQUIRED for the legal journey."
+              echo "If it is laya-serve: the weight staging or build failed (a truncated"
+              echo "ModelScope download was observed on 2026-12-10). Re-run the release."
+              failed=1
+              continue
                 continue
               fi
               echo "::error::${img}:${TAG} is not anonymously pullable (last HTTP $code)."

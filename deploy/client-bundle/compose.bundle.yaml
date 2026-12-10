@@ -457,9 +457,17 @@ services:
       # chat agent can address the deployment's scoped matter without knowing
       # the UUID (mirrors the deer-flow service's PACGATE_MATTER_ID above).
       PACGATE_MATTER_ID: ${PACGATE_MATTER_ID}
-      # Optional local decision engine (see the `laya` service below). Absent is
-      # a supported state: the clause tools then report available=false instead
-      # of failing, so a machine without the 1.2 GB checkpoint still works.
+      # LAYA IS A REQUIRED LEGAL-JOURNEY COMPONENT, not an optional extra.
+      # Corrected 2026-12-10: it is the local clause/decision engine (System 1) the
+      # clause tools call, and it ships with the bundle exactly as OCR, officecli and
+      # OpenViking do. The ~1.4 GB checkpoint is baked into the laya-serve image, so
+      # a client never downloads it.
+      #
+      # The `laya` compose profile exists so a machine mid-upgrade cannot start a
+      # half-staged container; the installer enables it. If laya is genuinely absent
+      # the clause tools answer available=false instead of erroring - that is graceful
+      # degradation, NOT a supported production state. A missing laya is a BROKEN
+      # INSTALL, not a configuration choice.
       PACGATE_LAYA_URL: ${PACGATE_LAYA_URL:-http://laya:8000/v1/systemone}
       # Firecrawl key for pacgate_web_search / pacgate_web_scrape. Same
       # per-machine value the pacgate-search connector reads from env_file, so
