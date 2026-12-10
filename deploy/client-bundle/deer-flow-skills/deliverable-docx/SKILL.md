@@ -56,21 +56,30 @@ Do these five steps in order. Do not interleave inspection with creation.
    officecli create /mnt/user-data/workspace/<name>.docx
    ```
 
-   Then one `officecli batch` with an array, in this fixed order - `section`
-   FIRST, then `markdown` (the markdown command is add-only and expands to
-   native elements):
+   `create` already emits `/section[1]`. **`set` that section's geometry -
+   never `add` a second one.** Measured 2026-12-10 on 1.0.164: `add` section on a
+   fresh file yields `section: 2 of N`, and that extra body-level section renders
+   as a `nextPage` break, so **page 1 comes out blank** and all content starts on
+   page 2. That is the same blank-page-1 defect documented below, arriving from
+   the recipe itself rather than from a stray paragraph.
+
+   So the first batch is `set /section[1]`, then `markdown`:
 
    ```json
-   [{"command":"add","parent":"/","type":"section","props":{"pageWidth":"21cm","pageHeight":"29.7cm","marginTop":"2.2cm","marginBottom":"2.2cm","marginLeft":"2.2cm","marginRight":"2.2cm"}},
+   [{"command":"set","path":"/section[1]","props":{"pageWidth":"21cm","pageHeight":"29.7cm","marginTop":"2.2cm","marginBottom":"2.2cm","marginLeft":"2.2cm","marginRight":"2.2cm"}},
     {"command":"add","parent":"/","type":"markdown","props":{"src":"/mnt/user-data/workspace/<name>.md"}}]
    ```
 
    Call it: `officecli batch /mnt/user-data/workspace/<name>.docx --input /mnt/user-data/workspace/build-1.json`
 
-   Measured on officecli 1.0.164: section-then-markdown succeeds and yields the
-   section plus the expanded body paragraphs. Keep this order exactly - the
-   page geometry is settled before content is laid out. A4 here; use
-   `pageWidth="21.6cm" pageHeight="27.9cm"` for US Letter.
+   Measured: `set`-then-markdown succeeds and leaves exactly `section: 1`. Check
+   it with `officecli query <file> section --compact` - a count of 2 means you
+   added a section and page 1 is blank.
+
+   Measured on officecli 1.0.164: `set`-then-markdown succeeds and yields the
+   configured section plus the expanded body paragraphs. Keep this order
+   exactly - the page geometry is settled before content is laid out. A4 here;
+   use `pageWidth="21.6cm" pageHeight="27.9cm"` for US Letter.
 
 3. **Style it in a SECOND batch** (after the markdown import, because the import
    is what creates `/styles/Heading1`). This is the one thing that cannot be in
@@ -136,6 +145,25 @@ Do these five steps in order. Do not interleave inspection with creation.
    Verified 2026-12-10: this produces `<wp:inline>`, a real `media/image.png`,
    1 image on the rendered page, and it pushes the following text down instead
    of over it. Follow it with a centred italic `paragraph` for the caption.
+
+   **Better: target the heading you want the figure to precede.** Appending an
+   empty paragraph puts the figure after all the body text, so a "Figure 1"
+   caption ends up below the conclusion. Instead resolve the heading's own
+   `paraId` and attach there - the picture is placed in that paragraph's run
+   list and the figure lands in the right place with no empty-paragraph spacer:
+
+   ```bash
+   F=/mnt/user-data/workspace/<name>.docx
+   P=$(officecli query "$F" paragraph --compact | grep '^/body/' | grep '三、结论' | cut -f1)
+   ```
+
+   ```json
+   [{"command":"add","parent":"PARA","type":"picture","props":{"src":".../fig1.png","width":"15cm","alt":"图 1 ..."}},
+    {"command":"add","parent":"/","type":"paragraph","props":{"text":"图 1　标题","size":9,"italic":true,"align":"center","spaceAfter":10}}]
+   ```
+
+   Verified end-to-end 2026-12-10: rendered 1 page, 1 image, 260 chars, zero
+   overlap, caption attached to the figure, `section: 1`, no blank page.
 
    **Where the PNG comes from.** Do not write a drawing library. Use PIL, which
    is already in the venv, only when the figure genuinely is not a graph. A
@@ -311,13 +339,24 @@ for i in range(d.page_count):
 
 ### Known layout defect to check for: a blank page 1
 
-If the document opens with an empty paragraph that carries a `<w:sectPr>` with
-`<w:type w:val="nextPage"/>`, that empty section consumes page 1 and the cover
-starts on page 2. Confirmed 2026-12-10 in BOTH weasyprint and LibreOffice, so it
-is a real defect that Word shows too - not a renderer artifact.
+Two different causes, same symptom. Check `officecli query <file> section
+--compact` FIRST - it is one call and it names the cause.
+
+**(a) You have two sections. This is the common one, and Step 2 causes it.**
+`officecli create` already emits `/section[1]`; adding another with `add
+section` leaves `section: 2`, and that extra body-level section is itself a
+`nextPage` break, so page 1 is blank and everything starts on page 2. Measured
+2026-12-10 on a fresh file: `create` -> `section: 1 of 0`; then `add section` ->
+`section: 2 of 1`. Use `set /section[1]` instead (Step 2). Fix on an existing
+file by removing the extra section, not by editing XML.
+
+**(b) A leading empty paragraph carrying `<w:sectPr><w:type w:val="nextPage"/>`.**
+That empty section consumes page 1 the same way. Confirmed 2026-12-10 in BOTH
+weasyprint and LibreOffice, so it is a real defect Word shows too - not a
+renderer artifact.
 
 Check it as step 2 of the look-at-the-pages pass above (a blank first page is
-visible at a glance). To fix, remove the offending paragraph with officecli -
+visible at a glance). To fix (b), remove the offending paragraph with officecli -
 never by editing XML:
 
 ```bash
@@ -335,6 +374,7 @@ Measured: removing only that leading empty paragraph turned a 13-page render int
 
 ```bash
 officecli validate <file>          # must say "Validation passed"
+officecli query <file> section --compact    # MUST be exactly 1 section
 officecli query <file> paragraph --compact | head -20
 officecli query <file> picture --compact    # MUST list every figure
 officecli query <file> header --compact
@@ -344,6 +384,9 @@ officecli query <file> footer --compact
 `query` must show your actual body text, not `(empty)`. If the body is empty,
 the markdown import failed - read its stderr, fix the markdown, rebuild. Do not
 start "inspecting" with `view`, `get`, or raw XML.
+
+`section` must report one section. Two means page 1 is blank - see the
+blank-page-1 note above.
 
 Then run the delivery block above (copy + hash check + `present_files`).
 
