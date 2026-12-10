@@ -21,6 +21,7 @@ import gc
 import inspect
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -415,7 +416,19 @@ _BACKSTOP_DELIVER_MIN_AGE_SECONDS: Final = 30
 _BACKSTOP_DELIVER_RECHECK_SECONDS: Final = 2.0
 # Below this, treat the file as a probe/scratch artifact rather than a document.
 _BACKSTOP_DELIVER_MIN_BYTES: Final = 2048
-_BACKSTOP_DELIVER_SOURCE_STEMS: Final = frozenset({"report", "proof", "deliverable", "output"})
+# Files whose name marks them as a proof/preview render of the document rather
+# than the document itself. These are excluded; everything else is kept.
+#
+# WHY AN EXCLUSION AND NOT A "PICK THE BEST NAME" RULE - learned from replaying
+# the real failed run (thread 46be0b39) through this function: the first version
+# preferred "named" files over generic ones and DROPPED `report.pdf`. That file
+# was 561,434 bytes and byte-identical to the PDF the user eventually received -
+# it was the deliverable, just generically named. Meanwhile `docx_proof.html`
+# got shipped because its name is not generic. Both outcomes were backwards.
+#
+# The asymmetry that settles it: over-delivering costs the user one ignored file,
+# while under-delivering costs them the document. So err toward keeping.
+_BACKSTOP_DELIVER_SCRATCH_TOKENS: Final = frozenset({"proof", "preview", "scratch", "tmp", "temp"})
 _DELIVERY_RECEIPT_FAILED_ERROR = "Artifact delivery verification failed: terminal delivery receipt could not be persisted"
 _RECURSION_CAPPED_STOP_REASON = "recursion_capped"
 _RECURSION_CAPPED_LISTED_OUTPUTS = 5
@@ -567,22 +580,29 @@ def _backstop_deliver_files(thread_id: str, *, user_id: str | None) -> list[str]
     if not stable:
         return []
 
-    # Prefer a named deliverable over a generically named intermediate.
-    # `report.pdf` / `proof.pdf` are renders of the document, not the document;
-    # shipping them next to (or instead of) the real file hands the user the
-    # wrong thing. Only when EVERY candidate is generic do we ship them, because
-    # a generically-named PDF is still better than nothing.
-    generic = {path for path in stable if path.stem.lower() in _BACKSTOP_DELIVER_SOURCE_STEMS}
-    if generic and len(generic) < len(stable):
-        stable = [path for path in stable if path not in generic]
+    # Exclude proof/preview renders, keep everything else.
+    #
+    # Deliberately one-directional: a file is dropped only when its name carries
+    # a scratch token (`proof`, `preview`, ...). Anything unrecognised is KEPT,
+    # because dropping the deliverable is far worse than attaching an extra file.
+    # Replayed against the real failed run, this keeps `report.pdf` (which was
+    # the actual 561 KB deliverable) and drops `docx_proof.html`.
+    def _is_scratch(path: Path) -> bool:
+        tokens = {token for token in re.split(r"[^a-z0-9]+", path.stem.lower()) if token}
+        return bool(tokens & _BACKSTOP_DELIVER_SCRATCH_TOKENS)
 
-    delivered: list[str] = []
+    stable = [path for path in stable if not _is_scratch(path)]
+
+    if not stable:
+        return []
+
     try:
         outputs.mkdir(parents=True, exist_ok=True)
     except OSError:
         logger.warning("Delivery backstop could not create outputs dir for thread %s", thread_id, exc_info=True)
         return []
 
+    delivered: list[str] = []
     for path in stable:
         target = outputs / path.name
         try:
