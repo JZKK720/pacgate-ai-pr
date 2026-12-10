@@ -130,9 +130,12 @@ python3 -c "import re;d=open('/tmp/<name>.pdf','rb').read();print('pages',len(re
 
 ### What this proof does NOT tell you
 
-- **Font substitution.** The image ships Noto CJK, not Microsoft/Apple faces.
-  `Calibri` resolves to DejaVu Sans and `Georgia` to DejaVu Serif, so line widths
-  and page breaks in the proof DIFFER from Word on the user's machine. Say so
+- **Font substitution - and the fix that closes most of it.** The image ships
+  Noto CJK plus liberation/crosextra metric clones are available from Debian, so
+  install `fonts-crosextra-carlito fonts-crosextra-caladea fonts-liberation` if
+  you need Calibri/Arial/Times metrics: Carlito is metric-compatible with Calibri
+  and Liberation Serif with Times New Roman. `Georgia` has no metric clone, so it
+  still falls back to DejaVu Serif. Say so
   explicitly rather than claiming the layout matches.
 - **Word-only fields.** `toc`, `PAGE`/`NUMPAGES` and cross-references are rebuilt
   by Word on open, not by officecli or weasyprint.
@@ -158,6 +161,48 @@ Measured on that same report: 91 findings in one call (59 missing first-line
 indents, 31 mixed CJK/Latin punctuation, 1 empty paragraph). Fix what matters in
 one `officecli batch`, re-run `issues` once, re-render only if the fix changed
 pagination.
+### Rendering page images (verified working - do not write your own)
+
+A real per-page PNG is possible without LibreOffice or a browser, because PyMuPDF
+is already installed in the image venv:
+
+```bash
+officecli view <file> html -o /tmp/p.html
+weasyprint /tmp/p.html /tmp/p.pdf
+/app/backend/.venv/bin/python -c "import pymupdf; d=pymupdf.open('/tmp/p.pdf'); \
+  [d.load_page(i).get_pixmap(dpi=110).save(f'/tmp/p{i+1}.png') for i in range(d.page_count)]"
+```
+
+That is a genuine render of the document's layout. Measured 2026-12-10 on a
+355 KB report: 13 pages, 910x1287 px per page.
+
+Verify the result rather than trusting it - count empty pages and check where
+images landed:
+
+```bash
+/app/backend/.venv/bin/python -c "
+import pymupdf; d=pymupdf.open('/tmp/p.pdf')
+for i in range(d.page_count):
+    p=d.load_page(i); t=p.get_text().strip()
+    print(i+1, len(t), 'chars', len(p.get_image_info()), 'images', 'BLANK' if not t else '')"
+```
+
+### Known layout defect to check for: a blank page 1
+
+If the document opens with an empty paragraph that carries a `<w:sectPr>` with
+`<w:type w:val="nextPage"/>`, that empty section consumes page 1 and the cover
+starts on page 2. Confirmed 2026-12-10 in BOTH weasyprint and LibreOffice, so it
+is a real defect rather than a renderer artifact - Word shows it too.
+
+Check and fix with officecli, not by editing XML:
+
+```bash
+officecli query <file> paragraph --compact | head -3   # is the first paragraph (empty)?
+officecli remove <file> <that paragraph path>          # then re-render and confirm
+```
+
+Measured: removing only that leading empty paragraph turned a 13-page render into
+12 pages and moved the cover onto page 1.
 ## Verification (do this, nothing more)
 
 ```bash
