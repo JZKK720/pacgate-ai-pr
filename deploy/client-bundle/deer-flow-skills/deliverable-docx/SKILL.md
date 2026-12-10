@@ -1,16 +1,23 @@
 ---
 name: deliverable-docx
-description: Build a branded Word/PowerPoint/Excel deliverable with officecli using the measured recipe for this stack - markdown body, batch for styles/header/footer/section, mermaid via the diagram element for figures, validate once, ship. Use whenever the user asks for a .docx/.xlsx/.pptx, a branded report, a legal opinion, a client letter, a cover memo, a bilingual document, or any file to hand to someone outside the conversation.
+description: Build a branded Word/PowerPoint/Excel deliverable with officecli using the measured recipe for this stack - markdown body, batch for styles/header/footer/section, figures as inline PNG pictures, validate once, render a proof, deliver. Use whenever the user asks for a .docx/.xlsx/.pptx, a branded report, a legal opinion, a client letter, a cover memo, a bilingual document, or any file to hand to someone outside the conversation.
 ---
 
 <!-- Pacgate 2026-12-09: written after a run burned 3 x 2000 tool calls and
      shipped an empty document. The failure was never a missing capability;
      it was probing `officecli help` instead of executing a known-good recipe.
-     This skill IS the recipe. Follow it in order. -->
+     This skill IS the recipe. Follow it in order.
+     Pacgate 2026-12-10: three more measured defects folded in -
+       (a) `diagram` emits floating wrapNone shapes that overlap the body;
+           figures are inline PNG pictures now,
+       (b) delivery happened before the last edit, so the user got a stale
+           file; delivery is now an atomic copy+hash+present block, last,
+       (c) HTML deliverables hid 74 blocks at opacity:0 behind JS, so print/PDF
+           came out blank; HTML now has its own section with print rules. -->
 
-# Deliverable documents (docx / xlsx / pptx)
+# Deliverable documents (docx / xlsx / pptx, plus HTML)
 
-Two failure modes this skill exists to prevent:
+Three failure modes this skill exists to prevent:
 
 1. **The probe loop.** Running `officecli help` / `officecli query` /
    `officecli view` dozens of times to "discover" the tool, then never building
@@ -26,7 +33,11 @@ Two failure modes this skill exists to prevent:
    `chart`. Read that file instead of probing the tool.
 2. **The empty file.** `officecli validate` passes on a document with no
    content. A passing validate is not a deliverable. The check that matters is
-   `query paragraph --compact` showing the body text, plus `header`/`footer`.
+   `query paragraph --compact` showing the body text, **`query picture
+   --compact` listing every figure**, plus `header`/`footer`.
+3. **The stale delivery.** `cp` to `outputs/` and then another edit, then the
+   step limit - the user keeps the old bytes. Deliver last, atomically, and
+   re-deliver if you touch the file again.
 
 ## The whole job in one recipe
 
@@ -79,27 +90,68 @@ Do these five steps in order. Do not interleave inspection with creation.
    Brand palette: deep navy `#0F2A43` (headings), mid navy `#1F4E79` (H2),
    gold `#C9A227` (accents), slate `#5B6770` (header/footer chrome), body `#1A1A1A`.
 
-4. **Figures.** Prefer a native mermaid diagram over a hand-authored image:
+4. **Figures - use `picture` with a PNG. Do NOT use `diagram`.**
+
+   > **Measured 2026-12-10, this is a hard stop.** `officecli diagram` at
+   > 1.0.164 emits a **floating** `wp:anchor` with `wrapNone` for every figure,
+   > and every figure in a run lands at the *same* `posOffset 493902`. Measured
+   > on the 355 KB Legal-Journey report: 5 `<w:drawing>` groups, **0** `word/media`
+   > entries, **0** `a:blip`, all `wrapNone`. The result is shapes overprinting
+   > the body text and spilling across page boundaries (page 2 and page 4 were
+   > unreadable). `officecli view <f> issues` reported 81 findings and **none**
+   > of them was the overlap - do not expect it to catch this.
+   >
+   > `diagram render=image` would fix the layout only by rasterising, and it
+   > needs a headless browser: `view screenshot` fails with *"No headless
+   > browser available"*. There is no browser, no soffice, no libreoffice.
+   >
+   > So: **figures are PNG pictures, inserted inline.** An inline picture is
+   > `wp:inline`, flows with the text, cannot overlap, and carries a real
+   > `media/imageN.png` inside the docx.
+
+   Use `picture`. It must target an **existing paragraph**, so make the target
+   paragraph first, then insert:
 
    ```json
-   {"command":"add","parent":"/","type":"diagram","props":{"mermaid":"flowchart LR; A[Client] --> B[Pacgate] --> C[Deliverable]","width":"15cm"}}
+   [{"command":"add","parent":"/","type":"paragraph","props":{"text":"","size":10.5}}]
    ```
 
-   `diagram` uses the built-in synthesizer (no network) and produces an editable
-   group. Only supported types: `flowchart`/`graph` and `sequenceDiagram`.
-   For anything else, reference a PNG you already have with `picture`:
+   Read its `paraId` from `officecli query <file> paragraph --compact`. **The
+   last line of that output is a `total: N of M elements` summary, not a
+   paragraph** - take the last line that starts with `/body/`, e.g.:
+
+   ```bash
+   P=$(officecli query "$F" paragraph --compact | grep '^/body/' | tail -1 | cut -f1)
+   ```
+
+   (Measured failure: `| tail -1 | cut -f1` yields `total:` and every figure
+   add fails with `1 failed ... atomic: no changes were applied`.)
+
+   Then:
 
    ```json
-   {"command":"add","parent":"/body/p[@paraId=00100000]","type":"picture","props":{"src":"/mnt/user-data/workspace/fig1.png","width":"15cm","alt":"Figure 1: route overview"}}
+   [{"command":"add","parent":"/body/p[@paraId=00100000]","type":"picture","props":{"src":"/mnt/user-data/workspace/fig1.png","width":"15cm","alt":"Figure 1: route overview"}}]
    ```
 
-   `picture` must anchor to an existing paragraph - create it first with an
-   empty `paragraph` add, then read its `paraId` from `query paragraph`.
+   Verified 2026-12-10: this produces `<wp:inline>`, a real `media/image.png`,
+   1 image on the rendered page, and it pushes the following text down instead
+   of over it. Follow it with a centred italic `paragraph` for the caption.
 
-   **Never** write matplotlib/PIL code to draw a chart if the same figure is
-   expressible as a mermaid diagram. Only reach for Python imaging when the
-   figure genuinely is not a graph (a scanned page, a photo, a rendered chart
-   with data labels).
+   **Where the PNG comes from.** Do not write a drawing library. Use PIL, which
+   is already in the venv, only when the figure genuinely is not a graph. A
+   worked example that renders clean CJK flow diagrams on this exact stack is
+   `fig1.py` + `flowlib.py` under
+   `users/<uid>/threads/2fd5e02f-.../user-data/workspace/` - copy its font
+   lookup (`/usr/share/fonts/opentype/noto/NotoSansCJK-*.ttc`) rather than
+   hunting for fonts. `matplotlib`, `cairosvg` and `graphviz` are **not**
+   installed and `pip install` is off-limits.
+
+   **Check every figure landed before you render:**
+   ```bash
+   officecli query <file> picture --compact
+   ```
+   It must list one entry per figure. If it says `total: 0`, the figures are not
+   in the document yet - fix that before styling, not after.
 
 5. **TOC** (only when the document is long enough to need one):
 
@@ -114,19 +166,34 @@ Do these five steps in order. Do not interleave inspection with creation.
 
 ## Asking "how does it look when printed?" - do this, it works
 
-A print proof IS available on this stack, in two commands. Verified 2026-12-10
-on the 355 KB Legal-Journey report: 13-page PDF, 4 images, 8 tables, CJK intact.
+A print proof IS available on this stack, in two commands:
 
 ```bash
 officecli view <file> html -o /tmp/<name>.html    # self-contained HTML (images inlined)
 weasyprint /tmp/<name>.html /tmp/<name>.pdf       # -> real paginated PDF
 ```
 
-Then check it and report:
+**Read this before you trust the proof.** Measured 2026-12-10: `officecli view
+html` re-flows the document into its own simple HTML. It does **not** preserve
+Word's pagination, and WeasyPrint is a deliberately small CSS engine. It drops
+`var()`, `display:grid`, `clamp()`, `box-shadow`, `text-shadow`,
+`background-clip`, `backdrop-filter` and inline `<svg>` styling - one render
+logged ~45 `WARNING: Ignored ...` lines. So:
+
+- **What the proof IS good for:** "is every figure actually in the file and does
+  it render", "are the tables there", "is any page visually blank", "did the cover
+  land on page 1", "is the CJK text glyphs or boxes".
+- **What it is NOT good for:** claiming page-for-page layout parity with Word.
+  Never say "this is exactly how it prints".
+
+So check the picture count in the DOCX itself, which is the ground truth:
 
 ```bash
-python3 -c "import re;d=open('/tmp/<name>.pdf','rb').read();print('pages',len(re.findall(rb'/Type\s*/Page[^s]',d)))"
+officecli query <file> picture --compact   # one line per figure, or the figures are missing
 ```
+
+If `picture` reports fewer figures than your document has, the figures are
+**not in the file** - stop and insert them before rendering anything.
 
 ### What this proof does NOT tell you
 
@@ -160,21 +227,51 @@ What to do, in order, and then STOP:
 2. `view_image` the first, the last, and any page holding a figure or table.
    Say what you actually see. If something overflows or a figure is separated
    from its caption, fix it with ONE `officecli batch` and re-render.
-3. `cp` the DOCX **and** the PDF to `/mnt/user-data/outputs/`.
-4. Call `present_files` on both. A file in `workspace/` is invisible to the user -
-   it is not delivered until it is in `outputs/` and presented.
-5. Report the two caveats (font substitution, Word-only fields) and stop.
+3. **DELIVER - copy and present in ONE step, and do it LAST.** Never copy to
+   `outputs/` and then keep editing. Measured 2026-12-10: a run copied the HTML
+   at 10:54:09, edited it again at 10:59:02, and the delivered file was the
+   10:54 copy with the fix missing - then the step limit killed the run. The
+   user received a stale file. There is no second chance to notice.
+4. Report the two caveats (font substitution, Word-only fields) and stop.
+
+The delivery command, run only when the files are final - it stages to a
+temporary name and renames, so you cannot leave a half-written file behind:
+
+```bash
+OUT=/mnt/user-data/outputs
+W=/mnt/user-data/workspace
+mkdir -p "$OUT"
+cp "$W/<name>.docx" "$OUT/.<name>.docx.tmp" && mv -f "$OUT/.<name>.docx.tmp" "$OUT/<name>.docx"
+cp "$W/<name>.pdf"  "$OUT/.<name>.pdf.tmp"  && mv -f "$OUT/.<name>.pdf.tmp"  "$OUT/<name>.pdf"
+ls -la "$OUT/<name>.docx" "$OUT/<name>.pdf"
+md5sum "$W/<name>.docx" "$OUT/<name>.docx"   # the two hashes MUST match
+```
+
+Then call `present_files` on both paths. A file in `workspace/` is invisible to
+the user - it is not delivered until it is in `outputs/` and presented.
+
+If you edit the document **after** delivering, you must re-run the delivery
+commands and `present_files` again. `present_files` does not track the file; it
+takes the bytes that were there when it ran.
 
 If you have rendered a proof and delivered it, the job is DONE. Do not keep
 auditing. The step budget is not a target to fill.
 
 ### Measured result (2026-12-10, this stack)
 
-On the 355 KB Legal-Journey report the two commands above produced:
-`/tmp/lj.html` 641 KB (4 `<img>`, 8 `<table>`, images inlined as `data:image/png`)
--> `/tmp/lj.pdf` 829 KB, **13 pages**. Use that as the sanity check: if the HTML
-has the images and tables, and weasyprint exits 0 with a multi-page PDF, the
-print layout is materially sound.
+On the 355 KB Legal-Journey report the two commands above produced
+`/tmp/lj.html` 641 KB (4 `<img>`, 8 `<table>`, images inlined as
+`data:image/png`) -> `/tmp/lj.pdf` 829 KB, **13 pages**. Use that as the sanity
+check: if the HTML has the images and tables, and weasyprint exits 0 with a
+multi-page PDF, the print layout is materially sound.
+
+**The 1.0.164 renderer can silently emit figures that are not pictures.** A run
+that used `diagram` produced a docx whose page 2 and page 4 were unreadable
+(overlapping shapes). The proof above rendered it happily - `weasyprint` exit 0,
+8 pages - because the overlap is inside the Office geometry, which
+`view html` throws away. That is the case the two commands above cannot catch.
+`officecli query <file> picture --compact` is what catches it.
+
 ### The defect list is a separate, faster check
 
 ```bash
@@ -239,6 +336,7 @@ Measured: removing only that leading empty paragraph turned a 13-page render int
 ```bash
 officecli validate <file>          # must say "Validation passed"
 officecli query <file> paragraph --compact | head -20
+officecli query <file> picture --compact    # MUST list every figure
 officecli query <file> header --compact
 officecli query <file> footer --compact
 ```
@@ -247,7 +345,64 @@ officecli query <file> footer --compact
 the markdown import failed - read its stderr, fix the markdown, rebuild. Do not
 start "inspecting" with `view`, `get`, or raw XML.
 
-Then `cp` the file to `/mnt/user-data/outputs/` and call `present_files`.
+Then run the delivery block above (copy + hash check + `present_files`).
+
+## If the deliverable is HTML instead of Word
+
+Sometimes the ask is a standalone `.html` page (a report you can read in a
+browser, an animated walkthrough). That is a legitimate deliverable and it needs
+a *different* discipline, because an HTML deliverable has two renderers and
+they disagree:
+
+> **Measured 2026-12-10.** A delivered 57 KB animated HTML report used
+> `.reveal{opacity:0}` on **74** elements and added `.in` from an
+> `IntersectionObserver`. Printed or opened without JavaScript, every one of
+> those blocks is invisible: the PDF had 20 pages and page 2 rendered **blank**
+> while `get_text()` still extracted 366 characters from it. There was no
+> `@media print` block and no `<noscript>` fallback. The user's report was
+> "generation of HTML still breaks and is stale" - the page looked empty.
+
+Non-negotiable rules for an HTML deliverable:
+
+1. **Never hide content behind JS to reveal it.** If you want a scroll animation,
+   animate *from* a visible state (transform/opacity that resolves without JS),
+   not from `opacity:0`. Anything at `opacity:0` is invisible in print, in a PDF,
+   in a preview thumbnail, and in every link-preview crawler.
+2. **A PDF/print path must be part of the design.** The PDF proof
+   (`weasyprint <file>.html <file>.pdf`) is also how a client will print it. Add:
+
+   ```css
+   @media print{
+     .reveal{opacity:1!important;transform:none!important}
+     .page-break{break-before:page}
+     nav,.no-print{display:none!important}
+   }
+   ```
+
+   and, for the JS-less case, a `<noscript><style>.reveal{opacity:1;transform:none}</style></noscript>`.
+3. **WeasyPrint is not Chrome.** Measured: it drops `var()`, `display:grid`,
+   `clamp()`, `box-shadow`, `text-shadow`, `background-clip`,
+   `backdrop-filter` and inline `<svg>` styling; a single render logged ~45
+   `WARNING: Ignored ...` lines. So **do not use CSS custom properties for
+   anything structural** - write literal colours - and do not build the page
+   layout on `display:grid`. Use `flex`/block/`table` and literal values, or
+   accept that the printed version collapses to a single column.
+4. **Verify by looking, on the PDF, not on the source.** Render to PDF, rasterise
+   the pages, and `view_image` them:
+
+   ```bash
+   weasyprint <file>.html /tmp/p.pdf 2>&1 | grep -iv "warning" ; echo "exit=$?"
+   /app/backend/.venv/bin/python -c "
+   import pymupdf; d=pymupdf.open('/tmp/p.pdf')
+   for i in range(d.page_count): d.load_page(i).get_pixmap(dpi=90).save('/tmp/pg%02d.png'%(i+1))
+   print('pages', d.page_count)"
+   ```
+
+   A blank-looking page whose `get_text()` is non-empty is the signature of
+   `opacity:0` content - that is exactly how this defect presents.
+5. **Deliver the HTML *and* the PDF.** The HTML is the interactive artifact; the
+   PDF is the one that cannot break. Ship both in one `cp` + `present_files`,
+   using the same atomic delivery block as Word files.
 
 ## Hard limits on exploration
 
@@ -263,7 +418,7 @@ Then `cp` the file to `/mnt/user-data/outputs/` and call `present_files`.
   PyMuPDF in `/app/backend/.venv`).
 - No hand-assembled OOXML, no `lxml`, no dumping `word/document.xml`. See the
   system prompt - that path produced a 0-paragraph document.
-- Total budget for a branded DOCX with a diagram and a TOC: ~15 tool calls. If
+- Total budget for a branded DOCX with figures and a TOC: ~15 tool calls. If
   you are past 30 and have no file, stop and say what is blocking you.
 - **Never write your own inspection tooling.** Do not create `audit.py`,
   `printaudit*.py`, `aspect*.py`, `imgsz*.py` or any script that parses the
@@ -293,11 +448,23 @@ Then `cp` the file to `/mnt/user-data/outputs/` and call `present_files`.
 - `toc` is a complex field; the entries render in Word, not in `query`. The
   `query toc --compact` output shows the field instruction, not the resolved
   list.
-- `diagram` with `render=image` needs a headless browser and network for
-  mermaid.js; this stack has neither. Use the default native render, or
-  `render=native` explicitly.
+- **`diagram` produces floating, overlapping figures. Do not use it** (see
+  Step 4). `diagram` at 1.0.164 emits `wp:anchor wrapNone` for every figure at
+  the same `posOffset`, with no `word/media` and no `a:blip`. `render=image`
+  would need a headless browser; `view screenshot` fails with *"No headless
+  browser available"* and none is installed. Use `picture` with a PNG.
 - CJK text needs `font.ea` set on the style (Step 3) or it renders as boxes.
 - `picture` needs the paragraph to already exist; it cannot create one.
+- There is **no `unzip`, `zip`, `curl`, `soffice`, `libreoffice`, `mmdc`,
+  `rsvg-convert` or browser** on this stack, and no `matplotlib`, `cairosvg` or
+  `graphviz` in the venv. Any command built on them fails with exit 127 or
+  `ModuleNotFoundError` - which is how a run burned steps on dead-end probes.
+  Use `officecli` and the venv's `pymupdf` / `PIL` and nothing else.
+- **`python3` and `/app/backend/.venv/bin/python` are different interpreters.**
+  `pymupdf` and `PIL` are installed **only** in the venv. `python3 -c "import
+  pymupdf"` raises `ModuleNotFoundError`. Always call
+  `/app/backend/.venv/bin/python` for anything that opens a PDF or draws an
+  image.
 
 ## When NOT to use this skill
 
