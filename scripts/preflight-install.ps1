@@ -162,7 +162,15 @@ Write-Host ''
 
 # ── 5. images: public, so no docker login is needed ──────────────────────────
 Write-Host "5. GHCR images for $Tag (anonymous pull - the client path assumes no docker login)" -ForegroundColor White
-$images = @('pacgate-api', 'pacgate-mcp', 'deer-flow-pacgate', 'deer-flow-frontend-pacgate', 'ocr-service')
+$images = @(
+    # Every GHCR image compose.prod.yaml / compose.bundle.yaml actually pins.
+    # Measured 2026-12-10: this list held only 5 of the 8 required, so a release
+    # where laya-serve, openviking-postgres or qm-pacgate-sandbox-local failed to
+    # publish would pass preflight and then fail mid-install on the client.
+    'pacgate-api', 'pacgate-mcp', 'deer-flow-pacgate',
+    'deer-flow-frontend-pacgate', 'ocr-service', 'laya-serve',
+    'openviking-postgres', 'qm-pacgate-sandbox-local'
+)
 $accept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
 foreach ($img in $images) {
     $code = '000'
@@ -187,7 +195,45 @@ foreach ($img in $images) {
         default { Bad "$img :$Tag could not be verified (HTTP '$code') - do not assume it is pullable" }
     }
 }
-Write-Host ''
+# ── 5b. docker.io images: NOT ours, and not covered by the GHCR loop above ────
+#
+# Measured 2026-12-10 on this host: `docker pull nginx:1.27-alpine` FAILED with
+#   dial tcp 157.240.20.8:443: connectex: connection attempt failed
+# because auth.docker.io resolved to an address that does not answer here, while
+# ghcr.io worked fine. Those images were already in the local store, so the box
+# looked healthy - a FRESH client machine would have failed mid-install with a
+# bare registry error and no clue which dependency was at fault.
+#
+# These four are third-party base images compose pulls directly. Checking them is
+# the difference between "the bundle is complete" and "the bundle is complete if
+# your network happens to reach Docker Hub".
+Write-Host '5b. third-party images from Docker Hub (nginx, pgvector, alpine)' -ForegroundColor White
+$hub = @(
+    @{ Ref = 'nginx:1.27-alpine';            Repo = 'library/nginx';          Tag = '1.27-alpine' },
+    @{ Ref = 'pgvector/pgvector:pg16';       Repo = 'pgvector/pgvector';      Tag = 'pg16' },
+    @{ Ref = 'pgvector/pgvector:0.8.1-pg16'; Repo = 'pgvector/pgvector';      Tag = '0.8.1-pg16' },
+    @{ Ref = 'alpine:3.20';                  Repo = 'library/alpine';         Tag = '3.20' }
+)
+foreach ($h in $hub) {
+    # Present locally is sufficient for THIS machine and is the fastest signal.
+    $local = $false
+    try { $null = & docker image inspect $h.Ref 2>$null; $local = ($LASTEXITCODE -eq 0) } catch { }
+    if ($local) { Ok "$($h.Ref) present locally"; continue }
+
+    $ok = $false
+    try {
+        $tk = (& curl.exe -s --max-time 15 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$($h.Repo):pull" | ConvertFrom-Json).token
+        if ($tk) {
+            $code = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 20 -H "Authorization: Bearer $tk" `
+                        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' `
+                        "https://registry-1.docker.io/v2/$($h.Repo)/manifests/$($h.Tag)")
+            if ("$code".Trim() -eq '200') { $ok = $true }
+        }
+    } catch { }
+    if ($ok) { Ok "$($h.Ref) pullable from Docker Hub" }
+    else { Bad "$($h.Ref) is NOT pullable and not present locally - a fresh install will fail here. Check Docker Hub reachability (auth.docker.io) or pre-load the image." }
+}
+Write-Host ''Write-Host ''
 
 # ── 6. ports ─────────────────────────────────────────────────────────────────
 Write-Host '6. host ports the bundle binds' -ForegroundColor White
