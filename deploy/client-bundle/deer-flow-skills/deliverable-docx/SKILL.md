@@ -140,8 +140,33 @@ python3 -c "import re;d=open('/tmp/<name>.pdf','rb').read();print('pages',len(re
 - **Word-only fields.** `toc`, `PAGE`/`NUMPAGES` and cross-references are rebuilt
   by Word on open, not by officecli or weasyprint.
 
-So: deliver the proof, name those two caveats, and stop. Do not attempt to
-do not try to install fonts at run time - ask for them to be baked into the image - and do not write your own renderer.
+So: produce the proof, name those two caveats, DELIVER THE FILES, and stop.
+
+### LOOK AT THE PAGE IMAGES - do not measure them
+
+After rendering, you have real page images. **Open them with `view_image`.**
+That is the whole point of rendering: you can see the layout, so look at it.
+
+Do NOT instead write a script that measures `get_text("blocks")` x-coordinates,
+`get_drawings()` rects, CSS `box-sizing`, or inline `width:` values to infer
+whether content overflows. Measured 2026-12-10: one run rendered a valid 13-page
+PDF and 18 page images, then wrote **59** `an*.py` scripts measuring pixel
+boundaries and never once looked at an image. It hit the step limit with the work
+finished but nothing delivered.
+
+What to do, in order, and then STOP:
+
+1. Render the pages (commands above).
+2. `view_image` the first, the last, and any page holding a figure or table.
+   Say what you actually see. If something overflows or a figure is separated
+   from its caption, fix it with ONE `officecli batch` and re-render.
+3. `cp` the DOCX **and** the PDF to `/mnt/user-data/outputs/`.
+4. Call `present_files` on both. A file in `workspace/` is invisible to the user -
+   it is not delivered until it is in `outputs/` and presented.
+5. Report the two caveats (font substitution, Word-only fields) and stop.
+
+If you have rendered a proof and delivered it, the job is DONE. Do not keep
+auditing. The step budget is not a target to fill.
 
 ### Measured result (2026-12-10, this stack)
 
