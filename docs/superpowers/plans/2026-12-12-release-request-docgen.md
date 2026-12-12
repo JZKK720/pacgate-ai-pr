@@ -75,10 +75,10 @@ These need no rebuild and are running now:
 `recursion_limit` and `token_budget.max_tokens` are measured in different units and
 nothing converted between them.
 
-| | value | agent turns |
+| | value | LLM calls |
 | --- | --- | --- |
-| `recursion_limit` 2000 | 15.94 super-steps/turn | **~125** |
-| `token_budget` 2,000,000 | ~29,000 tokens/turn | **~65** |
+| `recursion_limit` 2000 | ~14.5 super-steps/call | **~138** |
+| `token_budget` 2,000,000 | ~30,300 tokens/call | **~66** |
 
 So the budget was the binding ceiling at roughly half the recursion allowance.
 Commit `416a91c` raised recursion 1000 → 2000 **and** added the 2M budget in the same
@@ -94,7 +94,23 @@ with steps left.
 - **successful** builds have consumed up to **4,489,981** (148 calls) and
   **4,444,754** (141 calls). Any cap below that reintroduces the defect.
 
-Raised to `5,000,000` (163 turns at ~29k), which keeps recursion binding.
+Raised to `6,000,000` (~198 calls at ~30.3k), which keeps recursion binding.
+
+**Why 6M and not 5M.** 5M sits 11.4% above the deepest successful build. That is not
+headroom, it is a coin flip on whether a marginally deeper build completes. 6M gives
+33.6%, which absorbs variation instead of tracking the observed maximum from just
+below it.
+
+**A correction worth recording, because the first draft of this document had it
+wrong.** The super-steps figure was 15.94, taken from thread 46be0b39 (5165
+super-steps / 324 agent *turns*). Dividing `recursion_limit` by it and comparing to
+LLM *calls* mixed two quantities. Re-derived from the only direct evidence — the four
+runs that actually hit the ceiling and stopped at 135–146 calls — the real figure is
+~14.5 per call, so recursion allows ~138 calls rather than ~125. The deepest
+successful build used 148, i.e. **above** the current recursion limit. Upstream should
+know that a deeper build may need `max_recursion_limit` raised to 3000 as well; the
+server clamps client-sent values to that maximum, so it is available without a code
+change.
 
 **Upstream should decide deliberately:** is 5M the intended spend ceiling, or should
 `max_input_tokens` be set separately so the budget tracks paid tokens rather than
