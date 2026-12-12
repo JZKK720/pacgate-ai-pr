@@ -43,10 +43,26 @@
 # WHAT IS ASSERTED
 #   P1  the prompt names `markitdown` as the way to read a document
 #   P2  the prompt states the reader is already installed / needs no install
-#   P3  the prompt warns that `pip install` does not work (offline)
+#   P3  the prompt forbids installing packages at run time
 #   P4  the prompt tells the agent to prefer the pre-converted `.md`
 #   P5  the prompt does not merely say ".md is available" without naming a tool
 #       (the exact wording that failed)
+#   P6-P9 the convergence/delivery discipline (bounded layout iteration, deliver
+#       anyway, do not re-measure, prefer one robust render)
+#
+# P3 CHANGED 2026-12-11. It used to require the literal claim that `pip install`
+# "does not work (offline)". Commit 3427821 removed that claim from the prompt
+# because it was FALSE - this stack has egress - and the false premise made the
+# agent give up rather than check the venv. The prompt now forbids run-time
+# installs for the reason that is actually true: pip does not fail fast, it
+# retries index URLs until the socket gives up and outlives the 420s idle
+# watchdog, so the run dies with "stopped producing output".
+#
+# The behaviour the gate must protect is unchanged - the agent must not reach
+# for `pip install` - so P3 now asserts THAT, and accepts either the direct
+# prohibition or the stall explanation. Keeping the old regex meant the gate
+# asserted a sentence the team had already established was wrong: a permanent
+# red that teaches people the gate is noise.
 #
 # Exit codes: 0 = all pass; 1 = a real failure; 2 = cannot check
 #
@@ -87,11 +103,16 @@ $saysInstalled = $text -match '(?i)markitdown[^\n]{0,200}(already|pre-?installed
 Check 'P2 prompt states the reader is already installed' $saysInstalled `
     "without this the agent treats a missing import as a setup problem and tries to install"
 
-# ── P3: pip install must be called out as not working ────────────────────────
-$warnsPip = $text -match '(?i)(do not|don''t|never|avoid)[^\n]{0,80}pip install' `
-    -or $text -match '(?i)pip install[^\n]{0,120}(offline|no (network|egress)|will (hang|fail|stall)|not available|unavailable)'
-Check 'P3 prompt warns that pip install does not work offline' $warnsPip `
-    "pip install on an offline AIPC stalls until the 420s idle watchdog aborts the run; the agent must be told, because it reaches for pip by default"
+# ── P3: the agent must be told not to install packages at run time ───────────
+#
+# Either phrasing satisfies the intent: a direct prohibition, or the reason it
+# stalls. Both mean "do not pip install", which is the property that protects a
+# run. See the header for why the old offline claim was dropped.
+$forbidsPip = $text -match '(?i)(do not|don''t|never|avoid)[^\n]{0,80}pip install' `
+    -or $text -match '(?i)(do not|don''t|never|avoid)[^\n]{0,80}install (packages|dependencies)[^\n]{0,40}(at run time|during a run)' `
+    -or $text -match '(?i)pip install[^\n]{0,160}(does not fail fast|will (hang|fail|stall|retry)|outlives|watchdog|aborts? the (whole )?run)'
+Check 'P3 prompt forbids installing packages at run time' $forbidsPip `
+    "the agent reaches for pip install by default; pip does not fail fast, so it outlives the 420s idle watchdog and aborts the run"
 
 # ── P4: prefer the pre-converted .md ──────────────────────────────────────────
 $prefersMd = $text -match '(?i)(prefer|use|read)[^\n]{0,120}\.md' `

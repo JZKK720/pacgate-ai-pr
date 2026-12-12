@@ -68,6 +68,14 @@ $script:passed = 0
 $script:skipped = @()
 $script:currentStep = '(preflight)'
 $script:artifacts = @{ matterId = $null; docA = $null; docB = $null }
+# Cleanup is part of the result, not a footnote. Measured 2026-12-11: two
+# `reviewloop-*` matters survived a run that reported PASS, because the delete
+# below caught its own error and printed a [WARN]. The running API answered 500
+# for an already-deleted id - the second delete every re-run performs - so the
+# swallow was reachable, not theoretical. A gate whose teardown can fail silently
+# reports on a state it did not leave.
+$script:cleanupFailures = 0
+$script:leakedMatter = $null
 
 function Step {
     param([string]$Name)
@@ -305,12 +313,49 @@ Ok 'authenticated'
 
 # ── 2. Matter + two documents ───────────────────────────────────────────────
 Step '2. Create an isolated matter and two versions of one clause'
-$matter = Invoke-Api -Method Post -Path '/api/matters' -Body @{
-    name = "reviewloop-$runId"; description = 'review-loop journey' } -Token $token
-$matterId = if ($matter.id) { $matter.id } else { $matter.matter.id }
-if (-not $matterId) { Die 'matter creation returned no id' }
-$script:artifacts.matterId = $matterId
-Ok "matter created: $matterId"
+#
+# THE MCP LANE RUNS UNDER A PINNED MATTER, AND THIS JOURNEY HAS TO USE IT.
+#
+# Measured 2026-12-11 on the running bundle: this step created a fresh matter and
+# then called `pacgate_redline_compare` through MCP, which runs under the
+# deployment's service token. That token's `matter_ids` names the matter pinned at
+# install time (`PACGATE_MATTER_ID`, default one matter), so every call answered
+#
+#   HTTP 403 forbidden: the caller deer-flow-frontend is not authorized for
+#   matter <the fresh id>
+#
+# for /redline, /extract, /download AND /sanitize - seven 403s, after which the
+# tool honestly reported "neither package nor sanitized text could be read". The
+# gate called that "redline returned no diff body" and blamed the product.
+#
+# The pin is deliberate: one AIPC is scoped to one matter's working set, and the
+# compose comment says so. So the question this journey must ask is "does the loop
+# close for the matter the AGENT is scoped to", not "does it close for a matter I
+# just invented". When a pinned matter is discoverable we upload into it (and keep
+# the run's documents there); otherwise we fall back to an isolated matter, which
+# at least keeps the REST-side steps meaningful and says plainly that the MCP lane
+# cannot be exercised.
+$pinnedMatter = $null
+try {
+    $pinnedMatter = (& docker exec $McpContainer sh -c 'echo -n "$PACGATE_MATTER_ID"' 2>&1 | Out-String).Trim()
+} catch { }
+if ($pinnedMatter -and $pinnedMatter -match '^[0-9a-f-]{36}$') {
+    $matterId = $pinnedMatter
+    $script:artifacts.matterId = $matterId
+    $script:artifacts.pinnedMatter = $true
+    Ok "using the matter the MCP lane is scoped to: $matterId"
+}
+else {
+    $matter = Invoke-Api -Method Post -Path '/api/matters' -Body @{
+        name = "reviewloop-$runId"; description = 'review-loop journey' } -Token $token
+    $matterId = if ($matter.id) { $matter.id } else { $matter.matter.id }
+    if (-not $matterId) { Die 'matter creation returned no id' }
+    $script:artifacts.matterId = $matterId
+    Write-Host "  [WARN] no PACGATE_MATTER_ID on $McpContainer; using an isolated matter," -ForegroundColor Yellow
+    Write-Host '         so the MCP steps below run under a token scoped to a DIFFERENT matter' -ForegroundColor Yellow
+    Write-Host '         and will report 403. That is scoping, not a broken redline.' -ForegroundColor Yellow
+    Ok "matter created: $matterId"
+}
 
 # The clause pair is chosen so the risk engine has something to say and the
 # redline has something to show. Base is one-sided; revised adds notice + a cap.
@@ -565,12 +610,37 @@ Step '7. Cleanup'
 if ($KeepArtifacts) {
     Skip 'cleanup' "-KeepArtifacts set; matter $matterId left in place"
 }
+elseif ($script:artifacts.pinnedMatter) {
+    # NEVER delete the deployment's own matter: it is the agent's working set, and
+    # removing it would take the client's documents with it. Remove only the two
+    # documents this run uploaded.
+    $removed = 0
+    foreach ($d in @($script:artifacts.docA, $script:artifacts.docB)) {
+        if (-not $d) { continue }
+        try {
+            Invoke-Api -Method Delete -Path "/api/documents/$d" -Body $null -Token $token | Out-Null
+            $removed++
+        }
+        catch { Write-Host "  [WARN] could not delete probe document $d : $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
+    Ok "removed $removed probe document(s) from the pinned matter $matterId (the matter itself is kept)"
+}
 else {
     try {
         Invoke-Api -Method Delete -Path "/api/matters/$matterId" -Body $null -Token $token | Out-Null
         Ok 'matter and its documents deleted'
     }
-    catch { Write-Host "  [WARN] cleanup failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+    catch {
+        # A failed delete is a FAILURE, not a warning. The matter stays behind
+        # holding real documents, and nothing else ever removes it: there is no
+        # sweep in this repo. Reporting PASS here is how the residue accumulated.
+        $script:cleanupFailures++
+        $script:leakedMatter = $matterId
+        Write-Host "  [FAIL] could not delete matter $matterId : $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host '         The matter and its documents remain in the database.' -ForegroundColor DarkGray
+        Write-Host '         If the API answered 500 for a matter that exists, that is a' -ForegroundColor DarkGray
+        Write-Host '         pacgate-api defect (DELETE must answer 404/200, never 500).' -ForegroundColor DarkGray
+    }
 }
 
 # ── Summary ─────────────────────────────────────────────────────────────────
@@ -582,6 +652,10 @@ if ($script:skipped.Count -gt 0) {
     foreach ($s in $script:skipped) { Write-Host "    - $s" -ForegroundColor Yellow }
 }
 Write-Host ''
+if ($script:cleanupFailures -gt 0) {
+    Write-Host "RESULT: review loop passed its assertions but LEAKED state - $($script:cleanupFailures) cleanup failure(s), matter $($script:leakedMatter) left in place." -ForegroundColor Red
+    exit 1
+}
 if ($script:skipped.Count -gt 0) {
     Write-Host 'RESULT: review loop PASSED on every reachable step; the skipped steps are named above.' -ForegroundColor Green
 }

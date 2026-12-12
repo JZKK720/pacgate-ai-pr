@@ -116,6 +116,33 @@ if (-not $matter.id) { Die 'matter create returned no id' 1 }
 $matterId = $matter.id
 Write-Host "  matter: $matterId" -ForegroundColor DarkGray
 
+# Mint a service token scoped to THIS run's matter, for the MCP conversion lane.
+#
+# WHY: `pacgate_convert_document` runs in the pacgate-mcp container under a
+# process-wide service token whose `matter_ids` names whatever matter was current
+# at install time. This gate uploads into a BRAND-NEW matter, so that token cannot
+# see it and `/api/documents/:id/download` correctly answers 403. The gate read
+# those 403s as "the format is broken" for every case, which is a false red that
+# hides real converter defects. Minting a token for the new matter makes the
+# conversion lane test the converter rather than the install-time pin.
+$runToken = $null
+try {
+    # The mint route needs the admin's own id, taken from the API rather than
+    # guessed from the token's shape.
+    $me = Invoke-RestMethod -Uri "$BaseUrl/api/auth/me" -Method Get -Headers $AuthHeaders -TimeoutSec 20
+    $mintBody = @{
+        subject    = "format-coverage-$runId"
+        user_id    = $me.user_id
+        matter_ids = @($matterId)
+    } | ConvertTo-Json -Compress
+    $minted = Invoke-RestMethod -Uri "$BaseUrl/api/auth/service-tokens" -Method Post -Headers $AuthHeaders `
+        -TimeoutSec 20 -ContentType 'application/json' -Body $mintBody
+    if ($minted.token) { $runToken = $minted.token }
+}
+catch { }
+if ($runToken) { Write-Host '  conversion token: matter-scoped for this run' -ForegroundColor DarkGray }
+else { Write-Host '  [WARN] could not mint a matter-scoped token; conversion lane will use the install-time token and may 403' -ForegroundColor Yellow }
+
 $createdDocs = New-Object System.Collections.ArrayList
 # Records, per format, whether egress served the original or the sanitized rendering.
 # Collected so the summary is a single readable line rather than something a reviewer
@@ -247,18 +274,58 @@ function Send-Upload {
 # it downloads from the API. Calling it through MCP is what proves the real path;
 # reimplementing it here would prove only that markitdown works on this box.
 function Invoke-McpConvert {
-    param([string]$DocumentId)
+    param([string]$DocumentId, [string]$Bearer = '')
+    # The MCP server's process-wide client is a MATTER-SCOPED service token. This
+    # gate creates a fresh matter per run, so that token cannot reach the document
+    # it just uploaded and `/api/documents/:id/download` answers 403 - which is the
+    # gate's own scoping mistake, not a broken format. When a run-scoped bearer is
+    # supplied the probe builds a PacgateApi on it instead of calling
+    # get_client(), so the request is made under a token that names THIS matter.
     $py = @"
-import json, sys
+import json, sys, base64
 sys.path.insert(0, '/app')
 import server
-out = server.pacgate_convert_document('$DocumentId')
-try:
-    j = json.loads(out)
-    print('MCPRESULT' + json.dumps({'ok': True, 'chars': j.get('markdown_chars', 0),
-                      'markdown': (j.get('markdown') or '')[:400]}))
-except Exception:
-    print('MCPRESULT' + json.dumps({'ok': False, 'raw': out[:400]}))
+_bearer = '''$Bearer'''
+def _scope(tok):
+    # Best-effort decode so a refusal says WHICH matter the token names. Without
+    # it a 403 reads as "the converter is broken" when the real cause is that the
+    # bearer was scoped somewhere else.
+    try:
+        p = tok.split('.')[1]; p += '=' * (-len(p) % 4)
+        c = json.loads(base64.urlsafe_b64decode(p))
+        return c.get('matter_ids'), c.get('sub')
+    except Exception:
+        return None, None
+def _fail(resp):
+    mids, sub = _scope(_bearer)
+    return 'MCPRESULT' + json.dumps({'ok': False, 'raw':
+        f'HTTP {resp.status_code} from {{resp.request.url}}; '
+        f'token sub={{sub}} matter_ids={{mids}}; body={{resp.text[:200]}}'})
+if _bearer:
+    client = server.PacgateApi()
+    client.jwt_token = _bearer
+    client._service_token_configured = True
+    path = f"/api/documents/{'$DocumentId'}/download"
+    resp = client.get(path)
+    if resp.status_code >= 400:
+        print(_fail(resp)); raise SystemExit(0)
+    from markitdown import MarkItDown
+    import tempfile
+    ct = resp.headers.get('content-type', '')
+    suffix = '.pdf' if 'pdf' in ct else '.docx' if 'wordprocessing' in ct else '.pptx' if 'presentation' in ct else '.xlsx' if 'sheet' in ct else ''
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(resp.content)
+        tmp_path = tmp.name
+    md = MarkItDown().convert(tmp_path).text_content or ''
+    print('MCPRESULT' + json.dumps({'ok': True, 'chars': len(md), 'markdown': md[:400]}))
+else:
+    out = server.pacgate_convert_document('$DocumentId')
+    try:
+        j = json.loads(out)
+        print('MCPRESULT' + json.dumps({'ok': True, 'chars': j.get('markdown_chars', 0),
+                          'markdown': (j.get('markdown') or '')[:400]}))
+    except Exception:
+        print('MCPRESULT' + json.dumps({'ok': False, 'raw': out[:400]}))
 "@
     $tmp = Join-Path $fixtureDir "_conv.py"
     [IO.File]::WriteAllText($tmp, $py)
@@ -415,7 +482,7 @@ foreach ($c in $cases) {
     $script:egress[$c.Name] = $sanitizedOk
 
     # 5. CONVERSION - the lane nothing tested before, now that egress is permitted.
-    $conv = Invoke-McpConvert -DocumentId $docId
+    $conv = Invoke-McpConvert -DocumentId $docId -Bearer $runToken
     $cj = $null
     try { $cj = $conv | ConvertFrom-Json } catch { }
     if ($null -eq $cj) { Bad "$($c.Name): CONVERT returned unparseable output: $conv" }

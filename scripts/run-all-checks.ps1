@@ -627,6 +627,17 @@ $liveStackGates = @(
     # the API's routing sends the format there end-to-end. It needs the stack up, so
     # it reports exit 2 when it cannot run.
     'scripts/test-text-native-sanitize.ps1'
+    # PROVES a finished deliverable that the agent never copied to `outputs/` is
+    # rescued instead of reported as a failed run. This is the single most
+    # expensive failure on this stack: measured 2026-12-10 (thread 46be0b39) a
+    # complete 561 KB PDF sat in `workspace/` for 14 minutes while the run spent
+    # its remaining budget on inspection scripts and died at the ceiling.
+    #
+    # Registered 2026-12-11: the file existed and passed 29 assertions, but NO
+    # runner referenced it, so the worker backstop had zero regression cover. It
+    # dispatches itself into the deer-flow container (the worker under test lives
+    # in the shipped image) and exits 2 when the container or venv is absent.
+    'scripts/test-delivery-backstop.ps1'
     # ONE lane-by-lane verdict over the whole stack: pai, mcp, deer-flow, frontend,
     # openviking, ocr-service, qm. It exists because the three scripts above each
     # prove ONE pipeline deeply, and nothing reported whether every lane is even
@@ -725,6 +736,16 @@ $liveStackGates = @(
     # that image is not present.
     'scripts/test-officecli-mcp.ps1'
     'scripts/test-format-coverage-e2e.ps1'
+    # THE DEPLOYED CONTRACT, registered 2026-12-11. The 404 fix for a missing
+    # matter was correct in source and compiled clean while the RUNNING image still
+    # answered 500, because the image predated the handler change by a day. Nothing
+    # saw it: the only other assertion on this behaviour is an `#[ignore]`d Rust
+    # test that needs a migrated Postgres and never meets a live stack.
+    #
+    # A source assertion cannot detect a stale image, and a stale image is the
+    # normal state here - the release policy routes builds upstream. So the
+    # DEPLOYMENT is asserted directly, against the real ingress.
+    'scripts/test-matter-delete-contract.ps1'
     # THE EDGES, registered 2026-10-18. Every other live-stack gate here tests a
     # COMPONENT or a public endpoint. Nothing tested the LANES BETWEEN components,
     # and that is exactly where three separate defects survived a green suite:
@@ -791,6 +812,24 @@ $liveStackGates = @(
     # real broken step. -RequireLaya turns a missing laya into a failure for
     # deployments that opted in.
     'scripts/test-review-loop-journey.ps1'
+    # CLEANUP IS PART OF THE RESULT, registered 2026-12-11. Two `reviewloop-*`
+    # matters survived a gate run that reported PASS, because that journey's
+    # delete caught its own error and printed a [WARN]. The gate is fixed; this
+    # asserts the fix holds, so the swallow cannot come back quietly.
+    #
+    # It reads the gate's SOURCE rather than running it twice: the invariant is
+    # textual (does a failed delete reach a non-zero exit?), and re-running the
+    # journey to prove it would need a live stack, a redline round trip and about
+    # five minutes per attempt.
+    #
+    # The residue it exposes is real and was measured: 11 gate-created matters
+    # holding 126 documents, with no sweep anywhere in the repo. Removing them is
+    # `scripts/sweep-gate-matters.ps1` (dry run by default; -Apply deletes through
+    # the API so the cascade and the data directory go with the row).
+    'scripts/selftest-review-loop-cleanup.ps1'
+    # The sweep's own safety invariants: refuses the pinned matter by ID, honours a
+    # grace window so a concurrent run is not gutted, and cannot delete without -Apply.
+    'scripts/selftest-sweep-gate-matters.ps1'
     # UPSTREAM FEATURE REACHABILITY, registered 2026-11-30. Every other gate here
     # answers "does what we built still work?". None answers "is what we paid for
     # actually reachable?", which is exactly why v0.3.0 could bump three upstream

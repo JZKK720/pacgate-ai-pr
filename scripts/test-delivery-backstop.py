@@ -41,10 +41,17 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+# The deer-flow package lives in the backend venv at /app/backend/.venv, not on
+# the default `python3` PATH inside the container. Documenting "run inside the
+# image" was not enough: the first execution attempt (`docker exec ... python`)
+# failed with ModuleNotFoundError and exited 2, so the gate silently never ran.
+_DEER_FLOW_PYTHON = "/app/backend/.venv/bin/python"
 
 PASSED = 0
 FAILED = 0
@@ -247,7 +254,59 @@ def case_replay_real_failed_run() -> None:
             check(same, f"{name} is byte-identical (md5)")
 
 
+def _self_dispatch_into_container() -> int:
+    """Re-run this file inside the deer-flow container and return its exit code.
+
+    The worker under test (`_backstop_deliver_files`) lives in the shipped image,
+    so testing the HOST copy of the patch would prove nothing about what clients
+    run. The header always claimed this file dispatches itself; it did not, so the
+    documented invocation failed with ModuleNotFoundError and exited 2 - a gate
+    that can never run.
+    """
+    script = Path(__file__).resolve()
+    target = "/tmp/pacgate-test-delivery-backstop.py"
+    copied = subprocess.run(
+        ["docker", "cp", str(script), f"deer-flow:{target}"],
+        capture_output=True,
+        text=True,
+    )
+    if copied.returncode != 0:
+        print(f"cannot copy the test into the deer-flow container: {copied.stderr.strip()}")
+        return 2
+    try:
+        result = subprocess.run(
+            [
+                "docker", "exec", "-w", "/app/backend",
+                "-e", "PACGATE_IN_CONTAINER=1",
+                "deer-flow", _DEER_FLOW_PYTHON, target,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        return result.returncode
+    finally:
+        subprocess.run(
+            ["docker", "exec", "deer-flow", "rm", "-f", target],
+            capture_output=True,
+            text=True,
+        )
+
+
 def main() -> int:
+    if os.environ.get("PACGATE_IN_CONTAINER") != "1":
+        # Decide by capability, not by hostname: the deer-flow venv is the only
+        # place the worker module exists.
+        probe = subprocess.run(
+            ["docker", "exec", "deer-flow", _DEER_FLOW_PYTHON, "-c", "import deerflow"],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            return _self_dispatch_into_container()
+        print("cannot import deerflow.runtime.runs.worker - run inside the deer-flow image")
+        return 2
     _worker()
     cases = (
         case_stable_file_is_shipped,
