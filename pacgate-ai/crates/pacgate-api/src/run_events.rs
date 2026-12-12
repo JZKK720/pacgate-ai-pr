@@ -767,6 +767,7 @@ mod event_sink_tests {
                     content: Some("public final answer".to_string()),
                     citations: Vec::new(),
                     tool_calls_made: vec!["edit_document".to_string()],
+                    tool_calls_failed: Vec::new(),
                     max_rounds_reached: false,
                 },
             },

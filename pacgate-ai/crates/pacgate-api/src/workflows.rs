@@ -182,6 +182,29 @@ pub struct ExecuteWorkflowResponse {
     pub workflow_name: String,
     pub steps: Vec<ExecuteStepResult>,
     pub final_content: Option<String>,
+    /// True when at least one step stopped at its tool-round cap.
+    ///
+    /// A capped step still returns content, so the HTTP status stays 200 - but the
+    /// content is a fallback message, not a finished artifact. Exposing it as a
+    /// run-level flag means a caller does not have to walk every step to notice.
+    pub round_capped: bool,
+    /// True when at least one step reported an error.
+    ///
+    /// The route no longer fails the whole request when a step fails (partial results
+    /// are kept), so an HTTP 200 alone does not mean the run succeeded. This is the
+    /// flag that says otherwise without the caller walking `steps`.
+    pub failed: bool,
+    /// True when at least one step produced usable output: content present, no error,
+    /// and it did not skip the tool it declared.
+    ///
+    /// A run can be `failed: false` and still have delivered nothing - a step that
+    /// answered in prose skipped its declared tool and was filtered out of
+    /// `final_content`. Without this flag that run looks like a clean success.
+    pub delivered: bool,
+    /// Steps the workflow DECLARES.
+    pub steps_total: usize,
+    /// Steps that actually ran. Less than `steps_total` means the loop stopped early.
+    pub steps_started: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,6 +214,14 @@ pub struct ExecuteStepResult {
     pub content: Option<String>,
     pub citations: Vec<pacgate_core::CitationRef>,
     pub tools_used: Vec<String>,
+    /// The wire names of this step's tool calls that returned an error.
+    ///
+    /// `tools_used` is appended BEFORE dispatch, so it reports what was attempted.
+    /// Without this field a step whose only `generate_docx` call failed is
+    /// indistinguishable over HTTP from one that produced a document: both have
+    /// content, `error: null`, and `declared_tool_missing: false`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_failed: Vec<String>,
     /// The step's tools ran, but the agent loop hit its tool-call round cap before
     /// the model wrote a closing summary. Its side effects are real (a document was
     /// created) - only the narration is missing.
@@ -200,6 +231,20 @@ pub struct ExecuteStepResult {
     /// never again mistaken for a failed generation. See
     /// deploy/defects/DEFECT-agent-loop-max-rounds.md.
     pub max_rounds_reached: bool,
+    /// Why this step failed, when it did. `None` on a successful step.
+    ///
+    /// Without this the executor's partial-result handling was invisible over HTTP:
+    /// the workflow returned 200 with the failed step simply missing its content, so a
+    /// caller could not tell a failed step from a quiet one. The plan that introduced
+    /// the recording scoped itself to the agent crate and left this mapping behind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The step declared a tool (`step.tool`) and the turn never called it.
+    ///
+    /// A step that declares `generate_docx` and answers in prose returns content, so
+    /// the status stays 200 and no document exists. Surfacing the flag is what lets a
+    /// caller detect that shape instead of showing the prose as a result.
+    pub declared_tool_missing: bool,
 }
 
 /// Execute a workflow: load the template, run each step through AgentLoop.
@@ -290,7 +335,26 @@ pub async fn execute_workflow(
         .await
         .map_err(ApiError::from)?;
 
-    Ok(Json(ExecuteWorkflowResponse {
+    // Run-level signals, so a caller does not have to walk `steps` to decide whether
+    // the run is usable. Without `failed` and `steps_total`, "2 of 3 steps with step 2
+    // failed" and "this workflow has 2 steps" serialise identically.
+    //
+    // `steps_total` is the DECLARED count, taken before execution: a step that never
+    // ran (the loop breaks on the first failure) must still be counted, otherwise the
+    // reader cannot tell a truncated run from a short workflow.
+    let steps_total = workflow.steps.len();
+    let failed = result.steps.iter().any(|s| s.error.is_some());
+    // "Delivered" means an artifact-producing step actually SUCCEEDED, not that it
+    // tried. The predicate lives on `WorkflowResult` so the test drives this same
+    // code path rather than a copy of it.
+    let delivered = result.any_step_delivered();
+
+    let body = ExecuteWorkflowResponse {
+        round_capped: result.steps.iter().any(|s| s.max_rounds_reached),
+        failed,
+        delivered,
+        steps_total,
+        steps_started: result.steps.len(),
         workflow_name: result.workflow_name,
         steps: result
             .steps
@@ -301,11 +365,24 @@ pub async fn execute_workflow(
                 content: s.content.clone(),
                 citations: s.citations.clone(),
                 tools_used: s.tools_used.clone(),
+                tools_failed: s.tools_failed.clone(),
                 max_rounds_reached: s.max_rounds_reached,
+                error: s.error.clone(),
+                declared_tool_missing: s.declared_tool_missing,
             })
             .collect(),
         final_content: result.final_content,
-    }))
+    };
+
+    tracing::info!(
+        workflow_id = %workflow_id.as_str(),
+        steps = body.steps.len(),
+        has_output = body.final_content.is_some(),
+        round_capped = %body.round_capped,
+        "workflow execution finished"
+    );
+
+    Ok(Json(body))
 }
 
 /// Compose persona prompt for workflow execution.

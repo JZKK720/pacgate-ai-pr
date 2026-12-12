@@ -756,6 +756,15 @@ pub struct AgentTurnResult {
     pub content: Option<String>,
     pub citations: Vec<CitationRef>,
     pub tool_calls_made: Vec<String>,
+    /// The subset of `tool_calls_made` whose call RETURNED AN ERROR.
+    ///
+    /// `tool_calls_made` is extended BEFORE dispatch, so it answers "what was
+    /// attempted", not "what worked". A caller that needs the latter - the workflow
+    /// executor deciding whether a step produced an artifact - cannot derive it
+    /// from that vector alone. The loop already computes `is_error` per call, so it
+    /// records the failures here rather than changing `tool_calls_made` semantics.
+    #[serde(default)]
+    pub tool_calls_failed: Vec<String>,
     /// True when the tool-call round cap stopped the loop before the model
     /// produced a closing message.
     ///
@@ -1015,13 +1024,80 @@ struct DurableRunControl<'a> {
     cancellation: &'a dyn RunCancellation,
 }
 
+/// Maximum tool-call rounds per agent turn when nothing overrides it.
+///
+/// WAS 10. The `deliverable-docx` skill instructs the model to spend ~15-25 tool
+/// calls on a branded DOCX (figures + TOC) and to give up past 40, so 10 made the
+/// skill's own stated range unreachable: a step that followed the guidance was cut
+/// off mid-build, `max_rounds_reached` fired, and the closing summary never ran.
+/// 40 matches the point at which the skill itself says to stop and report.
+///
+/// Raise with `PACGATE_AGENT_MAX_ROUNDS`. A value that is not a positive integer is
+/// ignored with a warning rather than failing the run.
+pub const DEFAULT_MAX_TOOL_ROUNDS: u32 = 40;
+
+/// Maximum tool-call rounds for a WORKFLOW step, independent of chat.
+///
+/// `max_rounds` is one field on the shared `AgentLoop`, which the API builds once
+/// and hands to both the chat handler and the workflow executor. Raising it for
+/// workflow steps therefore also raised the ceiling for an ordinary chat turn -
+/// two different workloads with different legitimate lengths, sharing one number.
+///
+/// A workflow step is doing bounded, specified work (build the branded DOCX), so it
+/// may legitimately need the top of the skill's range. A chat turn is open-ended, so
+/// a runaway there is a different failure and should be bounded separately.
+///
+/// Defaults to the chat value so this change alters no behaviour on its own; set
+/// `PACGATE_WORKFLOW_MAX_ROUNDS` to let the two diverge.
+pub const DEFAULT_WORKFLOW_MAX_TOOL_ROUNDS: u32 = DEFAULT_MAX_TOOL_ROUNDS;
+
+fn positive_env_u32(name: &str, fallback: u32) -> u32 {
+    match std::env::var(name) {
+        Err(_) => fallback,
+        Ok(raw) => match raw.trim().parse::<u32>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                warn!(
+                    variable = name,
+                    value = %raw,
+                    fallback,
+                    "not a positive integer; using the default"
+                );
+                fallback
+            }
+        },
+    }
+}
+
+/// The workflow-step round ceiling, resolved once per call.
+pub fn workflow_max_rounds_from_env() -> u32 {
+    positive_env_u32("PACGATE_WORKFLOW_MAX_ROUNDS", DEFAULT_WORKFLOW_MAX_TOOL_ROUNDS)
+}
+
+fn max_rounds_from_env() -> u32 {
+    match std::env::var("PACGATE_AGENT_MAX_ROUNDS") {
+        Err(_) => DEFAULT_MAX_TOOL_ROUNDS,
+        Ok(raw) => match raw.trim().parse::<u32>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                warn!(
+                    value = %raw,
+                    fallback = DEFAULT_MAX_TOOL_ROUNDS,
+                    "PACGATE_AGENT_MAX_ROUNDS is not a positive integer; using the default"
+                );
+                DEFAULT_MAX_TOOL_ROUNDS
+            }
+        },
+    }
+}
+
 impl AgentLoop {
     pub fn new(router: Arc<LlmRouter>, dispatcher: Arc<ToolDispatcher>) -> Self {
         Self {
             router,
             dispatcher,
             tier: LlmTier::Main,
-            max_rounds: 10,
+            max_rounds: max_rounds_from_env(),
         }
     }
 
@@ -1093,6 +1169,34 @@ impl AgentLoop {
         .await
     }
 
+    /// Run one agent turn with an explicit tool-round ceiling for THIS call only.
+    ///
+    /// `AgentLoop::max_rounds` is one field on a loop the API builds once and shares
+    /// between chat and workflow execution, so raising it for one workload raised it
+    /// for the other. This lets a caller bound a single turn without mutating shared
+    /// state: a workflow step passes its own ceiling, and chat keeps the loop's.
+    pub async fn run_with_router_and_max_rounds(
+        &self,
+        router: &Arc<LlmRouter>,
+        history: Vec<AgentMessage>,
+        user_message: &str,
+        persona_prompt: Option<&str>,
+        matter_id: Option<&MatterId>,
+        max_rounds: u32,
+    ) -> Result<AgentTurnResult> {
+        self.run_with_router_inner(
+            router,
+            history,
+            user_message,
+            persona_prompt,
+            matter_id,
+            None,
+            None,
+            Some(max_rounds.max(1)),
+        )
+        .await
+    }
+
     /// The same turn, reporting each tool boundary.
     ///
     /// `progress` is called synchronously at every observable boundary so the
@@ -1114,6 +1218,7 @@ impl AgentLoop {
             persona_prompt,
             matter_id,
             progress,
+            None,
             None,
         )
         .await
@@ -1146,6 +1251,7 @@ impl AgentLoop {
             Some(&context.matter_id),
             None,
             Some(&control),
+            None,
         )
         .await
     }
@@ -1159,9 +1265,14 @@ impl AgentLoop {
         matter_id: Option<&MatterId>,
         progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
         control: Option<&DurableRunControl<'_>>,
+        max_rounds_override: Option<u32>,
     ) -> Result<AgentTurnResult> {
         let llm = router.get(self.tier)?;
         let tools = tool_definitions();
+        // A per-call ceiling wins over the loop's shared field, so a workflow step can
+        // be bounded independently of chat. See
+        // `DEFAULT_WORKFLOW_MAX_TOOL_ROUNDS`.
+        let max_rounds = max_rounds_override.unwrap_or(self.max_rounds);
 
         let mut messages = self.convert_history(&history);
 
@@ -1187,6 +1298,10 @@ impl AgentLoop {
         });
 
         let mut tool_calls_made = Vec::new();
+        // Names of calls that returned an error. Kept separate from
+        // `tool_calls_made`, which is appended BEFORE dispatch and therefore cannot
+        // report outcomes. See `AgentTurnResult::tool_calls_failed`.
+        let mut tool_calls_failed: Vec<String> = Vec::new();
         // Signature of the previous round's calls, to detect a runaway regeneration
         // loop. See the `identical_rounds` handling below.
         let mut last_round_sig: Option<String> = None;
@@ -1198,7 +1313,7 @@ impl AgentLoop {
         let mut last_model_text: Option<String> = None;
         let mut rounds_started = 0u32;
 
-        for round in 0..self.max_rounds {
+        for round in 0..max_rounds {
             let round_id = format!("round-{round}");
             Self::ensure_run_active(control).await?;
             Self::append_round_event(control, &round_id, AgentEventKind::RoundStart { round })
@@ -1254,6 +1369,7 @@ impl AgentLoop {
                             content: last_model_text.clone(),
                             citations,
                             tool_calls_made,
+                            tool_calls_failed,
                             max_rounds_reached: false,
                         };
                         Self::append_round_event(
@@ -1297,6 +1413,7 @@ impl AgentLoop {
                     content,
                     citations,
                     tool_calls_made,
+                    tool_calls_failed,
                     max_rounds_reached: false,
                 };
                 Self::append_round_event(
@@ -1462,6 +1579,7 @@ impl AgentLoop {
                 let is_error = result.content.get("error").is_some();
                 if is_error {
                     round_had_error = true;
+                    tool_calls_failed.push(tc.tool_name.clone());
                 }
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolEnd {
@@ -1589,13 +1707,17 @@ impl AgentLoop {
                 last_model_text
                     .filter(|t| !t.trim().is_empty())
                     .or_else(|| {
-                        Some(self.fallback_message(&tool_calls_made, consecutive_failed_rounds))
+                        Some(self.fallback_message(
+                            &tool_calls_made,
+                            consecutive_failed_rounds,
+                            max_rounds,
+                        ))
                     })
             }
         };
 
         tracing::warn!(
-            max_rounds = self.max_rounds,
+            max_rounds,
             tools = tool_calls_made.len(),
             answered = closing.is_some(),
             "agent loop stopped before a natural close; returning the turn produced so far"
@@ -1605,6 +1727,7 @@ impl AgentLoop {
             content: closing,
             citations: Vec::new(),
             tool_calls_made,
+            tool_calls_failed,
             max_rounds_reached: true,
         };
         Self::append_round_event(
@@ -1626,13 +1749,22 @@ impl AgentLoop {
     /// after the loop spent all 10 rounds. A short explanation is strictly better:
     /// it names what ran and, when rounds failed, tells the reader that some
     /// documents could not be read rather than implying there was nothing to say.
-    fn fallback_message(&self, tool_calls_made: &[String], failed_rounds: u32) -> String {
+    ///
+    /// `max_rounds` is passed in rather than read from `self`, because a per-call
+    /// override means `self.max_rounds` is no longer the number the loop stopped at;
+    /// quoting the wrong limit sends the reader looking at the wrong setting.
+    fn fallback_message(
+        &self,
+        tool_calls_made: &[String],
+        failed_rounds: u32,
+        max_rounds: u32,
+    ) -> String {
         if tool_calls_made.is_empty() {
             return "The model returned an empty response. Please retry.".to_string();
         }
         let mut message = format!(
             "The model did not produce a final answer within {} tool rounds ({} tool calls).",
-            self.max_rounds,
+            max_rounds,
             tool_calls_made.len()
         );
         if failed_rounds >= 3 {
@@ -2843,6 +2975,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_per_call_round_ceiling_does_not_change_the_loops_own_limit() {
+        // `max_rounds` is one field on a loop the API builds ONCE and shares between
+        // chat and workflow execution, so raising it for a workflow step raised the
+        // ceiling for chat. The fix is a per-call ceiling; this pins that it is
+        // genuinely per call and leaves the shared field untouched.
+        //
+        // The mock's tool calls all fail (the dispatcher is an unreachable double by
+        // design), so the loop ALSO breaks after 3 consecutive failed rounds. The
+        // override here is 2 - BELOW that threshold - so a stop at 2 can only be the
+        // cap. An override of 5 would prove nothing: 3 error rounds would stop the
+        // loop first and the assertion would pass on a loop that ignored the
+        // override entirely.
+        let (base, _hits) = spawn_tool_calling_server();
+        let router = Arc::new(test_router(&base));
+
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: dispatcher(),
+            tier: LlmTier::Main,
+            max_rounds: 10,
+        };
+
+        let turn = agent
+            .run_with_router_and_max_rounds(&router, vec![], "do the thing", None, None, 2)
+            .await
+            .expect("a capped turn is still a turn, not an error");
+
+        assert!(
+            turn.max_rounds_reached,
+            "the per-call ceiling must actually bound the loop"
+        );
+        assert_eq!(
+            turn.tool_calls_made.len(),
+            2,
+            "the loop must stop at the ceiling passed for THIS call; the loop's own 10 \
+             and the 3-failed-round break are both above it, so 2 isolates the override"
+        );
+        assert_eq!(
+            agent.max_rounds, 10,
+            "the shared field must be untouched - mutating it would raise chat's limit too"
+        );
+    }
+
     // ── Runaway regeneration detection ────────────────────────────────────────
     //
     // The round cap fix (above) turned a 500 into a delivered turn, but measurement
@@ -2997,5 +3173,93 @@ mod tests {
         assert!(!turn.max_rounds_reached, "the cap was not hit");
         assert_eq!(turn.content.as_deref(), Some("PONG"));
         assert!(turn.tool_calls_made.is_empty());
+    }
+
+    // ── The round cap must be configurable and must not sit below the skill ──
+    //
+    // The defect these tests pin: `DEFAULT_MAX_TOOL_ROUNDS` was 10 while
+    // `deliverable-docx/SKILL.md` tells the model to spend ~15-25 tool calls on a
+    // branded DOCX and to give up past 40. A step that followed the guidance was
+    // cut off mid-build, `max_rounds_reached` fired, and the closing summary never
+    // ran. The default is a product decision, so it gets a test rather than a
+    // comment.
+
+    use std::sync::Mutex;
+
+    /// Tests in one crate share the process environment. Every test that touches
+    /// `PACGATE_AGENT_MAX_ROUNDS` holds this lock; without it they interleave and
+    /// see each other's values.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Sets the env var for the duration of a test and restores the previous value
+    /// on drop, including when an assertion panics, so one failure cannot leak a
+    /// value into the rest of the run.
+    ///
+    /// Bind it to a named variable (`let _guard = ...`): `let _ = ...` drops it
+    /// immediately and the restore happens before the test body runs.
+    struct EnvGuard(Option<String>);
+
+    impl EnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var("PACGATE_AGENT_MAX_ROUNDS").ok();
+            match value {
+                Some(v) => std::env::set_var("PACGATE_AGENT_MAX_ROUNDS", v),
+                None => std::env::remove_var("PACGATE_AGENT_MAX_ROUNDS"),
+            }
+            Self(previous)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => std::env::set_var("PACGATE_AGENT_MAX_ROUNDS", previous),
+                None => std::env::remove_var("PACGATE_AGENT_MAX_ROUNDS"),
+            }
+        }
+    }
+
+    /// A poisoned lock must not turn one flaky failure into four.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // The whole point is that the constant is checkable.
+    fn the_default_round_cap_matches_what_the_skill_asks_for() {
+        // 25 is the TOP of the range the skill states for a branded DOCX build
+        // ("aim for ~15-25 tool calls"), so a default under it cannot complete a
+        // step that follows the guidance. 40 is the point the skill says to give
+        // up and report instead of building further.
+        assert!(
+            DEFAULT_MAX_TOOL_ROUNDS >= 25,
+            "the default must reach the top of the skill's stated range, was {DEFAULT_MAX_TOOL_ROUNDS}"
+        );
+        assert_eq!(DEFAULT_MAX_TOOL_ROUNDS, 40);
+    }
+
+    #[test]
+    fn a_junk_round_cap_falls_back_to_the_default() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::set(Some("banana"));
+
+        assert_eq!(max_rounds_from_env(), DEFAULT_MAX_TOOL_ROUNDS);
+    }
+
+    #[test]
+    fn zero_falls_back_to_the_default() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::set(Some("0"));
+
+        // 0 is a valid u32 but not a usable cap: the loop would never run a round.
+        assert_eq!(max_rounds_from_env(), DEFAULT_MAX_TOOL_ROUNDS);
+    }
+
+    #[test]
+    fn a_valid_round_cap_is_honoured() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::set(Some("80"));
+
+        assert_eq!(max_rounds_from_env(), 80);
     }
 }
