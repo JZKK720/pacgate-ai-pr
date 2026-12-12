@@ -42,6 +42,18 @@ pub struct StepResult {
     /// partial result with the failure named is strictly more useful to a caller.
     #[serde(default)]
     pub error: Option<String>,
+    /// True when the step declared a tool and the turn did not call it.
+    ///
+    /// A step that declares `generate_docx` and answers in prose is a SILENT
+    /// EMPTY SUCCESS: the route returns 200 and no artifact exists. Recording it
+    /// makes that state visible to a caller without changing the status code,
+    /// because some workflows legitimately answer in prose for some steps.
+    ///
+    /// `#[serde(default)]` is REQUIRED, not stylistic: `StepResult` derives
+    /// `Deserialize`, and a checkpoint or fixture written before this field
+    /// existed would otherwise fail to deserialize.
+    #[serde(default)]
+    pub declared_tool_missing: bool,
 }
 
 /// Result of executing a complete workflow.
@@ -55,8 +67,19 @@ pub struct WorkflowResult {
 
 impl WorkflowResult {
     /// Returns the output of the last step that produced content.
+    ///
+    /// Skips a step that declared a tool and answered in prose instead, matching
+    /// what `final_content_of` chose for `final_content`. The two accessors read the
+    /// same struct, and before this they disagreed: `final_content` excluded the
+    /// prose of a step that skipped its tool, while this returned it - so a caller
+    /// using the convenience accessor would get the very text the other one rejects.
+    /// No caller existed at the time of the change, which is why it went unnoticed.
     pub fn last_output(&self) -> Option<&str> {
-        self.steps.iter().rev().find_map(|s| s.content.as_deref())
+        self.steps
+            .iter()
+            .rev()
+            .filter(|s| !s.declared_tool_missing)
+            .find_map(|s| s.content.as_deref())
     }
 }
 
@@ -198,6 +221,21 @@ impl<'a> WorkflowExecutor<'a> {
 
             let (step_result, failed) = match turn_result {
                 Ok(turn_result) => {
+                    // A step declares the tool it exists to run. Nothing used to check
+                    // that the turn actually called it, so a model that answered in
+                    // prose produced a recorded success with no artifact.
+                    let declared_tool_missing =
+                        declared_tool_was_missing(&step.tool, &turn_result.tool_calls_made);
+                    if declared_tool_missing {
+                        tracing::warn!(
+                            step = i,
+                            name = %step.name,
+                            declared = %step.tool,
+                            used = ?turn_result.tool_calls_made,
+                            "step declared a tool and never called it; the answer is prose, not an artifact"
+                        );
+                    }
+
                     // Record the result
                     let step_result = StepResult {
                         step_name: step.name.clone(),
@@ -207,6 +245,7 @@ impl<'a> WorkflowExecutor<'a> {
                         tools_used: turn_result.tool_calls_made.clone(),
                         max_rounds_reached: turn_result.max_rounds_reached,
                         error: None,
+                        declared_tool_missing,
                     };
                     if turn_result.max_rounds_reached {
                         // Make it visible at the step that hit it. Without this the run
@@ -248,6 +287,9 @@ impl<'a> WorkflowExecutor<'a> {
                             tools_used: Vec::new(),
                             max_rounds_reached: false,
                             error: Some(e.to_string()),
+                            // A step that failed never got to call a tool at all, so
+                            // it did not "miss" one. The failure already covers it.
+                            declared_tool_missing: false,
                         },
                         true,
                     )
@@ -269,12 +311,14 @@ impl<'a> WorkflowExecutor<'a> {
             }
         }
 
+        let any_declared_missing = results.iter().any(|r| r.declared_tool_missing);
         let final_content = final_content_of(&results);
 
         info!(
             workflow = %workflow.name,
             steps_completed = results.len(),
             has_output = final_content.is_some(),
+            declared_tool_missing = any_declared_missing,
             "workflow execution complete"
         );
 
@@ -286,13 +330,30 @@ impl<'a> WorkflowExecutor<'a> {
     }
 }
 
-/// The last output any step produced.
+/// Whether a step declared a tool and the turn never called it.
+///
+/// `tools_used` holds the wire names the model actually called, so this is an
+/// exact comparison, not a fuzzy match. A step that declares nothing - including
+/// whitespace-only - is missing nothing.
+fn declared_tool_was_missing(declared: &str, tools_used: &[String]) -> bool {
+    !declared.trim().is_empty() && !tools_used.iter().any(|t| t == declared)
+}
+
+/// The last output any step produced, ignoring prose that stood in for an artifact.
 ///
 /// A failed step carries `content: None` and `error: Some(..)`, so it can never
 /// become the workflow's `final_content` - the failure is reported alongside the
 /// successful output rather than replacing it.
+///
+/// A step that skipped its declared tool is skipped for the same reason: its prose
+/// is precisely the thing that was mistaken for a result. If every step is prose
+/// this returns `None`, which is the honest answer and what `has_output = false`
+/// reports.
 fn final_content_of(steps: &[StepResult]) -> Option<String> {
-    steps.iter().rev().find_map(|r| r.content.clone())
+    steps
+        .iter()
+        .rev()
+        .find_map(|r| if r.declared_tool_missing { None } else { r.content.clone() })
 }
 
 /// Whether a step's turn error is a user's cancellation rather than a step failure.
@@ -412,6 +473,7 @@ mod tests {
             tools_used: vec!["generate_docx".to_string()],
             max_rounds_reached: false,
             error: None,
+            declared_tool_missing: false,
         }
     }
 
@@ -425,7 +487,107 @@ mod tests {
             tools_used: Vec::new(),
             max_rounds_reached: false,
             error: Some(error.to_string()),
+            declared_tool_missing: false,
         }
+    }
+
+    /// A step that answered in prose instead of calling the tool it declares.
+    fn prose_instead_of_the_tool(name: &str, content: &str) -> StepResult {
+        StepResult {
+            step_name: name.to_string(),
+            tool: "generate_docx".to_string(),
+            content: Some(content.to_string()),
+            citations: Vec::new(),
+            tools_used: vec!["list_documents".to_string(), "kb_search".to_string()],
+            max_rounds_reached: false,
+            error: None,
+            declared_tool_missing: true,
+        }
+    }
+
+    #[test]
+    fn a_step_that_skipped_its_declared_tool_is_flagged() {
+        // Measured 2026-10-22: this exact shape - declares `generate_docx`, calls
+        // `list_documents` and `kb_search`, answers in prose - returned HTTP 200
+        // with no document. The flag is the only in-band signal that distinguishes
+        // it from a real result.
+        let result = prose_instead_of_the_tool("1. 项目概况表编制", "Here is an overview...");
+
+        assert!(
+            result.declared_tool_missing,
+            "a step that never called its declared tool must be flagged"
+        );
+        assert!(
+            declared_tool_was_missing(&result.tool, &result.tools_used),
+            "the flag must agree with the tools the step actually called"
+        );
+        assert!(
+            !result.tools_used.iter().any(|t| t == "generate_docx"),
+            "the premise of the test is that the declared tool was not called"
+        );
+    }
+
+    #[test]
+    fn a_step_that_called_its_declared_tool_is_not_flagged() {
+        let result = succeeded("1. Generate project overview", "Created project-overview.docx");
+
+        assert!(
+            !result.declared_tool_missing,
+            "a step that called its declared tool is not missing anything"
+        );
+        assert!(!declared_tool_was_missing(&result.tool, &result.tools_used));
+        assert!(result.tools_used.iter().any(|t| t == "generate_docx"));
+    }
+
+    #[test]
+    fn an_empty_declared_tool_is_never_flagged() {
+        // A step that declares no tool is not missing one, and whitespace is not a
+        // declaration. Such a step legitimately answers in prose.
+        assert!(!declared_tool_was_missing("", &["kb_search".to_string()]));
+        assert!(!declared_tool_was_missing("   ", &["kb_search".to_string()]));
+        assert!(!declared_tool_was_missing("", &[]));
+
+        // The same step, carried through the struct, is not flagged either.
+        let result = StepResult {
+            step_name: "1. Advisory".to_string(),
+            tool: String::new(),
+            content: Some("prose is the expected output here".to_string()),
+            citations: Vec::new(),
+            tools_used: vec!["kb_search".to_string()],
+            max_rounds_reached: false,
+            error: None,
+            declared_tool_missing: false,
+        };
+        assert!(!result.declared_tool_missing);
+    }
+
+    #[test]
+    fn final_content_skips_prose_that_stood_in_for_an_artifact() {
+        // The last step answered in prose instead of producing its document. That
+        // prose is exactly what was mistaken for a result, so the real artifact from
+        // the earlier step wins.
+        let results = vec![
+            succeeded("1. Generate the overview", "created overview.docx"),
+            prose_instead_of_the_tool("2. Summarize", "I have listed the documents..."),
+        ];
+
+        assert_eq!(
+            final_content_of(&results).as_deref(),
+            Some("created overview.docx")
+        );
+    }
+
+    #[test]
+    fn an_all_prose_workflow_reports_no_final_content() {
+        let results = vec![
+            prose_instead_of_the_tool("1. Generate the overview", "prose one"),
+            prose_instead_of_the_tool("2. Summarize", "prose two"),
+        ];
+
+        assert!(
+            final_content_of(&results).is_none(),
+            "every step skipped its tool, so there is no artifact to report"
+        );
     }
 
     #[test]
@@ -483,5 +645,44 @@ mod tests {
         // failed step, because stopping the workflow is not what the user asked for.
         let ordinary = pacgate_core::PacgateError::Internal(anyhow::anyhow!("provider returned 500"));
         assert!(!is_run_cancelled(&ordinary));
+    }
+
+    /// `final_content` and `last_output()` read the same struct and must agree.
+    ///
+    /// They did not: `final_content` excluded the prose of a step that skipped its
+    /// declared tool, while `last_output()` returned it. No caller existed, so nothing
+    /// broke - which is exactly how two accessors drift into a trap for the next one.
+    #[test]
+    fn last_output_and_final_content_agree_on_a_prose_only_workflow() {
+        let steps = vec![
+            prose_instead_of_the_tool("overview", "I have gathered the relevant context."),
+        ];
+        let result = WorkflowResult {
+            workflow_name: "probe".to_string(),
+            final_content: final_content_of(&steps),
+            steps,
+        };
+        assert_eq!(result.final_content, None, "prose is not a deliverable");
+        assert_eq!(
+            result.last_output(),
+            result.final_content.as_deref(),
+            "last_output() must agree with final_content, not contradict it"
+        );
+    }
+
+    /// The same, for a workflow where a real step follows the prose step.
+    #[test]
+    fn last_output_and_final_content_agree_when_a_real_step_follows() {
+        let steps = vec![
+            prose_instead_of_the_tool("gather", "Context collected."),
+            succeeded("generate", "the real document body"),
+        ];
+        let result = WorkflowResult {
+            workflow_name: "probe".to_string(),
+            final_content: final_content_of(&steps),
+            steps,
+        };
+        assert_eq!(result.final_content.as_deref(), Some("the real document body"));
+        assert_eq!(result.last_output(), result.final_content.as_deref());
     }
 }
