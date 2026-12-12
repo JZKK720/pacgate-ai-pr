@@ -739,6 +739,30 @@ QM_PUBLIC_URL=$qmPublicUrl
     }
     Write-Host "[OK] Sandbox built" -ForegroundColor Green
 
+    # 8-keep. Give the sandbox image an OWNER, or it will be pruned.
+    #
+    # MEASURED 2026-12-12: the 5.0 GB image vanished between sessions and nothing
+    # noticed until a qm tool ran. The cause was not our tooling - no script here
+    # prunes - it was that SANDBOX_BACKEND=local destroys its container between
+    # turns, leaving the image unreferenced. An unreferenced image is what Docker
+    # Desktop's own reclaim, a host cleanup, or a human freeing space collects.
+    #
+    # A stopped holder container makes it unattractive to `docker image prune -a`.
+    # Verified with a positive control: an unreferenced test image was deleted by
+    # the same prune that left this one intact. The holder runs nothing; qm still
+    # provisions and destroys its own per-scope containers.
+    # $PSScriptRoot is <repo>\deploy\client-bundle, so the repo root is two up.
+    $keeper = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/ensure-qm-sandbox.ps1'
+    if (Test-Path -LiteralPath $keeper) {
+        & $keeper -StagedDir $PSScriptRoot
+        if ($LASTEXITCODE -ne 0) {
+            # Not fatal: the stack works until a prune removes the image, and this
+            # install is otherwise complete. Say so loudly rather than aborting.
+            Write-Host "[WARN] could not establish the sandbox image holder; a prune may remove the image." -ForegroundColor Yellow
+            Write-Host "       Re-run: $keeper" -ForegroundColor DarkGray
+        }
+    }
+
     # 8a-1. The docker CLI the core shells (plan 025: the local sandbox backend
     # runs the docker CLI INSIDE the core container via a socket mount; the
     # Alpine core ships no client). compose.qm.yaml mounts
