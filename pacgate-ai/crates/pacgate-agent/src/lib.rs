@@ -1015,13 +1015,42 @@ struct DurableRunControl<'a> {
     cancellation: &'a dyn RunCancellation,
 }
 
+/// Maximum tool-call rounds per agent turn when nothing overrides it.
+///
+/// WAS 10. The `deliverable-docx` skill instructs the model to spend ~15-25 tool
+/// calls on a branded DOCX (figures + TOC) and to give up past 40, so 10 made the
+/// skill's own stated range unreachable: a step that followed the guidance was cut
+/// off mid-build, `max_rounds_reached` fired, and the closing summary never ran.
+/// 40 matches the point at which the skill itself says to stop and report.
+///
+/// Raise with `PACGATE_AGENT_MAX_ROUNDS`. A value that is not a positive integer is
+/// ignored with a warning rather than failing the run.
+pub const DEFAULT_MAX_TOOL_ROUNDS: u32 = 40;
+
+fn max_rounds_from_env() -> u32 {
+    match std::env::var("PACGATE_AGENT_MAX_ROUNDS") {
+        Err(_) => DEFAULT_MAX_TOOL_ROUNDS,
+        Ok(raw) => match raw.trim().parse::<u32>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                warn!(
+                    value = %raw,
+                    fallback = DEFAULT_MAX_TOOL_ROUNDS,
+                    "PACGATE_AGENT_MAX_ROUNDS is not a positive integer; using the default"
+                );
+                DEFAULT_MAX_TOOL_ROUNDS
+            }
+        },
+    }
+}
+
 impl AgentLoop {
     pub fn new(router: Arc<LlmRouter>, dispatcher: Arc<ToolDispatcher>) -> Self {
         Self {
             router,
             dispatcher,
             tier: LlmTier::Main,
-            max_rounds: 10,
+            max_rounds: max_rounds_from_env(),
         }
     }
 
@@ -2997,5 +3026,93 @@ mod tests {
         assert!(!turn.max_rounds_reached, "the cap was not hit");
         assert_eq!(turn.content.as_deref(), Some("PONG"));
         assert!(turn.tool_calls_made.is_empty());
+    }
+
+    // ── The round cap must be configurable and must not sit below the skill ──
+    //
+    // The defect these tests pin: `DEFAULT_MAX_TOOL_ROUNDS` was 10 while
+    // `deliverable-docx/SKILL.md` tells the model to spend ~15-25 tool calls on a
+    // branded DOCX and to give up past 40. A step that followed the guidance was
+    // cut off mid-build, `max_rounds_reached` fired, and the closing summary never
+    // ran. The default is a product decision, so it gets a test rather than a
+    // comment.
+
+    use std::sync::Mutex;
+
+    /// Tests in one crate share the process environment. Every test that touches
+    /// `PACGATE_AGENT_MAX_ROUNDS` holds this lock; without it they interleave and
+    /// see each other's values.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Sets the env var for the duration of a test and restores the previous value
+    /// on drop, including when an assertion panics, so one failure cannot leak a
+    /// value into the rest of the run.
+    ///
+    /// Bind it to a named variable (`let _guard = ...`): `let _ = ...` drops it
+    /// immediately and the restore happens before the test body runs.
+    struct EnvGuard(Option<String>);
+
+    impl EnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var("PACGATE_AGENT_MAX_ROUNDS").ok();
+            match value {
+                Some(v) => std::env::set_var("PACGATE_AGENT_MAX_ROUNDS", v),
+                None => std::env::remove_var("PACGATE_AGENT_MAX_ROUNDS"),
+            }
+            Self(previous)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => std::env::set_var("PACGATE_AGENT_MAX_ROUNDS", previous),
+                None => std::env::remove_var("PACGATE_AGENT_MAX_ROUNDS"),
+            }
+        }
+    }
+
+    /// A poisoned lock must not turn one flaky failure into four.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // The whole point is that the constant is checkable.
+    fn the_default_round_cap_matches_what_the_skill_asks_for() {
+        // 25 is the TOP of the range the skill states for a branded DOCX build
+        // ("aim for ~15-25 tool calls"), so a default under it cannot complete a
+        // step that follows the guidance. 40 is the point the skill says to give
+        // up and report instead of building further.
+        assert!(
+            DEFAULT_MAX_TOOL_ROUNDS >= 25,
+            "the default must reach the top of the skill's stated range, was {DEFAULT_MAX_TOOL_ROUNDS}"
+        );
+        assert_eq!(DEFAULT_MAX_TOOL_ROUNDS, 40);
+    }
+
+    #[test]
+    fn a_junk_round_cap_falls_back_to_the_default() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::set(Some("banana"));
+
+        assert_eq!(max_rounds_from_env(), DEFAULT_MAX_TOOL_ROUNDS);
+    }
+
+    #[test]
+    fn zero_falls_back_to_the_default() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::set(Some("0"));
+
+        // 0 is a valid u32 but not a usable cap: the loop would never run a round.
+        assert_eq!(max_rounds_from_env(), DEFAULT_MAX_TOOL_ROUNDS);
+    }
+
+    #[test]
+    fn a_valid_round_cap_is_honoured() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::set(Some("80"));
+
+        assert_eq!(max_rounds_from_env(), 80);
     }
 }
