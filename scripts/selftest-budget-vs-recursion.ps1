@@ -39,8 +39,20 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 }
 
 # Measured constants, named so a future change has one place to update.
-$SUPER_STEPS_PER_TURN = 15.94   # thread 46be0b39: 5165 nodes / 324 turns
-$TOKENS_PER_TURN      = 30700   # mean over 295 logged turns / 9.28M
+#
+# CORRECTED 2026-12-12 after an adversarial re-read. The earlier value was 15.94,
+# taken from thread 46be0b39 (5165 nodes / 324 turns). That is super-steps per
+# AGENT TURN, and this gate was multiplying it against CALLS. Two different
+# quantities were being divided and the result looked authoritative.
+#
+# Re-derived from runs that ACTUALLY hit the ceiling, which is the only direct
+# evidence: four `recursion_capped` runs stopped at 135-146 calls against
+# recursion_limit 2000, i.e. ~14.5 super-steps per call. The difference matters:
+# 2000 / 15.94 = 125, but 2000 / 14.5 = 138 - and the deepest SUCCESSFUL build on
+# this box used 148 calls. So the gate's previous arithmetic understated how deep a
+# run can actually go before recursion binds.
+$SUPER_STEPS_PER_CALL = 14.5
+$TOKENS_PER_CALL      = 30338   # mean over the deepest successful run (4,489,981 / 148)
 
 $text = Get-Content -LiteralPath $ConfigPath -Raw
 
@@ -53,17 +65,17 @@ if (-not $budget.Success) { Write-Host '  [skip] no top-level token_budget in th
 $recLimit = [int]$rec.Groups[1].Value
 $maxTokens = [int64]$budget.Groups[1].Value
 
-$turnsAllowedByRecursion = $recLimit / $SUPER_STEPS_PER_TURN
-$turnsAllowedByBudget = $maxTokens / $TOKENS_PER_TURN
+$callsAllowedByRecursion = $recLimit / $SUPER_STEPS_PER_CALL
+$callsAllowedByBudget = $maxTokens / $TOKENS_PER_CALL
 
-Write-Host ("  recursion_limit {0}  -> {1:N0} agent turns" -f $recLimit, $turnsAllowedByRecursion) -ForegroundColor DarkGray
-Write-Host ("  token_budget {0:N0} -> {1:N0} agent turns" -f $maxTokens, $turnsAllowedByBudget) -ForegroundColor DarkGray
+Write-Host ("  recursion_limit {0}  -> {1:N0} LLM calls" -f $recLimit, $callsAllowedByRecursion) -ForegroundColor DarkGray
+Write-Host ("  token_budget {0:N0} -> {1:N0} LLM calls" -f $maxTokens, $callsAllowedByBudget) -ForegroundColor DarkGray
 
-if ($turnsAllowedByBudget -ge $turnsAllowedByRecursion) {
-    Pass ("the budget allows {0:N0} turns >= recursion's {1:N0}, so recursion binds first and the budget never truncates a build" -f $turnsAllowedByBudget, $turnsAllowedByRecursion)
+if ($callsAllowedByBudget -ge $callsAllowedByRecursion) {
+    Pass ("the budget allows {0:N0} calls >= recursion's {1:N0}, so a run stops at the step limit rather than the budget" -f $callsAllowedByBudget, $callsAllowedByRecursion)
 } else {
-    Fail ("the budget binds at {0:N0} turns, BEFORE recursion's {1:N0}. A run dies at the budget with steps left, which is what 'raises recursion but still caps at ~65 turns' means" -f $turnsAllowedByBudget, $turnsAllowedByRecursion)
-    Write-Host ("        Fix: max_tokens >= recursion_limit / {0} * {1:N0}, i.e. >= {2:N0}" -f $SUPER_STEPS_PER_TURN, $TOKENS_PER_TURN, [math]::Ceiling($turnsAllowedByRecursion * $TOKENS_PER_TURN)) -ForegroundColor DarkGray
+    Fail ("the budget binds at {0:N0} turns, BEFORE recursion's {1:N0}. A run dies at the budget with steps left, which is what 'raises recursion but still caps at ~65 turns' means" -f $callsAllowedByBudget, $callsAllowedByRecursion)
+    Write-Host ("        Fix: max_tokens >= recursion_limit / {0} * {1:N0}, i.e. >= {2:N0}" -f $SUPER_STEPS_PER_CALL, $TOKENS_PER_CALL, [math]::Ceiling($callsAllowedByRecursion * $TOKENS_PER_CALL)) -ForegroundColor DarkGray
 }
 
 Write-Host ''

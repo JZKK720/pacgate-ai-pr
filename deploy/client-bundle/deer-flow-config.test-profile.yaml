@@ -965,7 +965,7 @@ guardrails:
 # document-building run has no cost ceiling at all.
 token_budget:
   enabled: true
-  max_tokens: 5000000
+  max_tokens: 6000000
   warn_threshold: 0.8
   hard_stop_threshold: 1.0
 
