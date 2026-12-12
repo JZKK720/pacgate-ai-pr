@@ -538,13 +538,27 @@ try {
     # command is the honest fix; pretending the docs are fine is not.
     $orphaned = @(
         @{ Md = 'deploy/AIPC-DEPLOYMENT-HANDBOOK.md';    Pdf = 'deploy/AIPC-DEPLOYMENT-HANDBOOK.pdf' },
-        @{ Md = 'deploy/AIPC-DEPLOYMENT-HANDBOOK-ZH.md'; Pdf = 'deploy/AIPC-DEPLOYMENT-HANDBOOK-ZH.pdf' }
+        @{ Md = 'deploy/AIPC-DEPLOYMENT-HANDBOOK-ZH.md'; Pdf = 'deploy/AIPC-DEPLOYMENT-HANDBOOK-ZH.pdf' },
+        # DEPLOYMENT-GUIDE.md is bumped by this script too (see $targets above) but
+        # was MISSING from this list, so the 0.3.21 bump (061d6c2) rewrote every pin
+        # in the guide and printed no instruction for it. `test-pdf-freshness` then
+        # failed on deploy/DEPLOYMENT-GUIDE.pdf with nothing in the bump output to
+        # explain why - the same silent-omission shape as 0.2.32 and 0.2.33.
+        @{ Md = 'deploy/DEPLOYMENT-GUIDE.md';            Pdf = 'deploy/DEPLOYMENT-GUIDE.pdf' }
     ) | Where-Object { Test-Path $_.Md }
 
     if ($orphaned.Count -gt 0) {
         Write-Output '  ACTION REQUIRED - this bump edited handbook sources; their PDFs are now stale:'
         foreach ($o in $orphaned) {
-            Write-Output "    python safe_markdown_to_pdf.py $($o.Md) $($o.Pdf)"
+            # Two renderers, because they are not interchangeable: the AIPC handbook
+            # needs the Chrome path (embedded fonts, correct CJK glyphs), while the
+            # deployment guide is a reportlab render. Using safe_markdown_to_pdf for
+            # the handbook loses every glyph in a client viewer (measured 2026-11-28).
+            if ($o.Md -like '*AIPC-DEPLOYMENT-HANDBOOK*') {
+                Write-Output "    .venv\Scripts\python.exe deploy/handbooks/render_handbooks.py --name aipc"
+                break
+            }
+            Write-Output "    .venv\Scripts\python.exe safe_markdown_to_pdf.py $($o.Md) $($o.Pdf)"
         }
         Write-Output '    then copy both into deploy/client-delivery/docs/ (test-pdf-freshness'
         Write-Output '    requires the copies to stay byte-identical to the originals).'

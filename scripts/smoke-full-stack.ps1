@@ -9,6 +9,7 @@
 # Exit: 0 = every reachable lane passed. 1 = a lane FAILED. 2 = not runnable.
 
 $ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'lib/PgQuery.ps1')
 $script:pass = 0; $script:fail = 0; $script:skip = 0
 
 function Ok($m)   { Write-Host "    [PASS] $m" -ForegroundColor Green;  $script:pass++ }
@@ -218,8 +219,7 @@ else {
     # The matter id is taken from the deployment, not invented: a mint against a
     # matter that does not exist is a 400 by design, which would look like a
     # broken route.
-    $matterId = (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c `
-        "SELECT matter_id FROM kb_chunks GROUP BY matter_id ORDER BY count(*) DESC LIMIT 1;" 2>&1 | Out-String).Trim()
+    $matterId = Invoke-PsqlScalar -Query 'SELECT matter_id FROM kb_chunks GROUP BY matter_id ORDER BY count(*) DESC LIMIT 1;'
 
     $loginBody = @{ email = $adminEmail; password = $adminPassword } | ConvertTo-Json -Compress
     $loginRaw = (Invoke-CurlAnonJson -Method POST -Url 'http://localhost:8089/pacgate/api/auth/login' -Body $loginBody -MaxTime 20 2>&1 | Out-String)
@@ -235,8 +235,7 @@ else {
         # The actor user id is read from the SAME database the API trusts, rather
         # than invented: a mint now requires a provisioned account, because the
         # token's claims carry that id into documents.owner_id and audit_log.
-        $actorUserId = (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c `
-            "SELECT id FROM users WHERE email = '$adminEmail' LIMIT 1;" 2>&1 | Out-String).Trim()
+        $actorUserId = Invoke-PsqlScalar -Query "SELECT id FROM users WHERE email = '$adminEmail' LIMIT 1;"
         if (-not $actorUserId) {
             Skip 'service-token mint (could not resolve the admin user id for the token actor)'
             $mintBody = $null
@@ -363,7 +362,7 @@ if ($aguiOn -notin @('1', 'true', 'yes')) {
             $aguiErr = $aguiLoginRaw.Substring(0, [Math]::Min(160, $aguiLoginRaw.Length))
             Bad ("AG-UI: could not authenticate for the AG-UI probe ($aguiErr)")
         } else {
-            $matterRow = (docker exec pacgate-db psql -U pacgate -d pacgate -t -A -c 'select id from matters order by created_at desc limit 1;' 2>&1 | Out-String).Trim()
+            $matterRow = Invoke-PsqlScalar -Query 'select id from matters order by created_at desc limit 1;'
             if (-not $matterRow) {
                 Skip 'AG-UI (no matter to stream against)'
             } else {

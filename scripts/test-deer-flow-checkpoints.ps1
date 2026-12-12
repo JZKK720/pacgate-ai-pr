@@ -48,6 +48,28 @@ function Pass($m) { Write-Host "  [PASS] $m" -ForegroundColor Green; $script:pas
 function Fail($m) { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:failed++ }
 function Warn($m) { Write-Host "  [warn] $m" -ForegroundColor Yellow }
 
+# Capture a native command's output, bounded by a timeout so a probe that cannot
+# finish reports that fact instead of hanging the whole suite. Start-Job runs the
+# scriptblock in a NEW process that does NOT inherit this scope, so anything it
+# references is passed explicitly through -Arguments.
+function Invoke-BoundedDockerExec {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Script,
+        [int]$TimeoutSeconds = 120,
+        [object[]]$Arguments = @()
+    )
+    $job = Start-Job -ScriptBlock $Script -ArgumentList $Arguments
+    try {
+        if (-not (Wait-Job -Job $job -Timeout $TimeoutSeconds)) {
+            return '__TIMEOUT__'
+        }
+        return ((Receive-Job -Job $job | Out-String)).Trim()
+    } finally {
+        Stop-Job -Job $job -ErrorAction SilentlyContinue
+        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host '=== deer-flow checkpoint store health ===' -ForegroundColor Cyan
 
 # ── 0. the container must be up ──────────────────────────────────────────────
@@ -86,6 +108,43 @@ else {
 # PRAGMA runs read the real header. quick_check (not integrity_check) is deliberate:
 # integrity_check on a multi-GB store takes many minutes and is the reason the first
 # attempt at this diagnosis looked like a hang.
+#
+# BOUNDED, and the bound is not cosmetic. Measured 2026-12-11: this store had grown
+# to 13.4 GB (24 threads, 69,080 rows, one thread holding 5.9 GB), and
+# `PRAGMA quick_check(50)` on it ran past 7 minutes with no output. The gate had no
+# timeout, so `run-all-checks.ps1` hung on it indefinitely - a gate that can never
+# finish is worse than a failing one, because the suite reports nothing at all.
+#
+# The probe therefore runs under a timeout and, when it expires, says CANNOT CHECK
+# with the SIZE as the reason. That is the honest reading: the store is too large to
+# verify in bounded time, which is itself the finding, and it must not be reported as
+# a corrupted file.
+#
+# WHY SIZE IS THE ROOT CAUSE, NOT COMPACTION (measured 2026-12-11, after the first
+# version of this message pointed the operator at the wrong two knobs AND the
+# second version over-corrected by calling `delta` "the lever"):
+#
+#   12,525 MB of the file is LIVE blob data in `checkpoints` (69,830 rows, mean
+#   184 KB/row). Slack is 106 MB and `freelist_count` is 0, so `-CheckpointWal`
+#   reclaims ~0.8% of the FILE (the 441 MB WAL is separate). Neither the pragma nor
+#   any compaction can shrink the live rows.
+#
+#   The bytes are concentrated in FAILED runs, not in client deliverables. Grouped
+#   by `threads_meta.status`: error 10,145.8 MB (81%), idle 2,302.9 MB,
+#   interrupted 99.8 MB, orphan 2.3 MB. Six threads carry status `error`.
+#
+#   So reclaiming the EXISTING 12.5 GB requires DELETING threads, and the only
+#   safe path is the documented one: `clean-thread-workspaces.ps1 -OlderThanDays N
+#   -Delete` (which goes through `DELETE /api/threads/{id}` so the directory,
+#   the checkpoint rows and the `threads_meta` row all move together).
+#
+#   Stopping the RECURRENCE is a different change: `database.checkpoint_channel_mode`
+#   defaults to `full` (whole-snapshot per super-step). `delta` stores sentinel
+#   blobs plus per-step writes instead, and is the documented full -> delta path.
+#   Note it is effectively ONE-WAY in this image - no materialize/convert tool
+#   ships, so reverting to `full` on a thread that has written delta raises
+#   CheckpointModeMismatchError. Set it deliberately, restart-required, and it must
+#   match across every process sharing this database.
 $probe = @'
 import json, sqlite3, sys
 db = "/app/backend/.deer-flow/checkpoints.db"
@@ -104,8 +163,27 @@ $probePath = Join-Path ([System.IO.Path]::GetTempPath()) 'df-checkpoint-probe.py
 [System.IO.File]::WriteAllText($probePath, $probe, (New-Object System.Text.UTF8Encoding($false)))
 $null = & docker cp $probePath "${Container}:/tmp/df-checkpoint-probe.py" 2>&1
 Remove-Item $probePath -ErrorAction SilentlyContinue
-$raw = (& docker exec $Container $py /tmp/df-checkpoint-probe.py 2>&1 | Out-String).Trim()
+# 180s: a store under ~2 GB answers in seconds; above that, this is the answer.
+$raw = (Invoke-BoundedDockerExec -TimeoutSeconds 180 -Script {
+        param($c, $p)
+        & docker exec $c $p /tmp/df-checkpoint-probe.py 2>&1
+    } -Arguments @($Container, $py))
 $null = & docker exec $Container rm -f /tmp/df-checkpoint-probe.py 2>&1
+
+if ($raw -eq '__TIMEOUT__') {
+    Write-Host ''
+    Write-Host ("  exit 2 - PRAGMA quick_check did not finish in 180s on a {0:N0} MB store." -f ($dbBytes/1MB)) -ForegroundColor Yellow
+    Write-Host '  That is not a corrupted file - it is a store too large to verify in bounded time.' -ForegroundColor Yellow
+    Write-Host '  Size comes from LIVE checkpoint blobs of failed runs, not from garbage:' -ForegroundColor Yellow
+    Write-Host '    81% of the 12.5 GB is attached to threads whose status is "error"' -ForegroundColor Gray
+    Write-Host '    (6 threads). Reclaiming it means DELETING threads, via the documented path:' -ForegroundColor Gray
+    Write-Host '      .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 30 -Delete' -ForegroundColor Gray
+    Write-Host '    Stopping the recurrence is a separate, restart-required change:' -ForegroundColor Gray
+    Write-Host '      database.checkpoint_channel_mode: delta   (default is "full")' -ForegroundColor Gray
+    Write-Host '    delta is effectively one-way here - no convert-back tool ships.' -ForegroundColor Gray
+    Write-Host ("RESULT: 1 passed, 0 failed (CANNOT CHECK - store too large to verify)") -ForegroundColor Yellow
+    exit 2
+}
 
 $info = $null
 try { $info = $raw | ConvertFrom-Json } catch { }

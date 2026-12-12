@@ -384,6 +384,117 @@ if ($StaticOnly) {
     }
 
     # ---------------------------------------------------------------------------
+    # Q4. The running containers were created from THIS deployment tree.
+    #
+    # WHY THIS EXISTS (measured 2026-12-11). Q3 compares env values only, so a stack
+    # created from a DIFFERENT CLONE of this repo passes every check above while
+    # serving files this tree does not own. That is not hypothetical: the live
+    # co-working stack carried the compose label
+    #   com.docker.compose.project.working_dir = ...\pacgate-ai-pr-model-roster\...
+    # so every bind mount resolved into a sibling clone. Nothing in this repo could
+    # see it, because both trees happened to be byte-identical when measured.
+    #
+    # Content decides, not the path. Identical bytes from another clone is a tick-over
+    # hazard (edit this tree and the stack ignores you), so it warns. Diverged bytes
+    # are live drift, so they fail. Warning on the path alone would fire on a harmless
+    # parallel checkout; failing on it alone would demand a restart that changes nothing.
+    #
+    # WHY THE COMPARE GOES THROUGH THE CONTAINER. The first version of this check
+    # compared host paths and reported dead-path FAILs that were its own bug: Docker Desktop
+    # does not hand back a Windows path, it hands back its VM namespace
+    # (/run/desktop/mnt/host/c/...), which GetFullPath faithfully mangled into
+    # C:\run\desktop\... and then called dead. Mount SOURCES are therefore not
+    # comparable here; mount DESTINATIONS are stable, and the container can hash its own
+    # view of them. So: read destination -> relative source from the compose file, hash
+    # inside the container, hash the same relative path here, compare the bytes.
+    # ---------------------------------------------------------------------------
+    Write-Host ''
+    Write-Host 'Q4  running qm containers serve the files this tree ships' -ForegroundColor Cyan
+
+    # Relative host source -> container destination, for every bind that ships from this
+    # tree. Absolute sources (/var/run/docker.sock) carry no content of ours.
+    $bindMap = @{}
+    $composeText = if (Test-Path -LiteralPath $composePath) { Get-Content -LiteralPath $composePath -Raw } else { '' }
+    foreach ($bm in [regex]::Matches($composeText, '(?m)^\s*-\s*(?<src>\./[^:\r\n]+):(?<dst>/[^:\r\n]+)')) {
+        $bindMap[$bm.Groups['dst'].Value.Trim()] = $bm.Groups['src'].Value.Trim()
+    }
+
+    # Both sides must emit the identical shape or the digests can never agree:
+    # "<sha256> <path>" lines, path relative to the root being hashed, byte-sorted by path.
+    # The first attempt hashed `find | sort | sha256sum` inside the container and a
+    # PowerShell pipeline here, which differ by construction and produced two phantom
+    # FAILs on files that were in fact identical.
+    function Get-ContentListing([string]$dir) {
+        $root = (Resolve-Path -LiteralPath $dir).Path
+        @(Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue |
+            ForEach-Object { [pscustomobject]@{
+                p = $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+                h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() } } |
+            Sort-Object { $_.p } -CaseSensitive |
+            ForEach-Object { "$($_.h) $($_.p)" })
+    }
+
+    $probed = 0
+    $compared = 0
+    foreach ($cname in @($running | Where-Object { $_ -like 'qm-pacgate-*' } | Sort-Object)) {
+        $probed++
+        $wd = docker inspect $cname --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>$null
+        if ($wd -and ($wd.TrimEnd('\', '/') -ine $staged.TrimEnd('\', '/'))) {
+            Write-Warn "$cname records $wd as its compose tree; this deployment stages $staged"
+        }
+
+        # Only the binds THIS container actually carries. Applying the whole map to every
+        # container reported pg as unable to read six paths it never mounts.
+        $mounts = @(docker inspect $cname --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Destination}}{{"\n"}}{{end}}{{end}}' 2>$null |
+            Where-Object { $_ })
+        $seen = 0
+        foreach ($dst in $mounts) {
+            if (-not $bindMap.ContainsKey($dst)) { continue }
+            $mine = Join-Path $staged ($bindMap[$dst] -replace '^\./', '' -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $mine)) {
+                Write-Fail "$cname mounts $dst from $($bindMap[$dst]), which this deployment does not have"
+                $seen++
+                continue
+            }
+            $seen++
+            $compared++
+            if ((Get-Item -LiteralPath $mine).PSIsContainer) {
+                $hostListing = Get-ContentListing $mine
+                $inner = "cd '$dst' && find . -type f | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' ""`$(sha256sum ""`$f"" | cut -d' ' -f1)"" ""`$f""; done"
+                $liveListing = @(docker exec $cname sh -c $inner 2>$null | Where-Object { $_ })
+                if ($liveListing.Count -eq 0) {
+                    Write-Fail "$cname serves an empty $dst while this tree ships $($hostListing.Count) file(s) from $($bindMap[$dst])"
+                } elseif ($liveListing.Count -ne $hostListing.Count) {
+                    Write-Fail "$cname serves $($liveListing.Count) file(s) at $dst but this tree ships $($hostListing.Count) from $($bindMap[$dst])"
+                } else {
+                    $delta = @(Compare-Object $hostListing $liveListing)
+                    if ($delta.Count -eq 0) {
+                        Write-Pass "$cname : $dst matches $($bindMap[$dst]) ($($hostListing.Count) file(s))"
+                    } else {
+                        Write-Fail "$cname serves different content at $dst than $($bindMap[$dst]) - $($delta.Count) entr(y/ies) differ"
+                    }
+                }
+            } else {
+                $hostHash = (Get-FileHash -LiteralPath $mine -Algorithm SHA256).Hash.ToLowerInvariant()
+                $liveHash = ((docker exec $cname sh -c "sha256sum '$dst' 2>/dev/null | cut -d' ' -f1" 2>$null) -join '').Trim()
+                if (-not $liveHash) {
+                    Write-Fail "$cname cannot read $dst, so what it serves cannot be compared to this tree"
+                } elseif ($liveHash -cne $hostHash) {
+                    Write-Fail "$cname serves a different $dst than this tree ships from $($bindMap[$dst])"
+                } else {
+                    Write-Pass "$cname : $dst matches $($bindMap[$dst])"
+                }
+            }
+        }
+        if ($seen -eq 0) {
+            Write-Host "  [note] $cname exposes none of the tree-shipped bind(s); nothing to compare" -ForegroundColor DarkGray
+        }
+    }
+    if ($probed -eq 0) {
+        Write-Skip 'no qm container is running to compare against'
+    }
+
+    # ---------------------------------------------------------------------------
     # SIGN-IN REACHABILITY
     #
     # WHY THIS EXISTS (measured 2026-11-10, on the live 0.2.34 stack)

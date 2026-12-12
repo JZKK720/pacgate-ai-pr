@@ -233,7 +233,7 @@ foreach ($h in $hub) {
     if ($ok) { Ok "$($h.Ref) pullable from Docker Hub" }
     else { Bad "$($h.Ref) is NOT pullable and not present locally - a fresh install will fail here. Check Docker Hub reachability (auth.docker.io) or pre-load the image." }
 }
-Write-Host ''Write-Host ''
+Write-Host ''
 
 # ── 6. ports ─────────────────────────────────────────────────────────────────
 Write-Host '6. host ports the bundle binds' -ForegroundColor White
