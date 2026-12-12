@@ -907,6 +907,17 @@ $liveStackGates = @(
     # frontend proxy did not. This asserts the renewer preserves scope, refuses
     # without companion credentials, and recreates the consumer.
     'scripts/selftest-frontend-token-renewer.ps1'
+    # THE TWO CEILING THAT DISAGREED, registered 2026-12-12. recursion_limit was
+    # raised to 2000 while the token budget stayed at 2M, so the budget bound at ~65
+    # agent turns against recursion's ~125 and every document build died at the
+    # budget with steps left. A raise that cannot move the binding constraint is the
+    # defect this asserts against.
+    'scripts/selftest-budget-vs-recursion.ps1'
+    # A CAPPED RUN MUST STILL DELIVER. The token budget strips tool_calls and takes
+    # the NORMAL completion path, but the last-mile rescue lived only in the
+    # GraphRecursionError handler, so budget-capped runs reported "no produced output
+    # artifact was presented" next to a finished .docx.
+    'scripts/selftest-capped-delivery.ps1'
     # UPSTREAM DRIFT, registered 2026-11-23 - the gate that was missing.
     #
     # The qm pin sat 14 releases behind upstream stable and NOTHING in this repo ever
