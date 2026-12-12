@@ -2177,6 +2177,41 @@ async def run_agent(
                 produced_output_paths,
                 pre_run_snapshot=pre_run_workspace_snapshot,
             )
+            # THE LAST-MILE RESCUE MUST BE REACHABLE HERE TOO.
+            #
+            # Measured 2026-12-12 from a live stalled chat: three runs answered
+            # "[TOKEN BUDGET EXCEEDED] ... Producing final answer with results
+            # collected so far" and then showed nothing, while a complete
+            # .docx/.pdf sat in the workspace. They were recorded as
+            #   error: "Artifact delivery incomplete: no produced output artifact
+            #           was presented"
+            #
+            # The cause is control flow, not budget. The token-budget middleware does
+            # NOT raise - it strips tool_calls so the graph terminates NATURALLY and
+            # lands in THIS block. The rescue existed only inside the
+            # GraphRecursionError handler below, so a budget stop never reached it.
+            #
+            # That asymmetry is self-defeating: a capped run is out of budget by
+            # definition, so no prompt rule can make it call present_files. If the
+            # worker does not copy the file, the run can never deliver. The step-limit
+            # path was fixed; the budget path - the one users actually hit - was not.
+            if delivery_content.get("satisfied") is not True and cancel_action is None:
+                backstop_paths = await asyncio.to_thread(
+                    _backstop_deliver_files,
+                    thread_id,
+                    user_id=workspace_changes_user_id,
+                )
+                if backstop_paths:
+                    logger.warning(
+                        "Run %s ended without presenting files; backstop delivered %d file(s)",
+                        run_id,
+                        len(backstop_paths),
+                    )
+                    delivery_content = _delivery_content_with_outputs(
+                        delivery_content,
+                        list(backstop_paths),
+                        pre_run_snapshot=pre_run_workspace_snapshot,
+                    )
             delivery_error = _delivery_error(delivery_content)
             cancel_action = await run_manager.set_status_if_not_cancelled(
                 run_id,
