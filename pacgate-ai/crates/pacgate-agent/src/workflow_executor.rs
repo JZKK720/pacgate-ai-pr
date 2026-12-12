@@ -279,18 +279,7 @@ impl<'a> WorkflowExecutor<'a> {
                         "workflow step failed; keeping the steps that already succeeded"
                     );
                     (
-                        StepResult {
-                            step_name: step.name.clone(),
-                            tool: step.tool.clone(),
-                            content: None,
-                            citations: Vec::new(),
-                            tools_used: Vec::new(),
-                            max_rounds_reached: false,
-                            error: Some(e.to_string()),
-                            // A step that failed never got to call a tool at all, so
-                            // it did not "miss" one. The failure already covers it.
-                            declared_tool_missing: false,
-                        },
+                        failed_step_result(step, &e),
                         true,
                     )
                 }
@@ -336,7 +325,7 @@ impl<'a> WorkflowExecutor<'a> {
 /// exact comparison, not a fuzzy match. A step that declares nothing - including
 /// whitespace-only - is missing nothing.
 fn declared_tool_was_missing(declared: &str, tools_used: &[String]) -> bool {
-    !declared.trim().is_empty() && !tools_used.iter().any(|t| t == declared)
+    !declared.trim().is_empty() && !tools_used.iter().any(|t| t == declared.trim())
 }
 
 /// The last output any step produced, ignoring prose that stood in for an artifact.
@@ -354,6 +343,55 @@ fn final_content_of(steps: &[StepResult]) -> Option<String> {
         .iter()
         .rev()
         .find_map(|r| if r.declared_tool_missing { None } else { r.content.clone() })
+}
+
+/// The `StepResult` for a step whose turn failed.
+///
+/// Extracted so a test can exercise the ACTUAL construction path rather than a helper
+/// beside it: an earlier version of the leak test called `describe_step_failure`
+/// directly and therefore passed even when the call site stopped using it.
+fn failed_step_result(step: &WorkflowStep, error: &pacgate_core::PacgateError) -> StepResult {
+    StepResult {
+        step_name: step.name.clone(),
+        tool: step.tool.clone(),
+        content: None,
+        citations: Vec::new(),
+        tools_used: Vec::new(),
+        max_rounds_reached: false,
+        // The message lands in a 200 response body, so it must not carry the
+        // provider's request URL or echoed error text: an `LlmError` is formatted as
+        //   "LLM HTTP request failed: model=… url=… error=…"
+        // and `ApiError::internal` passes such strings verbatim to the caller. That
+        // leak pre-existed on the 500 path; recording it per step would widen it into
+        // every successful response, which is a different blast radius.
+        error: Some(describe_step_failure(error)),
+        // A step that failed never got to call a tool at all, so it did not "miss"
+        // one. The failure already covers it.
+        declared_tool_missing: false,
+    }
+}
+
+/// A caller-safe description of why a step failed.
+///
+/// `PacgateError`'s `Display` includes provider request detail - an `LlmError` reads
+/// "LLM HTTP request failed: model=… url=… error=…", and a failed status reads
+/// "LLM HTTP status: model=… url=… error=…". `ApiError::internal` passes such a string
+/// straight into the response body, so returning it verbatim from a step result would
+/// put the internal provider URL, and whatever the provider echoed back, into every
+/// 200 response that happens to contain a failed step.
+///
+/// Classify instead of truncate: the caller needs to know WHAT kind of failure to
+/// react to, not the transport detail. The full error is still logged by the
+/// `warn!` at the call site, where operators can see it.
+fn describe_step_failure(error: &pacgate_core::PacgateError) -> String {
+    use pacgate_core::PacgateError::*;
+    match error {
+        AuthError(_)        => "the model provider rejected the credential".to_string(),
+        ValidationError(m)  => format!("invalid request for this step: {m}"),
+        ToolNotFound { name } => format!("the step asked for an unknown tool: {name}"),
+        LlmError(_)         => "the model provider call failed".to_string(),
+        _                   => "the step failed".to_string(),
+    }
 }
 
 /// Whether a step's turn error is a user's cancellation rather than a step failure.
@@ -461,6 +499,16 @@ mod tests {
     #[test]
     fn compose_combined_prompt_all_none_returns_none() {
         assert!(compose_combined_prompt(None, None, None).is_none());
+    }
+
+    /// A minimal `WorkflowStep` for tests that need a real step, not just a name.
+    fn step_fixture(name: &str, tool: &str) -> WorkflowStep {
+        WorkflowStep {
+            name: name.to_string(),
+            description: format!("{name} step"),
+            tool: tool.to_string(),
+            parameters: serde_json::json!({}),
+        }
     }
 
     /// A step that succeeded: content present, no error.
@@ -684,5 +732,48 @@ mod tests {
         };
         assert_eq!(result.final_content.as_deref(), Some("the real document body"));
         assert_eq!(result.last_output(), result.final_content.as_deref());
+    }
+
+    /// A step error must not carry the provider's request URL into the response.
+    ///
+    /// `LlmError`'s Display is
+    /// "LLM HTTP request failed: model=… url=http://… error=…". Recording that verbatim
+    /// would put the internal provider endpoint into a 200 body, because
+    /// `ApiError::internal` passes the message through untouched.
+    ///
+    /// Exercises `failed_step_result`, the ACTUAL construction path. An earlier version
+    /// called `describe_step_failure` directly and therefore passed even after the call
+    /// site was reverted to `e.to_string()` - a test that measured a helper beside the
+    /// behaviour instead of the behaviour.
+    #[test]
+    fn a_step_failure_does_not_leak_the_provider_url() {
+        let step = step_fixture("draft", "generate_docx");
+        let leaked = pacgate_core::PacgateError::LlmError(
+            "LLM HTTP request failed: model=qwen4 url=http://host.docker.internal:11434/v1/chat/completions error=connection refused"
+                .to_string(),
+        );
+        let described = failed_step_result(&step, &leaked).error.unwrap_or_default();
+        assert!(
+            !described.contains("host.docker.internal") && !described.contains("http"),
+            "the caller-facing description must not contain the provider URL, got: {described}"
+        );
+        assert!(
+            described.contains("model provider"),
+            "it must still say WHAT failed, got: {described}"
+        );
+    }
+
+    /// Validation detail is safe to pass through: it describes the caller's own input.
+    #[test]
+    fn a_validation_failure_keeps_its_detail_and_loses_the_transport() {
+        let step = step_fixture("draft", "generate_docx");
+        let described = failed_step_result(
+            &step,
+            &pacgate_core::PacgateError::ValidationError("invalid matter_id: bad uuid".to_string()),
+        )
+        .error
+        .unwrap_or_default();
+        assert!(described.contains("invalid matter_id: bad uuid"));
+        assert!(!described.contains("url="));
     }
 }

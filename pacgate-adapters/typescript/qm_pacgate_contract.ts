@@ -116,12 +116,46 @@ export interface ExecuteStepResult {
   content: string | null;
   citations: CitationRef[];
   tools_used: string[];
+  /**
+   * The step's tools ran but the agent loop hit its tool-call round cap before the
+   * model wrote a closing summary. Side effects are real; only the narration is
+   * missing.
+   */
+  max_rounds_reached: boolean;
+  /**
+   * Why this step failed. Absent on a successful step.
+   *
+   * A step failure no longer fails the whole request, so `content: null` alone does
+   * not tell you whether the step was quiet or broken. This does.
+   */
+  error?: string | null;
+  /**
+   * The step declared a tool and the turn never called it.
+   *
+   * A step that declares `generate_docx` and answers in prose returns content, so the
+   * status stays 200 while no document exists. Treat this as a failure for document
+   * steps; do not render its `content` as a result.
+   */
+  declared_tool_missing: boolean;
 }
 
 export interface ExecuteWorkflowResponse {
   workflow_name: string;
   steps: ExecuteStepResult[];
   final_content: string | null;
+  /** At least one step hit its tool-round cap. */
+  round_capped: boolean;
+  /** At least one step reported an error. A 200 does not imply success. */
+  failed: boolean;
+  /**
+   * At least one step produced usable output. A run can be `failed: false` and still
+   * have delivered nothing, when every step answered in prose instead of using its tool.
+   */
+  delivered: boolean;
+  /** Steps the workflow declares. */
+  steps_total: number;
+  /** Steps that actually ran. Less than `steps_total` means it stopped early. */
+  steps_started: number;
 }
 
 export interface ListWorkflowsQuery {
