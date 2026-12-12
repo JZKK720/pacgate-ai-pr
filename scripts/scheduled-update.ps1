@@ -134,6 +134,7 @@ $exit = $LASTEXITCODE
 
 $output.TrimEnd() -split "`r?`n" | ForEach-Object { Add-Content -LiteralPath $logFile -Value $_ -Encoding UTF8 }
 
+
 # ── classify ────────────────────────────────────────────────────────────────
 #
 # Patterns, not exit codes. install.ps1 exits 0 for every condition below, so the
@@ -179,6 +180,34 @@ if ($reasons.Count -gt 0) {
     Write-Log "  This is the failure that has no error of its own, which is why it is"
     Write-Log "  reported here. See plans/013 for the re-clone procedure if the repo"
     Write-Log "  was force-pushed, and plans/014 step 6 for this wrapper."
+}
+# ── renew the frontend service token ────────────────────────────────────────
+# WHY THIS IS HERE AND NOT IN THE INSTALLER. `PACGATE_JWT_TOKEN` is an 8-HOUR
+# service token, and `-Update` recreates deer-flow-frontend, which keeps whatever
+# value .env holds at that moment. Without this step a nightly update either carries
+# a token that expires mid-morning or keeps one that is already dead - and then the
+# /api/pacgate proxy and the sanitizer review panel return 401 while every container
+# reports healthy. That exact pair happened twice, which is why it is automated
+# rather than left to whoever notices.
+#
+# It runs AFTER classification so a failed renewal can join $reasons and make the
+# outcome DEGRADED rather than being silently dropped. An earlier placement above the
+# classifier would have had its entry erased by the `$reasons = @()` reset.
+# Best effort, never fatal: the images did update, and a token problem is reported
+# rather than allowed to fail the run.
+$renew = Join-Path $PSScriptRoot 'renew-frontend-token.ps1'
+if (Test-Path -LiteralPath $renew) {
+    $renewOut = & pwsh -NoProfile -File $renew 6>&1 2>&1 | Out-String
+    $renewExit = $LASTEXITCODE
+    $renewOut.TrimEnd() -split "`r?`n" | Where-Object { $_ } |
+        ForEach-Object { Add-Content -LiteralPath $logFile -Value $_ -Encoding UTF8 }
+    if ($renewExit -ne 0) {
+        $reasons += 'the frontend service token was NOT renewed - the /api/pacgate proxy will 401 when the current one expires'
+        Write-Log '  token renewal FAILED (see the log above)'
+    }
+    else {
+        Write-Log '  frontend service token: renewed or still valid'
+    }
 }
 Write-Log "  status file: $statusFile"
 
