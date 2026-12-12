@@ -1,10 +1,18 @@
 # Release request: 12 commits on `main`, 5 that reach a built image
 
-**Status:** awaiting an upstream release. Nothing here can be shipped from this box.
+**Status:** DISCHARGED. v0.3.22 and v0.3.23 were both cut and published from this
+box (2026-12-12). See [2026-12-12-origin-owns-release-authority.md](../decisions/2026-12-12-origin-owns-release-authority.md)
+for why the "not ours to ship" premise this document inherited was wrong.
 **Date:** 2026-12-12
 **Range:** `68b4bc3..0f926cd` on `main` (pushed to `origin/main`)
 **Authority:** [2026-11-08-no-local-release-cut.md](../decisions/2026-11-08-no-local-release-cut.md)
 - this machine does not bump versions, build images, or move tags
+
+> **Superseded note.** The `Authority` line above is what the document was written
+> against and is no longer accurate: `origin` is `JZKK720/pacgate-ai-pr`, it owns
+> every `v0.3.*` tag, and `build-ghcr.yml` pins `GHCR_NAMESPACE: jzkk720`. The box
+> cut the release. All prohibitions about moving a published tag and faking the
+> provenance gate remain in force.
 
 ## Why a release is needed
 
@@ -116,6 +124,40 @@ change.
 `max_input_tokens` be set separately so the budget tracks paid tokens rather than
 cumulative prompt overhead? On a local model 5M costs wall-clock only. On a cloud
 model it is real money, and the old 2M was arguably protecting the firm.
+
+## What actually happened (added after the release)
+
+Both defects shipped, and the gates that were red-by-design now pass:
+
+- `DELETE /api/matters/<unknown>` → **404**, verified live by
+  `test-matter-delete-contract.ps1`.
+- `test-release-provenance.ps1` → **PASSED**: all 8 images share revision
+  `ca195bdd794d`, the tag peels to it, and nothing image-affecting changed after.
+- The deployed `0.3.22` binary carries `declared_tool_missing`, `tools_failed`,
+  `any_step_delivered` and `PACGATE_WORKFLOW_MAX_ROUNDS` — verified by grepping the
+  binary inside the container, which closes the "deployed API lacks
+  `step_tool_was_called`" finding from the AIPC2 agent.
+
+### A defect this release INTRODUCED, and how it was caught
+
+`patches/deer-flow-worker.py` gained a delivery-backstop guard that reads
+`cancel_action` on the normal completion path, where it was never assigned. Every
+successful run raised
+
+    UnboundLocalError: cannot access local variable 'cancel_action'
+
+and returned HTTP 200 with no assistant message. Four gates failed with exactly that
+shape immediately after 0.3.22 shipped, all of which had passed earlier the same
+session: `test-model-picker-e2e`, `test-agent-file-capability`,
+`test-agent-mcp-e2e`, `test-upstream-features`.
+
+The subtlety worth recording: the worker is **bind-mounted, not baked**
+(`compose.prod.yaml:361`), and `test-release-provenance` classifies it as unable to
+reach an image. That is true of the built image and FALSE of what a client actually
+runs through the mount. So v0.3.22 was internally consistent, passed provenance, and
+would still have shipped the bug to a fresh install. **v0.3.23 exists solely because
+of that gap**, and the lesson is that provenance answers "does the tag describe the
+artifacts", not "do the artifacts plus their bind mounts behave".
 
 ## Not attempted, deliberately
 
