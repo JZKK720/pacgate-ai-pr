@@ -1,4 +1,4 @@
-# Pacgate-ai Client Bundle v0.3.21
+# Pacgate-ai Client Bundle v0.3.22
 
 ## Quick start
 

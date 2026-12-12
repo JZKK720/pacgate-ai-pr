@@ -1,6 +1,12 @@
 # Decision: this box does not cut releases (2026-11-08)
 
-**Status:** adopted
+**Status:** superseded in part — see
+[2026-12-12-origin-owns-release-authority.md](2026-12-12-origin-owns-release-authority.md).
+The release-authority premise below ("publishing images is upstream's job") was
+empirically false: `origin` is `JZKK720/pacgate-ai-pr`, it owns every `v0.3.*` tag,
+and `build-ghcr.yml` pins `GHCR_NAMESPACE: jzkk720`. This box therefore does cut
+releases. Every rule below about **not moving a published tag and not faking the
+provenance gate** remains in force.
 **Scope:** this machine and this branch. Cutting a version and publishing images is upstream's job.
 
 ## The decision

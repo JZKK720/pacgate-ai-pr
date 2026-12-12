@@ -549,16 +549,28 @@ try {
 
     if ($orphaned.Count -gt 0) {
         Write-Output '  ACTION REQUIRED - this bump edited handbook sources; their PDFs are now stale:'
+        # EVERY stale source needs its own instruction. This loop used to `break` on
+        # the first AIPC handbook, so a bump that edited BOTH the handbook and the
+        # deployment guide printed only the handbook command. Following the output
+        # verbatim then left DEPLOYMENT-GUIDE.pdf stale and test-pdf-freshness failed
+        # with nothing in the bump output to explain why - exactly the defect the
+        # comment above this list says was already fixed once for 0.2.32/0.2.33.
+        $printed = @{}
         foreach ($o in $orphaned) {
             # Two renderers, because they are not interchangeable: the AIPC handbook
             # needs the Chrome path (embedded fonts, correct CJK glyphs), while the
             # deployment guide is a reportlab render. Using safe_markdown_to_pdf for
             # the handbook loses every glyph in a client viewer (measured 2026-11-28).
             if ($o.Md -like '*AIPC-DEPLOYMENT-HANDBOOK*') {
-                Write-Output "    .venv\Scripts\python.exe deploy/handbooks/render_handbooks.py --name aipc"
-                break
+                $cmd = '.venv\Scripts\python.exe deploy/handbooks/render_handbooks.py --name aipc'
             }
-            Write-Output "    .venv\Scripts\python.exe safe_markdown_to_pdf.py $($o.Md) $($o.Pdf)"
+            else {
+                $cmd = ".venv\Scripts\python.exe safe_markdown_to_pdf.py $($o.Md) $($o.Pdf)"
+            }
+            if (-not $printed.ContainsKey($cmd)) {
+                Write-Output "    $cmd"
+                $printed[$cmd] = $true
+            }
         }
         Write-Output '    then copy both into deploy/client-delivery/docs/ (test-pdf-freshness'
         Write-Output '    requires the copies to stay byte-identical to the originals).'
