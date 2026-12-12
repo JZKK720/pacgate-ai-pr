@@ -2133,6 +2133,21 @@ async def run_agent(
 
         # 8. Final status
         await _ensure_stream_producer_lease()
+        # `cancel_action` is READ by the delivery-backstop guard below, which runs on
+        # the NORMAL completion path, but it was only ever ASSIGNED inside the
+        # llm-error branch. So every successful run raised
+        #   UnboundLocalError: cannot access local variable 'cancel_action'
+        # at the guard, the run was recorded as `error`, and the caller got HTTP 200
+        # with no assistant message.
+        #
+        # Measured 2026-12-12 immediately after 0.3.22 shipped: four gates failed with
+        # exactly that shape (agent-mcp E3/E4, agent-file-capability, model-picker)
+        # while every one of them had PASSED earlier in the session. The traceback is
+        # the only place it was visible; the gates only ever saw "no message".
+        #
+        # Initialise it here so the guard means what it says - "not satisfied AND not
+        # cancelled" - instead of depending on which branch happened to run.
+        cancel_action = None
         if record.abort_event.is_set():
             await _finish_cancellation(record.abort_action)
         elif llm_error_fallback_message or (journal is not None and journal.had_llm_error_fallback):
