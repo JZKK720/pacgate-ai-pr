@@ -91,6 +91,7 @@ function Measure-GenerationFailureRate {
     Write-Host ("MEASURE: generation failure rate over {0} consecutive runs" -f $Runs) -ForegroundColor Cyan
     $codes = @()
     $capped = 0
+    $deliveredCount = 0
     $matterIds = @()
     try {
         for ($i = 1; $i -le $Runs; $i++) {
@@ -140,6 +141,40 @@ function Measure-GenerationFailureRate {
                     }
                     catch { }
                 }
+                # DOES THE 200 MEAN ANYTHING? Measured 2026-12-12: it does not, on
+                # its own. A workflow step that never calls its declared tool still
+                # returns 200 with steps_completed=1 and no document - the silent
+                # empty success that pacgate-agent's `step_tool_was_called` exists to
+                # turn into a ValidationError, and which no published image carries
+                # yet. Counting status codes therefore measured the transport, not
+                # the product, and reported "0 of 8 failed" for a run that may have
+                # produced nothing.
+                #
+                # Two facts decide it, and both are read from the response the route
+                # already returns: did the step invoke the tool it declares, and did
+                # a document appear in the matter? A run is only a success if BOTH
+                # hold. This is a test-harness correction, not a product change: the
+                # route's own behaviour is unchanged.
+                $calledTool = $false
+                $docCount = -1
+                if ($code -eq '200') {
+                    try {
+                        $resp = Get-Content "$env:TEMP\soak-$i.json" -Raw | ConvertFrom-Json
+                        $used = @($resp.steps[0].tools_used)
+                        $calledTool = ($used -contains 'generate_docx')
+                    }
+                    catch { }
+                    try {
+                        $docs = Invoke-RestMethod -Uri "$BaseUrl/api/matters/$mid/documents" -Headers $Headers -TimeoutSec 60
+                        $docCount = @($docs.items).Count
+                    }
+                    catch { }
+                }
+                $delivered = ($code -eq '200') -and $calledTool -and ($docCount -ge 1)
+                $deliveredCount += [int]$delivered
+                if ($code -eq '200' -and -not $delivered) {
+                    Write-Host ("        run {0}: HTTP 200 but NOT delivered (generate_docx={1}, documents={2}) - a silent empty success" -f $i, $calledTool, $docCount) -ForegroundColor Yellow
+                }
             }
             $codes += $code
             Write-Host ("  run {0,2}/{1}: HTTP {2} {3}" -f $i, $Runs, $code, $(if ($flag -eq $true) { '(round cap reached - delivered anyway)' } else { '' })) -ForegroundColor DarkGray
@@ -152,13 +187,18 @@ function Measure-GenerationFailureRate {
     }
 
     $failures = @($codes | Where-Object { $_ -ne '200' }).Count
-    Write-Host ("  failures: {0} of {1}  (codes: {2})" -f $failures, $Runs, ($codes -join ' ')) -ForegroundColor DarkGray
+    Write-Host ("  HTTP 200: {0} of {1}  (codes: {2})" -f ($Runs - $failures), $Runs, ($codes -join ' ')) -ForegroundColor DarkGray
+    Write-Host ("  DELIVERED (generate_docx called AND a document exists): {0} of {1}" -f $deliveredCount, $Runs) -ForegroundColor DarkGray
     if ($capped -gt 0) {
-        Write-Host ("  the round cap fired on {0} run(s) and every one was still delivered" -f $capped) -ForegroundColor Yellow
+        Write-Host ("  the round cap fired on {0} run(s)" -f $capped) -ForegroundColor Yellow
     }
-    Check "generation path has no failures in $Runs consecutive runs" ($failures -le $MaxFailures) `
-        "$failures of $Runs failed (allowed $MaxFailures). THIS is the shape of the 0.1.28 defect: it failed on demand and succeeded on retry, so one run proves nothing."
-    return $failures
+    # The verdict is DELIVERY, not status. A 200 that produced no document is the
+    # defect this measurement exists to catch, and scoring it as a pass is how the
+    # 0.1.28 shape survived: the route said success while the matter stayed empty.
+    $undelivered = $Runs - $deliveredCount
+    Check "every one of $Runs consecutive runs DELIVERED a document" ($undelivered -le $MaxFailures) `
+        "$undelivered of $Runs did not deliver (allowed $MaxFailures). A 200 without generate_docx and a document is a SILENT EMPTY SUCCESS - the exact 0.1.28 shape, still reachable while the running image lacks step_tool_was_called."
+    return $undelivered
 }
 
 
