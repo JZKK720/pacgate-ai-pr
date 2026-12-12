@@ -182,6 +182,12 @@ pub struct ExecuteWorkflowResponse {
     pub workflow_name: String,
     pub steps: Vec<ExecuteStepResult>,
     pub final_content: Option<String>,
+    /// True when at least one step stopped at its tool-round cap.
+    ///
+    /// A capped step still returns content, so the HTTP status stays 200 - but the
+    /// content is a fallback message, not a finished artifact. Exposing it as a
+    /// run-level flag means a caller does not have to walk every step to notice.
+    pub round_capped: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -290,7 +296,8 @@ pub async fn execute_workflow(
         .await
         .map_err(ApiError::from)?;
 
-    Ok(Json(ExecuteWorkflowResponse {
+    let body = ExecuteWorkflowResponse {
+        round_capped: result.steps.iter().any(|s| s.max_rounds_reached),
         workflow_name: result.workflow_name,
         steps: result
             .steps
@@ -305,7 +312,17 @@ pub async fn execute_workflow(
             })
             .collect(),
         final_content: result.final_content,
-    }))
+    };
+
+    tracing::info!(
+        workflow_id = %workflow_id.as_str(),
+        steps = body.steps.len(),
+        has_output = body.final_content.is_some(),
+        round_capped = %body.round_capped,
+        "workflow execution finished"
+    );
+
+    Ok(Json(body))
 }
 
 /// Compose persona prompt for workflow execution.
