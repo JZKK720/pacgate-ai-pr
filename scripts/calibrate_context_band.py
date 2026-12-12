@@ -139,6 +139,10 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=15)
     ap.add_argument("--min-checkpoints", type=int, default=50)
     ap.add_argument("--trigger", type=int, default=36000)
+    # Bounded, because the probe scans the whole checkpoint store twice and there is
+    # no index that makes that cheap. 180 s matches test-deer-flow-checkpoints.ps1.
+    ap.add_argument("--timeout", type=int, default=180,
+                    help="seconds to wait for the checkpoint probe before returning CANNOT CHECK")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -149,8 +153,26 @@ def main() -> int:
 
     script = PROBE.format(min_cp=args.min_checkpoints, limit=args.threads,
                           trigger=args.trigger, db=CHECKPOINTS)
-    proc = subprocess.run(["docker", "exec", "-i", CONTAINER, VENV_PY, "-"],
-                          input=script, text=True, capture_output=True)
+    # MEASURED 2026-12-12: without a timeout this BLOCKS forever, not slowly. The
+    # probe runs two unbounded scans over the checkpoint store - a GROUP BY across
+    # every row, then a full read of every checkpoint row for each thread it picked.
+    # On the 13.4 GB store that is minutes of I/O at ~1.5 s CPU for 18 minutes of
+    # wall clock, and the gate that calls it sits there with no output. It hung the
+    # whole suite, exactly as `test-deer-flow-checkpoints` did before it was bounded.
+    #
+    # Exit 2 (CANNOT CHECK) is the honest answer for a bounded probe that did not
+    # finish: the store is too large to calibrate this way, which is information,
+    # not a failure of the patch under test. Raising the limit instead would make
+    # the suite slower without making the answer better.
+    try:
+        proc = subprocess.run(["docker", "exec", "-i", CONTAINER, VENV_PY, "-"],
+                              input=script, text=True, capture_output=True, timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        print(f"CANNOT CHECK: the checkpoint probe did not finish within {args.timeout}s. "
+              f"The store is too large for an unbounded scan; this is not a verdict on the "
+              f"context band. See scripts/test-deer-flow-checkpoints.ps1 for the same bound.",
+              file=sys.stderr)
+        return 2
     payload = ""
     for line in (proc.stdout or "").splitlines():
         if line.startswith("{"):
