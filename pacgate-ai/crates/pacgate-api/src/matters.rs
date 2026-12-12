@@ -345,7 +345,22 @@ pub async fn delete_matter(
         .matter_store
         .delete(&tenant_id, &matter_id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(|e| match e {
+            // Same discrimination `get_matter` (and `update_external_key` below)
+            // already make, and for the same reason: a missing matter is a 404,
+            // not a 500. This handler was the one that still flattened it.
+            //
+            // Measured 2026-12-11 on the running bundle: `DELETE
+            // /api/matters/<already-deleted-id>` answered
+            //   500 {"code":"internal_error","message":"matter not found: ..."}
+            // so a caller that deletes twice - which every cleanup step does after
+            // a re-run - sees an internal error where the answer is "it is already
+            // gone". install.ps1 also probes this surface to decide whether a
+            // configured PACGATE_MATTER_ID is real, and a 500 reads as "the API is
+            // down" rather than "that id does not exist".
+            TenantError::MatterNotFound(_) => ApiError::not_found("matter not found"),
+            other => ApiError::internal(other.to_string()),
+        })?;
     Ok(Json(serde_json::json!({"deleted": true, "id": id})))
 }
 

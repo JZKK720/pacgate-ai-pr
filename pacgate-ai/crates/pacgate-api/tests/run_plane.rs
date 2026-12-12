@@ -1898,6 +1898,43 @@ async fn client_terminal_like_action_id_does_not_suppress_run_finished() {
 
 #[tokio::test]
 #[ignore = "requires a migrated Postgres test database"]
+async fn deleting_a_missing_matter_is_not_found_not_internal_error() {
+    // Measured 2026-12-11 on the running bundle: a second `DELETE
+    // /api/matters/<id>` answered
+    //   500 {"code":"internal_error","message":"matter not found: ..."}
+    // `get_matter` and `update_external_key` already discriminated
+    // `TenantError::MatterNotFound` into a 404; `delete_matter` was the handler
+    // still flattening every store error into 500. Every cleanup step deletes
+    // twice after a re-run, so the 500 was the common path, and install.ps1 probes
+    // this surface to decide whether a configured PACGATE_MATTER_ID is real - a
+    // 500 there reads as "the API is down".
+    let fixture = run_plane_fixture().await;
+    let missing = uuid::Uuid::new_v4();
+    let deleted = lifecycle_request(
+        &fixture,
+        "DELETE",
+        &format!("/api/matters/{missing}"),
+        None,
+    )
+    .await;
+    // Capture the body BEFORE asserting, and assert once. An earlier form had an
+    // `if status != 404 { panic!(body) }` followed by `assert_eq!(status, 404)`,
+    // which made the assertion unreachable - the test could only ever report the
+    // panic, and the `assert_eq!` became a tautology that always passed.
+    let status = deleted.status();
+    let body = axum::body::to_bytes(deleted.into_body(), 64 * 1024)
+        .await
+        .expect("read delete body");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a missing matter must answer 404; a 500 claims the database is broken. body: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated Postgres test database"]
 async fn cross_matter_action_returns_not_found() {
     let fixture = run_plane_fixture().await;
     let created = lifecycle_request(
