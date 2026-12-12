@@ -50,33 +50,28 @@ param(
 $ErrorActionPreference = 'Continue'
 
 # ── expected-red gates ──────────────────────────────────────────────────────
-# WHY THIS EXISTS (2026-12-12). Two gates are correctly red until upstream cuts a
-# release: `test-release-provenance` (the tag no longer describes the artifacts) and
-# `test-matter-delete-contract` (the deployed image predates the 404 fix). Neither is
-# suppressed and neither should be.
+# EMPTY as of the v0.3.22 release (2026-12-12), and that is the point.
 #
-# But "accepted red" and "broken" were INDISTINGUISHABLE at the exit code: both
-# produced `failed=N` and exit 1. That is the failure mode this suite keeps
-# documenting - a red nobody can attribute stops being read. An agent or operator
-# seeing exit 1 cannot tell "the known release gap" from "someone broke the API".
+# This map held two entries between the fix and the release. Both had a stated
+# clearing condition, and both cleared exactly as documented when v0.3.22 shipped:
 #
-# So the exemption is EXPLICIT and NARROW. A gate listed here still RUNS, still
-# prints its [FAIL] lines, and is still reported - it just lands in a third bucket
-# that names its reason and its blocker. Anything NOT listed fails exactly as before.
-# The list is meant to be empty; adding to it should feel like a decision, and each
-# entry must name what clears it.
-$script:ExpectedRed = @{
-    'scripts/test-release-provenance.ps1' = @{
-        Why   = 'the release tag does not describe the published images'
-        Clear = 'a new release containing the unreleased image-affecting commits'
-        Ref   = 'docs/superpowers/decisions/2026-11-08-no-local-release-cut.md'
-    }
-    'scripts/test-matter-delete-contract.ps1' = @{
-        Why   = 'the deployed pacgate-api image predates the 404 fix'
-        Clear = 'a release carrying adb61f9, then pull and recreate pacgate-api'
-        Ref   = 'docs/superpowers/plans/2026-12-12-release-request-docgen.md'
-    }
-}
+#   test-release-provenance      cleared when the tag described the artifacts
+#   test-matter-delete-contract  cleared when the deployed API carried adb61f9
+#
+# They are REMOVED rather than left in place, because a stale exemption is worse
+# than no exemption: it would absorb a genuine regression in the very gate it was
+# written to explain, and it would keep exiting 2 (CANNOT CHECK) on a suite whose
+# gates all pass. The list is meant to be empty - see the note below on why it
+# exists at all.
+#
+# WHY THE MECHANISM STILL EXISTS. "Accepted red" and "broken" are indistinguishable
+# at the exit code: both produce `failed=N` and exit 1, and a red nobody can
+# attribute stops being read. So a future exemption is written here EXPLICITLY and
+# NARROWLY. A gate listed here still RUNS, still prints its [FAIL] lines, and is
+# still reported - it just lands in a third bucket that names its reason and its
+# blocker. Anything NOT listed fails exactly as before; the exemption has to be
+# written by hand, against a specific gate, and each entry must name what clears it.
+$script:ExpectedRed = @{}
 
 Set-Location (Split-Path -Parent $PSScriptRoot)
 

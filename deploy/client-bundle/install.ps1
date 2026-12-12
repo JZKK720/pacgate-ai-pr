@@ -286,6 +286,7 @@ $QmPowerShell = Get-QmPowerShell
 # keeps the dev box working without pretending its iGPU is a 96 GB accelerator.
 function Get-DiscreteVramGiB {
     $vram = 0
+    $ignored = @()
     try {
         $cls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
         Get-ChildItem $cls -ErrorAction SilentlyContinue |
@@ -295,10 +296,33 @@ function Get-DiscreteVramGiB {
                 $raw = $p.'HardwareInformation.qwMemorySize'
                 if ($raw -and [int64]$raw -gt 0) {
                     $g = [math]::Round([int64]$raw / 1GB, 1)
-                    if ($g -lt 64) { $vram = [math]::Max($vram, $g) }   # ignore UMA carve-outs
+                    # Ignore UMA carve-outs, which report a slice of system RAM rather
+                    # than dedicated VRAM.
+                    #
+                    # WAS `-lt 64`, a strict upper bound, and this machine is exactly
+                    # the case it broke: an AMD Radeon 8060S reports qwMemorySize =
+                    # 68719476736 = 64.0 GiB exactly, so `64.0 -lt 64` is false and the
+                    # card was DISCARDED as a carve-out. The caller then failed with
+                    # "no discrete VRAM was detected" - a message that asserts nothing
+                    # was found when in fact something was found and thrown away. An
+                    # installer that cannot tell "no GPU" from "GPU I rejected" sends
+                    # the operator looking for hardware that is already there.
+                    #
+                    # The boundary is now inclusive: a carve-out reports a slice of
+                    # system RAM, and no client box has 64 GiB of it to carve. Rejected
+                    # values are reported by the caller rather than silently dropped.
+                    if ($g -le 64) {
+                        $vram = [math]::Max($vram, $g)
+                    } else {
+                        $ignored += [pscustomobject]@{ Adapter = $p.DriverDesc; GiB = $g }
+                    }
                 }
             }
     } catch { }
+    if ($ignored.Count -gt 0 -and $vram -le 0) {
+        Write-Host ("[WARN] ignored VRAM reading(s) too large to be dedicated: " +
+            (($ignored | ForEach-Object { "$($_.Adapter) = $($_.GiB) GiB" }) -join '; ')) -ForegroundColor Yellow
+    }
     return $vram
 }
 
