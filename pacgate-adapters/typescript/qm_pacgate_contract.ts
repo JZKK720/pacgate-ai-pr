@@ -117,6 +117,15 @@ export interface ExecuteStepResult {
   citations: CitationRef[];
   tools_used: string[];
   /**
+   * The subset of `tools_used` whose call RETURNED AN ERROR.
+   *
+   * `tools_used` is recorded before dispatch, so it reports what was attempted, not
+   * what worked. A step whose only `generate_docx` call failed still has content and
+   * `error: null`, so this is the only field that distinguishes it from a real result.
+   * Absent when nothing failed.
+   */
+  tools_failed?: string[];
+  /**
    * The step's tools ran but the agent loop hit its tool-call round cap before the
    * model wrote a closing summary. Side effects are real; only the narration is
    * missing.
@@ -150,6 +159,10 @@ export interface ExecuteWorkflowResponse {
   /**
    * At least one step produced usable output. A run can be `failed: false` and still
    * have delivered nothing, when every step answered in prose instead of using its tool.
+   *
+   * This also excludes a step whose declared tool was CALLED AND FAILED. That case has
+   * content and no `error`, so treating "a tool was attempted" as delivery would report
+   * a document that was never produced.
    */
   delivered: boolean;
   /** Steps the workflow declares. */

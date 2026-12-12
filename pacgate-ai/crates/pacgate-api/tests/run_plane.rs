@@ -4908,6 +4908,7 @@ fn final_agent_event(
         content: Some(text.to_string()),
         citations: Vec::new(),
         tool_calls_made: Vec::new(),
+        tool_calls_failed: Vec::new(),
         max_rounds_reached: false,
     };
     let event = pacgate_agent::AgentEventEnvelope {

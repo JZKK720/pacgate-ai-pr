@@ -54,6 +54,32 @@ pub struct StepResult {
     /// existed would otherwise fail to deserialize.
     #[serde(default)]
     pub declared_tool_missing: bool,
+    /// The wire names of this step's tool calls that RETURNED AN ERROR.
+    ///
+    /// `tools_used` records a call before it is dispatched, so it cannot
+    /// distinguish "called and succeeded" from "called and failed". Without this,
+    /// a step whose only `generate_docx` call errored looked identical to one that
+    /// produced a document: both are `declared_tool_missing: false`, both have
+    /// content, both have `error: None`.
+    ///
+    /// This is the narrow fix for that: the agent loop already computes `is_error`
+    /// per call, so the failed names are collected there and carried here. It does
+    /// NOT change `tools_used` semantics - a caller that wants "what was attempted"
+    /// still reads `tools_used`, and one that wants "what worked" subtracts this.
+    #[serde(default)]
+    pub tools_failed: Vec<String>,
+}
+
+impl StepResult {
+    /// Whether the step's declared tool was called AND failed.
+    ///
+    /// Distinct from `declared_tool_missing`, which is "never called". A step is
+    /// only in this state when the tool it exists to run ran and returned an
+    /// error, so its output is not an artifact however much text it carries.
+    pub fn declared_tool_failed(&self) -> bool {
+        let declared = self.tool.trim();
+        !declared.is_empty() && self.tools_failed.iter().any(|t| t == declared)
+    }
 }
 
 /// Result of executing a complete workflow.
@@ -80,6 +106,30 @@ impl WorkflowResult {
             .rev()
             .filter(|s| !s.declared_tool_missing)
             .find_map(|s| s.content.as_deref())
+    }
+
+    /// Whether any step actually PRODUCED something, as opposed to trying to.
+    ///
+    /// This is the run-level answer to "did the caller get an artifact", and it is
+    /// deliberately stricter than "did a step return content":
+    ///
+    /// - `declared_tool_missing` - the step never called the tool it exists to run,
+    ///   so its prose is not a result.
+    /// - `declared_tool_failed` - the tool WAS called and returned an error. This is
+    ///   the case that used to pass: the step has content and no `error`, so the
+    ///   earlier check saw success while the artifact was never produced.
+    /// - `error` - the turn itself failed.
+    ///
+    /// Lives here rather than inline in the handler so a test exercises the same
+    /// code the HTTP mapping uses; a predicate tested only beside its call site
+    /// passes even after the call site is reverted.
+    pub fn any_step_delivered(&self) -> bool {
+        self.steps.iter().any(|s| {
+            !s.declared_tool_missing
+                && !s.declared_tool_failed()
+                && s.error.is_none()
+                && s.content.is_some()
+        })
     }
 }
 
@@ -214,9 +264,21 @@ impl<'a> WorkflowExecutor<'a> {
             // from the whole workflow and discarded every result already collected -
             // while any documents those earlier steps created stayed on disk with
             // nothing referencing them. Record the failure instead, keep the rest.
+            //
+            // The round ceiling is passed per call rather than read from the shared
+            // loop, so a workflow step is not bounded by chat's limit and raising one
+            // cannot raise the other. See `DEFAULT_WORKFLOW_MAX_TOOL_ROUNDS`.
+            let step_max_rounds = crate::workflow_max_rounds_from_env();
             let turn_result = self
                 .agent
-                .run_with_router(router, vec![], &user_message, combined_prompt.as_deref(), matter_id)
+                .run_with_router_and_max_rounds(
+                    router,
+                    vec![],
+                    &user_message,
+                    combined_prompt.as_deref(),
+                    matter_id,
+                    step_max_rounds,
+                )
                 .await;
 
             let (step_result, failed) = match turn_result {
@@ -243,6 +305,7 @@ impl<'a> WorkflowExecutor<'a> {
                         content: turn_result.content.clone(),
                         citations: turn_result.citations.clone(),
                         tools_used: turn_result.tool_calls_made.clone(),
+                        tools_failed: turn_result.tool_calls_failed.clone(),
                         max_rounds_reached: turn_result.max_rounds_reached,
                         error: None,
                         declared_tool_missing,
@@ -269,6 +332,21 @@ impl<'a> WorkflowExecutor<'a> {
                 }
                 // A user's stop request is not a step failure. Recording it as one
                 // would swallow the cancellation and let the workflow carry on.
+                //
+                // UNREACHABLE TODAY, and that is a gap rather than a safety net.
+                // Workflows run through `execute_with_router` -> `run_with_router`,
+                // which passes `control: None` to the agent loop, so
+                // `ensure_run_active` is a no-op and no error carrying "agent run
+                // cancelled" can ever be produced on this path. Worse, workflows have
+                // no durable run record at all: `run_worker` and `run_events` never
+                // reference a workflow, so a workflow has no run id for a stop request
+                // to name. The guard is therefore correct but inert.
+                //
+                // Closing it means giving a workflow a durable run and threading
+                // `run_with_router_and_control` through the executor. That is a
+                // feature, not a patch, and it does not belong in a release that is
+                // otherwise a defect fix. Kept (with its test) so the branch is right
+                // the moment that run record exists.
                 Err(e) if is_run_cancelled(&e) => return Err(e),
                 Err(e) => {
                     tracing::warn!(
@@ -357,6 +435,7 @@ fn failed_step_result(step: &WorkflowStep, error: &pacgate_core::PacgateError) -
         content: None,
         citations: Vec::new(),
         tools_used: Vec::new(),
+        tools_failed: Vec::new(),
         max_rounds_reached: false,
         // The message lands in a 200 response body, so it must not carry the
         // provider's request URL or echoed error text: an `LlmError` is formatted as
@@ -519,6 +598,7 @@ mod tests {
             content: Some(content.to_string()),
             citations: Vec::new(),
             tools_used: vec!["generate_docx".to_string()],
+            tools_failed: Vec::new(),
             max_rounds_reached: false,
             error: None,
             declared_tool_missing: false,
@@ -533,10 +613,87 @@ mod tests {
             content: None,
             citations: Vec::new(),
             tools_used: Vec::new(),
+            tools_failed: Vec::new(),
             max_rounds_reached: false,
             error: Some(error.to_string()),
             declared_tool_missing: false,
         }
+    }
+
+    /// A step whose only declared-tool call returned an error, but whose turn
+    /// completed normally - so it carries content and no `error`.
+    fn declared_tool_errored(name: &str, content: &str) -> StepResult {
+        StepResult {
+            step_name: name.to_string(),
+            tool: "generate_docx".to_string(),
+            content: Some(content.to_string()),
+            citations: Vec::new(),
+            tools_used: vec!["generate_docx".to_string()],
+            tools_failed: vec!["generate_docx".to_string()],
+            max_rounds_reached: false,
+            error: None,
+            declared_tool_missing: false,
+        }
+    }
+
+    fn workflow_of(steps: Vec<StepResult>) -> WorkflowResult {
+        WorkflowResult {
+            workflow_name: "test".to_string(),
+            steps,
+            final_content: None,
+        }
+    }
+
+    #[test]
+    fn a_step_whose_declared_tool_failed_did_not_deliver() {
+        // `delivered` is the run-level signal a caller checks instead of walking
+        // `steps`. It required only that the declared tool was ATTEMPTED, so a
+        // `generate_docx` that returned an error still reported `delivered: true`
+        // with no document - the exact silent-empty-success shape this whole change
+        // exists to make impossible, reintroduced one layer up.
+        //
+        // Driven through `any_step_delivered`, which is the same accessor the HTTP
+        // handler calls. Asserting on a predicate beside the call site would pass
+        // even if the handler stopped using it.
+        let errored = declared_tool_errored("1. 项目概况表编制", "I tried to generate it.");
+
+        assert!(
+            !errored.declared_tool_missing,
+            "the tool really was called; this is not a missing-tool case"
+        );
+        assert!(
+            errored.declared_tool_failed(),
+            "a declared tool that returned an error must report as failed"
+        );
+        assert!(
+            !workflow_of(vec![errored]).any_step_delivered(),
+            "a step whose only declared-tool call FAILED must not count as delivered"
+        );
+    }
+
+    #[test]
+    fn a_step_whose_declared_tool_succeeded_did_deliver() {
+        // The control: the same accessor must not report failed (or refuse to
+        // deliver) when the declared tool actually succeeded, or the flag would be
+        // useless and every workflow would read as undelivered.
+        let ok = succeeded("1. 项目概况表编制", "Created the document.");
+
+        assert!(!ok.declared_tool_failed());
+        assert!(
+            workflow_of(vec![ok]).any_step_delivered(),
+            "a step whose declared tool succeeded must count as delivered"
+        );
+    }
+
+    #[test]
+    fn a_step_that_answered_in_prose_did_not_deliver() {
+        // The original silent-empty-success shape, for the same accessor.
+        let prose = prose_instead_of_the_tool("1. 项目概况表编制", "Here is an overview...");
+
+        assert!(
+            !workflow_of(vec![prose]).any_step_delivered(),
+            "prose standing in for an artifact must not count as delivered"
+        );
     }
 
     /// A step that answered in prose instead of calling the tool it declares.
@@ -547,6 +704,7 @@ mod tests {
             content: Some(content.to_string()),
             citations: Vec::new(),
             tools_used: vec!["list_documents".to_string(), "kb_search".to_string()],
+            tools_failed: Vec::new(),
             max_rounds_reached: false,
             error: None,
             declared_tool_missing: true,
@@ -602,6 +760,7 @@ mod tests {
             content: Some("prose is the expected output here".to_string()),
             citations: Vec::new(),
             tools_used: vec!["kb_search".to_string()],
+            tools_failed: Vec::new(),
             max_rounds_reached: false,
             error: None,
             declared_tool_missing: false,

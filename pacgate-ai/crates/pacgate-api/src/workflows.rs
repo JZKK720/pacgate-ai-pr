@@ -214,6 +214,14 @@ pub struct ExecuteStepResult {
     pub content: Option<String>,
     pub citations: Vec<pacgate_core::CitationRef>,
     pub tools_used: Vec<String>,
+    /// The wire names of this step's tool calls that returned an error.
+    ///
+    /// `tools_used` is appended BEFORE dispatch, so it reports what was attempted.
+    /// Without this field a step whose only `generate_docx` call failed is
+    /// indistinguishable over HTTP from one that produced a document: both have
+    /// content, `error: null`, and `declared_tool_missing: false`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_failed: Vec<String>,
     /// The step's tools ran, but the agent loop hit its tool-call round cap before
     /// the model wrote a closing summary. Its side effects are real (a document was
     /// created) - only the narration is missing.
@@ -336,10 +344,10 @@ pub async fn execute_workflow(
     // reader cannot tell a truncated run from a short workflow.
     let steps_total = workflow.steps.len();
     let failed = result.steps.iter().any(|s| s.error.is_some());
-    let delivered = result
-        .steps
-        .iter()
-        .any(|s| !s.declared_tool_missing && s.error.is_none() && s.content.is_some());
+    // "Delivered" means an artifact-producing step actually SUCCEEDED, not that it
+    // tried. The predicate lives on `WorkflowResult` so the test drives this same
+    // code path rather than a copy of it.
+    let delivered = result.any_step_delivered();
 
     let body = ExecuteWorkflowResponse {
         round_capped: result.steps.iter().any(|s| s.max_rounds_reached),
@@ -357,6 +365,7 @@ pub async fn execute_workflow(
                 content: s.content.clone(),
                 citations: s.citations.clone(),
                 tools_used: s.tools_used.clone(),
+                tools_failed: s.tools_failed.clone(),
                 max_rounds_reached: s.max_rounds_reached,
                 error: s.error.clone(),
                 declared_tool_missing: s.declared_tool_missing,
