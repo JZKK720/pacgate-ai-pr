@@ -885,6 +885,28 @@ $liveStackGates = @(
     # the check that catches a corrected file the container never picked up.
     # Exits 2 when qm is not deployed, since that is normal on a box without it.
     'scripts/test-qm-currentness.ps1'
+    # THE SANDBOX IMAGE'S OWNER, registered 2026-12-12. `audit-qm-bootstrap` already
+    # asserts the image is PRESENT - it caught the 5.0 GB image vanishing - but a
+    # detector is not a keeper, and nothing put it back.
+    #
+    # The absence had no enemy: no script in this repo prunes. The image simply had
+    # no owner, because SANDBOX_BACKEND=local destroys its container between turns and
+    # an unreferenced image is what any disk reclaim collects. A stopped holder makes
+    # it unattractive to `docker image prune -a`; proven with a positive control, where
+    # an unreferenced test image was deleted by the same prune that spared this one.
+    #
+    # -Verify only reads. Establishing the holder is the installer's job.
+    'scripts/selftest-qm-sandbox-keeper.ps1'
+    # THE TOKEN THAT KEEPS EXPIRING, registered 2026-12-12. Expired twice; both
+    # times every container reported healthy while the /api/pacgate proxy and the
+    # sanitizer review panel returned 401/503.
+    #
+    # It cannot be made non-expiring: `pacgate_auth` asserts SERVICE_TOKEN_TTL_HOURS
+    # <= 12, and pacgate-api has no refresh endpoint. The supported path is a re-mint
+    # with the token's own scope, which the Python adapters already do and the
+    # frontend proxy did not. This asserts the renewer preserves scope, refuses
+    # without companion credentials, and recreates the consumer.
+    'scripts/selftest-frontend-token-renewer.ps1'
     # UPSTREAM DRIFT, registered 2026-11-23 - the gate that was missing.
     #
     # The qm pin sat 14 releases behind upstream stable and NOTHING in this repo ever
