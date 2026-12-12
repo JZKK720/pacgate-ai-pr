@@ -51,6 +51,10 @@ delivery **and** release engineering.
 | 035 | Ten-repo evaluation and integration plan (Univer, omnara, DataFlow-WebUI, AG-UI, OpenIntelligentUI, billion-context, 3× OpenMotion, Docxodus) | P1 | **RELEASED AS v0.2.36 (2026-11-22)** — commit `4bfda8b`, tag `v0.2.36`, GHCR run `44998397994` green, all **six** images public (`200` on anonymous HEAD) and sharing revision `4bfda8b66da4`; `test-release-provenance.ps1` **PASSED, exit 0**. Verified against the **published** image, not a local build: `test-docx-redline.ps1` **8/8**, `tools/list` = **29** incl. all three redline tools. Evaluated ten candidate repos against the **bundle stack** (deer-flow + qm + pacgate-mcp), not the editor. **DOCX redline shipped:** `pacgate_redline_compare` / `_accept` / `_reject` (26 → 29 tools) on **`docx-scalpel` 0.13.0** (MIT). Proven on a Chinese clause at clause granularity (`12`→`11`, `壹`→`贰`, insert `五`, `专用`→`普通`); `compare()` **asserts** `accept(redline)==b` and `reject(redline)==a` and refuses a redline that fails, because the failure is invisible to a reviewer. **Container-only defects found+fixed:** `redline.py` was missing from the image, and the bundled **.NET host aborted for want of ICU** so every call raised `DocxodusTransportError` — Dockerfile now installs `libicu-dev libssl3 libstdc++6 ca-certificates` (**never strip it**; wheel is `manylinux_2_28_x86_64`, so no Alpine). **Actionable failures (P1):** `repair_hint` on all three failure shapes incl. the Chinese-path refusal; truncation reports the **computed** split size. Gate `test-mcp-repair-hints.ps1` 26 assertions, mutation-verified — its first version passed a `repair_hint`→`repair_tip` rename because a **comment** mentioned the key; now strips comments and requires `"repair_hint":`. **Rejected:** Univer as editor **and** `engine-formula` (Forms doesn't exist; Canvas **is** paid Boards; OSS Slides deleted 2026-11-04; OSS does no Office I/O; and OfficeCLI 1.0.152 **already computes** `SORT`/`LOOKUP`/`LET`/CJK so there was no gap); omnara (no DAG/join/fan-in); DataFlow-WebUI (forbids auth by policy); OpenIntelligentUI (0 releases, 6 contributors); **Yuan-ManX/open-motion** (492 tools ≈ 74K tokens); **Hada45/Open-Motion** (video app); **fireX-bit/AimatorsAreGoats** (2 files, no source, no LICENSE). **qm:** `QmConfig` has **no `mcp` key**; opencode supports MCP but no adapter exists locally. **P0 closed by measurement:** latency tracks payload **bytes**, not tokens (a same-size body with 24% more tokens was *faster*), cache is already **~99.4%** hit, and 450k tokens still took 14s at 100% hit — so **cache tuning has no headroom**; fitted `2698 + 20.86 ms/1k tok`. See `035-repo-evaluation-and-integration.md` §1.0 |
 | 036 | Release 0.3.10: ship post-v0.3.9 work (AG-UI console, migration backfill, qm raw-env fix) | P1 | **SHIPPED** — `v0.3.10` tagged 2026-12-04 at `3f4fe6a`, all images published, CI green. Superseded by `037-release-0.3.11.md` for the AG-UI console removal and fenced OpenUI cards |
 | 037 | Release 0.3.11: OpenUI fenced cards, drop the AG-UI console | P1 | **SHIPPED — `v0.3.11` tagged 2026-12-05 at `5b34a6e`; all eight first-party images published and anonymously pullable; `test-release-provenance.ps1 -Version 0.3.11` passes; workflow run 47485013555 green.** Shipped: auth gate on the deer-flow proxy (`881146f`), frontend-scoped `PACGATE_MATTER_ID` (`ecc3d72`), the fenced-OpenUI overlay that replaced the AG-UI console (`OpenUiSurfaceContext`, forked `message-list.tsx`, `card-actions.ts`), and `.gitattributes`/`.dockerignore` hardening. Mocked-gateway Playwright card-click verification passed against the rebuilt image; a live-model/gateway round trip is still outstanding. See `037-release-0.3.11.md` |
+| 038 | A workflow step must call the tool it declares | **P1** | **DONE (implemented `c39a9d0`, unreleased)** — `step_tool_was_called` is absent from source. `has_output` accepts prose as output, so a step declaring `generate_docx` that answers in words returns 200 with no artifact. The `## Required tool` prompt is a probability, not a guarantee. See `038-step-tool-was-called.md` |
+| 039 | The per-step round cap must not sit below what the skill asks for | **P1** | **DONE (implemented `5e3ef8c`, unreleased)** — `AgentLoop::new` hardcoded `max_rounds: 10`, while `deliverable-docx/SKILL.md:464` instructs ~15-25 tool calls and to give up past 40. The guidance is unreachable by construction; it bites the branded figures-and-TOC path, not the 3-round template the gate exercises. See `039-configurable-round-cap.md` |
+| 040 | Surface `max_rounds_reached` as a run-level flag | P2 | **DONE (implemented `27cd600`, unreleased)** — a capped step still returns content, so a truncated build is indistinguishable from a complete one unless the caller walks every step. See `040-surface-round-cap-to-caller.md` |
+| 041 | A failing step must not discard the steps that already succeeded | **P1** | **DONE (implemented `c53fff6`, unreleased)** — **highest impact in this set.** `execute_with_router` uses `.await?` per step, so one failure at step 31 of 97 returns `Err` and throws away steps 1-30, leaving any documents they created unreferenced. The library ships templates of up to 97 steps. See `041-partial-workflow-results.md` |
 
 ### Plan 007 sub-documents
 
@@ -77,6 +81,25 @@ not 007. 007 remains the stage log and Appendix A.
 3. `012-master-release-namespace.md` — the namespace decision that gates releases.
 4. `011-ghcr-master-release.md` — the release itself (DONE: 0.1.12 live).
 5. `007-*` — per-machine delivery history and the model-override SQL.
+
+### Docgen fixes added 2026-12-12 (plans 038-041)
+
+**Read 041 first.** It is the only one that loses work rather than hiding it: a single
+failing step discards every result before it. The other three are about making
+invisible states visible, which matters but does not destroy anything.
+
+- **038**, **039** and **041** all touch `pacgate-agent`. They are independent in
+  logic but share files — land them **sequentially**, rebasing each onto the previous.
+  Do not run them concurrently in separate worktrees.
+- **040** touches only `pacgate-api/src/workflows.rs` and is safe to run in parallel.
+- **038 and 041 both add a field to `StepResult`.** Whichever lands second must add
+  its field to the `Ok`/`Err` branches the other introduced, or the struct literal
+  will not compile. This is the one predictable merge conflict in the set.
+- All four are Rust changes to a crate whose binary ships inside
+  `pacgate-api:0.3.21`. **The live stack keeps running the OLD binary until a release
+  exists** (see `docs/superpowers/decisions/2026-11-08-no-local-release-cut.md`). Do
+  not attempt a local image build to "verify" the change — verify with `cargo test`
+  and treat the live gates as regression checks against the released image.
 
 ## End-goal status (updated 2026-09-21; was written 2026-09-16)
 
