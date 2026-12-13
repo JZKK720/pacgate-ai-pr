@@ -3310,6 +3310,32 @@ if ($Update) {
             Write-Host "           contend for the same volumes and network (R4)." -ForegroundColor Yellow
         }
 
+        # THE SANDBOX IMAGE MUST FOLLOW THE RELEASE.
+        #
+        # setup-qm.ps1 establishes the keeper, but its whole block runs only on a
+        # first install (`if (-not $Update)` at the qm section). So after every
+        # `-Update` the compose pin moved to the new release while the local store
+        # still held the OLD image - and nothing pulled the new one. Measured
+        # 2026-12-13: the running qm core asked for
+        # `qm-pacgate-sandbox-local:0.3.17` while the tree pinned 0.3.24 and the
+        # store held 0.3.22. Every sandbox then failed to start with
+        # "local sandbox image ... not found", which reads as a network or prune
+        # problem and is neither - it is a pin that nothing advanced.
+        #
+        # Runs AFTER the re-stage above, so it reads the version just written
+        # rather than the one that was there before.
+        $keeper = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/ensure-qm-sandbox.ps1'
+        if (Test-Path -LiteralPath $keeper) {
+            Write-Host '  Ensuring the qm sandbox image matches this release...' -ForegroundColor DarkGray
+            & $keeper -StagedDir $qmRuntime
+            if ($LASTEXITCODE -ne 0) {
+                # Not fatal: qm is up and only exec-tool turns need a sandbox. Say so
+                # loudly rather than failing an otherwise complete update.
+                Write-Host '  [WARN] the qm sandbox image could not be pulled/held.' -ForegroundColor Yellow
+                Write-Host "         Sandbox (exec-tool) turns will fail until this succeeds: $keeper" -ForegroundColor Yellow
+            }
+        }
+
         # Secrets are preserved by design; say so, because "re-staged" could
         # otherwise read as "rese t".
         if (Test-Path (Join-Path $qmRuntime '.env')) {
