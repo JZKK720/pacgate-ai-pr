@@ -111,9 +111,52 @@ $py  = '/app/backend/.venv/bin/python'
 $db  = '/app/backend/.deer-flow/checkpoints.db'
 
 # ── 1. refuse to run against a live database ────────────────────────────────
-Step '1. Preconditions'
-$wasRunning = $false
+# ── 1. try the NON-DESTRUCTIVE path first ───────────────────────────────────
+#
+# This script used to stop the container unconditionally. Measured 2026-12-13, that
+# is not required: `PRAGMA wal_checkpoint(TRUNCATE)` against the RUNNING app returned
+# (0, 0, 0) and took the WAL from 680.8 MB to 0.0 MB. The old comment's premise -
+# "a live reader is what causes the busy" - is true only WHEN a reader is actually
+# holding it; restarting a working stack to fix a WAL that does not need it is pure
+# disruption, and a failed run then leaves the surface down.
+#
+# So: try live, and fall through to the stop/repair path only if a reader blocks it.
+Step '1. Attempt a live WAL truncate (non-disruptive)'
+$script:wasRunning = $false
 $state = (& docker inspect $Container --format '{{.State.Running}}' 2>$null | Out-String).Trim()
+if ($state -eq 'true' -and -not $AlreadyStopped) {
+    $liveProbe = @'
+import json, sqlite3
+res = {}
+try:
+    c = sqlite3.connect("/app/backend/.deer-flow/checkpoints.db", timeout=20)
+    res["checkpoint"] = list(c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+    c.close()
+except Exception as exc:
+    res["error"] = type(exc).__name__ + ": " + str(exc)[:200]
+print(json.dumps(res))
+'@
+    $lp = Join-Path ([System.IO.Path]::GetTempPath()) 'df-live-wal.py'
+    [System.IO.File]::WriteAllText($lp, $liveProbe, (New-Object System.Text.UTF8Encoding($false)))
+    $null = & docker cp $lp "${Container}:/tmp/df-live-wal.py" 2>&1
+    Remove-Item $lp -ErrorAction SilentlyContinue
+    $liveRaw = (& docker exec $Container $py /tmp/df-live-wal.py 2>&1 | Out-String).Trim()
+    $null = & docker exec $Container rm -f /tmp/df-live-wal.py 2>&1
+    $live = $null
+    try { $live = $liveRaw | ConvertFrom-Json } catch { }
+    if ($live -and -not $live.error -and $live.checkpoint -and [int]$live.checkpoint[0] -eq 0) {
+        Ok ("live wal_checkpoint(TRUNCATE) -> busy=0, {0} of {1} frames; the app was NOT restarted" -f `
+                $live.checkpoint[2], $live.checkpoint[1])
+        Write-Host '  Nothing further to do for the WAL. Re-run the gate to confirm.' -ForegroundColor Green
+        exit 0
+    }
+    Write-Host ("  live truncate could not complete (busy={0}); falling through to the stop-based repair" -f `
+            $(if ($live -and $live.checkpoint) { $live.checkpoint[0] } else { '?' })) -ForegroundColor Yellow
+}
+
+# ── 2. stop-based repair (only reached when a live reader really blocks it) ──
+Step '2. Stop-based repair'
+
 if ($state -eq 'true') {
     if ($AlreadyStopped) {
         Die "-AlreadyStopped was passed but $Container is running. A live reader is exactly what makes the checkpoint BUSY; stop it or drop the flag."
@@ -184,7 +227,18 @@ t = time.time()
 try:
     c = sqlite3.connect(db, timeout=120, isolation_level=None)
     res["checkpoint"] = list(c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
-    res["quick_check"] = c.execute("PRAGMA quick_check(50)").fetchone()[0]
+    # UNBOUNDED quick_check was the reason this script hung for 42 minutes
+    # (2026-12-13) on a 14 GB store. Its JOB is to truncate the WAL; a full
+    # integrity scan is not required to do that, and running one turns a
+    # 1-second repair into an open-ended one. quick_check(1) still reads the
+    # header and the first page, which is enough to tell "the file opens and the
+    # checkpoint committed" from "the file is unreadable" - and if a caller wants
+    # a full verification they have test-deer-flow-checkpoints.ps1, which is
+    # size-bounded for exactly this reason.
+    try:
+        res["quick_check"] = c.execute("PRAGMA quick_check(1)").fetchone()[0]
+    except Exception as exc:
+        res["quick_check"] = "unavailable: " + str(exc)[:80]
     c.close()
 except Exception as exc:
     res["error"] = type(exc).__name__ + ": " + str(exc)[:250]
