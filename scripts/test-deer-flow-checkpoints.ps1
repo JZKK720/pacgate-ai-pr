@@ -44,6 +44,11 @@ $ErrorActionPreference = 'Continue'
 
 $script:failed = 0
 $script:passed = 0
+# Which specific assertion failed, so the closing advice can match the actual fault
+# instead of always recommending a WAL repair. See the RESULT block at the end.
+$script:walFailed = $false
+$script:quickCheckOk = $true
+$script:growthFailed = $false
 function Pass($m) { Write-Host "  [PASS] $m" -ForegroundColor Green; $script:passed++ }
 function Fail($m) { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:failed++ }
 function Warn($m) { Write-Host "  [warn] $m" -ForegroundColor Yellow }
@@ -93,6 +98,7 @@ Write-Host ("         db {0:N0} MB   wal {1:N0} MB" -f ($dbBytes/1MB), $walMB) -
 
 if ($walMB -gt $WalWarnMB) {
     Fail ("the write-ahead log is $walMB MB (> $WalWarnMB MB): checkpointing is not completing. A WAL this large is how 'database disk image is malformed' starts. Run scripts/repair-deer-flow-checkpoints.ps1 with deer-flow STOPPED.")
+    $script:walFailed = $true
     # Stop here. The remaining probes diagnose *why writes fail*, and a blocking WAL
     # is already the answer - running them adds noise (and, if the write probe starts
     # failing, a second symptom pointing at the same cause).
@@ -236,7 +242,7 @@ if ($info.error) {
 else {
     Pass "the store opens (journal_mode=$($info.journal_mode), tables=$($info.tables -join ','))"
     if ($info.quick_check -eq 'ok') { Pass 'quick_check reports a sound file' }
-    else { Fail "quick_check reported: $($info.quick_check)" }
+    else { Fail "quick_check reported: $($info.quick_check)"; $script:quickCheckOk = $false }
 }
 
 # ── 2b. NO SINGLE THREAD MAY HOARD THE STORE.
@@ -261,6 +267,7 @@ if ($info.threads) {
     if ($worst.n -gt $MAX_THREAD_CHECKPOINTS) {
         Fail ("thread {0} holds {1:N0} checkpoints (limit {2:N0}); total rows {3:N0}" -f `
                 $worst.id.Substring(0, 8), $worst.n, $MAX_THREAD_CHECKPOINTS, $info.total_rows)
+        $script:growthFailed = $true
         Write-Host '         A thread this deep is a RUNAWAY LOOP, not a long conversation.' -ForegroundColor Gray
         Write-Host '         It is the shape that produced the 13 GB store: every super-step' -ForegroundColor Gray
         Write-Host '         writes a whole-snapshot checkpoint (checkpoint_channel_mode=full).' -ForegroundColor Gray
@@ -317,8 +324,36 @@ print(json.dumps(res))
 Write-Host ''
 if ($script:failed -gt 0) {
     Write-Host ("RESULT: {0} passed, {1} FAILED" -f $script:passed, $script:failed) -ForegroundColor Red
-    Write-Host '  Fix: stop deer-flow, then run scripts/repair-deer-flow-checkpoints.ps1' -ForegroundColor Red
-    Write-Host '  Do NOT delete the database: quick_check ok means the rows are fine.' -ForegroundColor Red
+    # THE REMEDY MUST MATCH THE FAILURE.
+    #
+    # This block used to print "stop deer-flow, then run repair-deer-flow-checkpoints.ps1"
+    # for ANY failure. That remedy only treats the WAL, so a store whose quick_check is
+    # `ok` but which grew unbounded was told to run a WAL truncate - an operation that
+    # cannot change a single live row, and whose script stops the service. Measured
+    # 2026-12-13: the growth assertion failed while quick_check passed, and the printed
+    # advice was exactly that mismatch.
+    $advice = @()
+    if (-not $script:quickCheckOk) {
+        $advice += '  quick_check did NOT pass - the rows themselves are suspect:'
+        $advice += '    stop deer-flow, then run scripts/repair-deer-flow-checkpoints.ps1'
+        $advice += '    (it backs up first and refuses to proceed on an incomplete copy)'
+    }
+    if ($script:growthFailed) {
+        $advice += '  The store is growing without bound. quick_check being ok does NOT help:'
+        $advice += '    the remedy is DELETING threads, not repairing pages.'
+        $advice += '      .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 1 -WhatIf   # review'
+        $advice += '      .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 1 -Delete    # reclaim'
+        $advice += '    Then stop the RECURRENCE (restart-required):'
+        $advice += '      database.checkpoint_channel_mode: delta   # default is "full"'
+    }
+    if ($script:walFailed) {
+        $advice += '  The WAL is over its limit. That is a writer that cannot checkpoint:'
+        $advice += '    stop deer-flow, then run scripts/repair-deer-flow-checkpoints.ps1'
+        $advice += '    If it recurs with no repair running, find the stuck run - a live'
+        $advice += '    writer keeps the WAL from truncating (see runs.status = running).'
+    }
+    if ($advice.Count -eq 0) { $advice += '  See the [FAIL] line(s) above for the specific check.' }
+    $advice | ForEach-Object { Write-Host $_ -ForegroundColor Red }
     exit 1
 }
 Write-Host ("RESULT: the checkpoint store is writable and its WAL is not leaking. ({0} passed)" -f $script:passed) -ForegroundColor Green
