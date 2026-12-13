@@ -27,6 +27,17 @@
 # SQLite applies the default per connection, and deer-flow opens its own.
 #
 # Exit codes: 0 pass, 1 fail, 2 cannot check.
+#
+# A 500 INSIDE THE FIRST ~30 SECONDS OF A RESTART IS STARTUP, NOT A FAILURE.
+# Measured 2026-12-13: a reconverge recreated deer-flow at 15:47:21 and nginx logged
+# five 500s at 15:47:31-34 (thread-activity, scheduled-tasks, subagent-batches) while
+# the gateway was still mounting routers and the browser polled them on page open.
+# After that window: 84 requests, ZERO 500s, WAL 0 MB, clean truncate.
+#
+# So the triage rule is the container's AGE, not the presence of a 500: inside the
+# first ~30s it is startup; once the gateway has been serving, it is a real failure.
+# The two have been conflated twice in this session - once as "long recursions cause
+# it" and once as a suspected storage fault - so the distinction is written down here.
 
 [CmdletBinding()]
 param(
