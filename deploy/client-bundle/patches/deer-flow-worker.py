@@ -2333,12 +2333,29 @@ async def run_agent(
             if journal is not None and not record.ownership_lost:
                 try:
                     completion_data = journal.get_completion_data()
+                    # A capped run is usually stopped DEEP INSIDE a tool loop, so it
+                    # never emitted a closing answer - `_message_summary_text` only
+                    # records AI text, and every one of the 113 calls in the measured
+                    # run 3ca40333 produced tool calls, not prose. `last_ai_message`
+                    # was therefore legitimately None and the page rendered blank
+                    # even after the snapshot was persisted.
+                    #
+                    # So fall back to the explanation itself. "The run stopped at its
+                    # step limit ... Send a message to continue." is not a model
+                    # answer, but it is TRUE, it is the only thing the run can
+                    # honestly say, and a user looking at a stalled page needs it far
+                    # more than they need an empty field. The error string remains on
+                    # the row regardless; this makes the same fact visible where the
+                    # UI actually reads.
+                    if not completion_data.get("last_ai_message"):
+                        completion_data["last_ai_message"] = error_msg
                     await run_manager.update_finalizing_progress(run_id, **completion_data)
                     logger.warning(
-                        "Run %s capped; kept partial output (messages=%s, tokens=%s)",
+                        "Run %s capped; kept partial output (messages=%s, tokens=%s, ai_text=%s)",
                         run_id,
                         completion_data.get("message_count"),
                         completion_data.get("total_tokens"),
+                        len(completion_data.get("last_ai_message") or ""),
                     )
                 except Exception:
                     logger.warning(
