@@ -1205,6 +1205,25 @@ $measurements = @(
     # requires every patched upstream path to still exist at the target revision.
     'scripts/audit-deer-flow-patches.ps1'
 
+    # THE WAL CEILING, not just the WAL's current size.
+    #
+    # test-deer-flow-checkpoints already asserts the WAL is under 512 MB right now,
+    # but nothing kept it there. Measured 2026-12-13: the WAL reached 680.8 MB and
+    # STAYED there across restarts, and SQLite documents the consequence precisely -
+    # "read performance deteriorates as the WAL file grows in size since each reader
+    # must check the WAL file, and the time needed to check the WAL file is
+    # proportional to the size of the WAL file."
+    #
+    # That is the mechanism behind the 647 chat-page 500s: the page fans out ~15
+    # concurrent reads (scheduled-tasks, subagent-batches, features, skills,
+    # messages/page, token-usage) and every one of them pays the WAL scan. A 681 MB
+    # WAL across fifteen simultaneous readers against a 15.9 GB store is how short
+    # queries turn into 500s.
+    #
+    # This runs as a MEASUREMENT because it is a capacity/tuning signal with a real
+    # remedy (truncate, then set the ceiling) rather than a hard pass/fail on a build.
+    'scripts/test-wal-ceiling.ps1'
+
     # Auxiliary model lanes must be pinned BY NAME. Registered 2026-10-17, after
     # `title.model_name` was found unset in BOTH shipped configs - which sent title
     # generation to `models[0]`, a 25 GB `ollama ps` resident, on EVERY new thread.
