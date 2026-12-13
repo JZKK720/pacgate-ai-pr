@@ -77,7 +77,35 @@ if (-not $Image) {
 function Step($m) { Write-Host ''; Write-Host "== $m" -ForegroundColor Cyan }
 function Ok($m)   { Write-Host "  [OK] $m" -ForegroundColor Green }
 function Warn($m) { Write-Host "  [warn] $m" -ForegroundColor Yellow }
-function Die($m)  { Write-Host "  [FAIL] $m" -ForegroundColor Red; exit 1 }
+
+# A FAILURE MUST NOT LEAVE THE SERVICE DOWN.
+#
+# Measured 2026-12-13: the backup-size check correctly refused a short copy
+# ("backup size 9606725632 != source 13866057728"), and then `exit 1` returned
+# WITHOUT restarting the container it had just stopped. deer-flow sat at
+# `Exited (137)` and the whole chat surface was down until someone noticed and ran
+# `docker start` by hand. The databases were fine the entire time - the reported
+# symptom ("deer-flow is corrupted") was this script's cleanup gap, and a script
+# whose failure mode looks like data loss is worse than one that refuses to run.
+#
+# `Die` is called from every failure path after the stop, so the restore belongs
+# here, not at each call site. It reads $script:wasRunning / $script:Container,
+# which are set by the precondition step before any destructive action.
+$script:wasRunning = $false
+$script:restored = $false
+function Restore-Service {
+    if ($script:wasRunning -and -not $script:restored) {
+        $script:restored = $true
+        Write-Host "  restoring $script:Container (it was running before this script)" -ForegroundColor Yellow
+        $null = & docker start $script:Container 2>&1
+        Write-Host "  [OK] $script:Container started - VERIFY it reaches healthy before trusting the stack" -ForegroundColor Yellow
+    }
+}
+function Die($m) {
+    Write-Host "  [FAIL] $m" -ForegroundColor Red
+    Restore-Service
+    exit 1
+}
 
 $py  = '/app/backend/.venv/bin/python'
 $db  = '/app/backend/.deer-flow/checkpoints.db'
@@ -93,6 +121,8 @@ if ($state -eq 'true') {
     Write-Host "  stopping $Container (a live reader is what blocks the checkpoint)" -ForegroundColor DarkGray
     $null = & docker stop $Container 2>&1
     $wasRunning = $true
+    # Publish to script scope so Restore-Service can undo this from any failure path.
+    $script:wasRunning = $true
     Start-Sleep -Seconds 5
 }
 $state = (& docker inspect $Container --format '{{.State.Running}}' 2>$null | Out-String).Trim()

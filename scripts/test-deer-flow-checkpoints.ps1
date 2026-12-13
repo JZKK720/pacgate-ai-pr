@@ -151,6 +151,20 @@ db = "/app/backend/.deer-flow/checkpoints.db"
 out = {}
 try:
     c = sqlite3.connect("file:" + db + "?mode=ro", uri=True, timeout=15)
+    # Per-thread row counts cheaply, so the caller can name the pathology WITHOUT a
+    # full scan. This runs in milliseconds off the primary key index and is what
+    # makes a 23,056-checkpoint thread visible as the real defect.
+    try:
+        out["threads"] = [
+            {"id": t[0], "n": t[1]}
+            for t in c.execute(
+                "SELECT thread_id, COUNT(*) FROM checkpoints GROUP BY thread_id "
+                "ORDER BY COUNT(*) DESC LIMIT 5"
+            )
+        ]
+        out["total_rows"] = c.execute("SELECT COUNT(*) FROM checkpoints").fetchone()[0]
+    except Exception as exc:
+        out["threads_error"] = type(exc).__name__ + ": " + str(exc)[:120]
     out["quick_check"] = c.execute("PRAGMA quick_check(50)").fetchone()[0]
     out["journal_mode"] = c.execute("PRAGMA journal_mode").fetchone()[0]
     out["tables"] = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")]
@@ -163,8 +177,23 @@ $probePath = Join-Path ([System.IO.Path]::GetTempPath()) 'df-checkpoint-probe.py
 [System.IO.File]::WriteAllText($probePath, $probe, (New-Object System.Text.UTF8Encoding($false)))
 $null = & docker cp $probePath "${Container}:/tmp/df-checkpoint-probe.py" 2>&1
 Remove-Item $probePath -ErrorAction SilentlyContinue
-# 180s: a store under ~2 GB answers in seconds; above that, this is the answer.
-$raw = (Invoke-BoundedDockerExec -TimeoutSeconds 180 -Script {
+
+# THE BOUND IS DERIVED FROM MEASURED THROUGHPUT, NOT PICKED.
+#
+# The previous fixed 180s was not a bound, it was a guess, and measurement on
+# 2026-12-13 proved it wrong: `PRAGMA quick_check(1)` on this exact 13,224 MB store
+# returned ('ok',) after 1932.2 s - 32 minutes - and the file was HEALTHY the whole
+# time. So a healthy 13 GB store could never report anything but CANNOT CHECK, and
+# "cannot check" was being read as "there is a problem" when there was none.
+#
+# Measured throughput is ~7 MB/s, which includes Docker Desktop's Windows bind-mount
+# layer for /app/backend/.deer-flow. The bound is that, tripled for variance, with a
+# floor so a small store still fails fast on a genuinely wedged file. A bounded check
+# that is too SHORT is a false negative on a healthy store; too long only costs wall
+# clock on a run that was going to be slow anyway.
+$checkBudgetSeconds = [int][math]::Min(2700, [math]::Max(180, [math]::Ceiling(($dbBytes / 1MB) / 7.0 * 3)))
+
+$raw = (Invoke-BoundedDockerExec -TimeoutSeconds $checkBudgetSeconds -Script {
         param($c, $p)
         & docker exec $c $p /tmp/df-checkpoint-probe.py 2>&1
     } -Arguments @($Container, $py))
@@ -172,18 +201,21 @@ $null = & docker exec $Container rm -f /tmp/df-checkpoint-probe.py 2>&1
 
 if ($raw -eq '__TIMEOUT__') {
     Write-Host ''
-    Write-Host ("  exit 2 - PRAGMA quick_check did not finish in 180s on a {0:N0} MB store." -f ($dbBytes/1MB)) -ForegroundColor Yellow
+    Write-Host ("  exit 2 - PRAGMA quick_check did not finish in {0}s on a {1:N0} MB store." -f $checkBudgetSeconds, ($dbBytes/1MB)) -ForegroundColor Yellow
     Write-Host '  That is not a corrupted file - it is a store too large to verify in bounded time.' -ForegroundColor Yellow
     Write-Host '  Size comes from LIVE checkpoint blobs of failed runs, not from garbage:' -ForegroundColor Yellow
-    Write-Host '    81% of the 12.5 GB is attached to threads whose status is "error"' -ForegroundColor Gray
-    Write-Host '    (6 threads). Reclaiming it means DELETING threads, via the documented path:' -ForegroundColor Gray
+    Write-Host '    80% of the 12.7 GB is attached to threads whose status is "error"' -ForegroundColor Gray
+    Write-Host '    (7 threads, all 1-6 days old). Reclaiming it means DELETING threads, via the' -ForegroundColor Gray
+    Write-Host '    documented path:' -ForegroundColor Gray
     Write-Host '      .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 30 -Delete' -ForegroundColor Gray
+    Write-Host '    NOTE the age rule alone CANNOT reach them: they are newer than 30 days.' -ForegroundColor Gray
     Write-Host '    Stopping the recurrence is a separate, restart-required change:' -ForegroundColor Gray
     Write-Host '      database.checkpoint_channel_mode: delta   (default is "full")' -ForegroundColor Gray
     Write-Host '    delta is effectively one-way here - no convert-back tool ships.' -ForegroundColor Gray
     Write-Host ("RESULT: 1 passed, 0 failed (CANNOT CHECK - store too large to verify)") -ForegroundColor Yellow
     exit 2
 }
+
 
 $info = $null
 try { $info = $raw | ConvertFrom-Json } catch { }
@@ -205,6 +237,41 @@ else {
     Pass "the store opens (journal_mode=$($info.journal_mode), tables=$($info.tables -join ','))"
     if ($info.quick_check -eq 'ok') { Pass 'quick_check reports a sound file' }
     else { Fail "quick_check reported: $($info.quick_check)" }
+}
+
+# ── 2b. NO SINGLE THREAD MAY HOARD THE STORE.
+#
+# This is the assertion that catches the ACTUAL defect, and nothing in the suite had
+# it. A healthy file can still be pathological: measured 2026-12-13 on this box, one
+# thread held 23,056 checkpoints / 5.8 GB, and seven `error` threads held 10.15 GB of
+# the 12.66 GB total (80%). `quick_check` says "ok" the whole time, the container is
+# healthy, and chat works - so every other gate stays green while the store grows
+# without bound until verification itself stops being possible.
+#
+# WHY A COUNT, NOT JUST SIZE. Size is a lagging symptom. The count says what produced
+# it: one thread accumulating a checkpoint per super-step across a runaway loop. A
+# 23k-row thread is not a big conversation, it is a loop that never converged - so
+# the count is the signal that points at a cause rather than at the disk.
+#
+# The row counts come from the same cheap index scan as the probe, so this costs
+# nothing extra even when quick_check takes half an hour.
+$MAX_THREAD_CHECKPOINTS = 5000
+if ($info.threads) {
+    $worst = @($info.threads)[0]
+    if ($worst.n -gt $MAX_THREAD_CHECKPOINTS) {
+        Fail ("thread {0} holds {1:N0} checkpoints (limit {2:N0}); total rows {3:N0}" -f `
+                $worst.id.Substring(0, 8), $worst.n, $MAX_THREAD_CHECKPOINTS, $info.total_rows)
+        Write-Host '         A thread this deep is a RUNAWAY LOOP, not a long conversation.' -ForegroundColor Gray
+        Write-Host '         It is the shape that produced the 13 GB store: every super-step' -ForegroundColor Gray
+        Write-Host '         writes a whole-snapshot checkpoint (checkpoint_channel_mode=full).' -ForegroundColor Gray
+        Write-Host '         Reclaim with the documented path, and check why the run never' -ForegroundColor Gray
+        Write-Host '         converged rather than only deleting the evidence:' -ForegroundColor Gray
+        Write-Host '           .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 1 -WhatIf' -ForegroundColor Gray
+    }
+    else {
+        Pass ("no thread exceeds {0:N0} checkpoints (deepest: {1:N0}; {2:N0} rows total)" -f `
+                $MAX_THREAD_CHECKPOINTS, $worst.n, $info.total_rows)
+    }
 }
 
 # ── 3. a writer must be able to write. This is the assertion that actually caught the
