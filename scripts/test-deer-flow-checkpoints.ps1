@@ -139,10 +139,14 @@ else {
 #   by `threads_meta.status`: error 10,145.8 MB (81%), idle 2,302.9 MB,
 #   interrupted 99.8 MB, orphan 2.3 MB. Six threads carry status `error`.
 #
-#   So reclaiming the EXISTING 12.5 GB requires DELETING threads, and the only
-#   safe path is the documented one: `clean-thread-workspaces.ps1 -OlderThanDays N
-#   -Delete` (which goes through `DELETE /api/threads/{id}` so the directory,
-#   the checkpoint rows and the `threads_meta` row all move together).
+#   CORRECTED 2026-12-14: this used to claim reclaiming the store "requires DELETING
+#   threads". That was WRONG and acting on it would destroy conversations for nothing.
+#   In `full` mode every row is a whole snapshot, so the newer rows already contain the
+#   state of the older ones. Measured: keeping the newest 100 rows per thread across
+#   all 30 threads takes 15,623.9 MB -> 387.4 MB (15.2 GB reclaimed, every thread kept).
+#   `scripts/prune-checkpoints.ps1` does exactly that and is a dry run by default.
+#   `clean-thread-workspaces.ps1` remains for retention/abandonment, which is a
+#   different question from reclaiming redundant snapshots.
 #
 #   Stopping the RECURRENCE is a different change: `database.checkpoint_channel_mode`
 #   defaults to `full` (whole-snapshot per super-step). `delta` stores sentinel
@@ -209,15 +213,29 @@ if ($raw -eq '__TIMEOUT__') {
     Write-Host ''
     Write-Host ("  exit 2 - PRAGMA quick_check did not finish in {0}s on a {1:N0} MB store." -f $checkBudgetSeconds, ($dbBytes/1MB)) -ForegroundColor Yellow
     Write-Host '  That is not a corrupted file - it is a store too large to verify in bounded time.' -ForegroundColor Yellow
-    Write-Host '  Size comes from LIVE checkpoint blobs of failed runs, not from garbage:' -ForegroundColor Yellow
-    Write-Host '    80% of the 12.7 GB is attached to threads whose status is "error"' -ForegroundColor Gray
-    Write-Host '    (7 threads, all 1-6 days old). Reclaiming it means DELETING threads, via the' -ForegroundColor Gray
-    Write-Host '    documented path:' -ForegroundColor Gray
-    Write-Host '      .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 30 -Delete' -ForegroundColor Gray
-    Write-Host '    NOTE the age rule alone CANNOT reach them: they are newer than 30 days.' -ForegroundColor Gray
-    Write-Host '    Stopping the recurrence is a separate, restart-required change:' -ForegroundColor Gray
-    Write-Host '      database.checkpoint_channel_mode: delta   (default is "full")' -ForegroundColor Gray
-    Write-Host '    delta is effectively one-way here - no convert-back tool ships.' -ForegroundColor Gray
+    Write-Host ''
+    # THE REMEDY HERE WAS WRONG AND IS CORRECTED. It used to say reclaiming the store
+    # "means DELETING threads". That is false, and acting on it would destroy
+    # conversations for no reason.
+    #
+    # Measured 2026-12-14: `checkpoint_channel_mode` is `full`, so every checkpoint row
+    # is a WHOLE SNAPSHOT; decoding the newest row of the worst thread shows it already
+    # carries the complete conversation (45 messages plus every state channel). The
+    # other 23,055 rows are redundant copies. Keeping the newest 100 per thread across
+    # all 30 threads takes 15,623.9 MB -> 387.4 MB - 15.2 GB reclaimed, every thread
+    # kept. scripts/prune-checkpoints.ps1 does this and is a dry run by default.
+    Write-Host '  THE SIZE IS REDUNDANT SNAPSHOTS, NOT GARBAGE AND NOT DEAD THREADS.' -ForegroundColor Yellow
+    Write-Host '  In `full` mode each row is a whole snapshot, so older rows repeat state the' -ForegroundColor Gray
+    Write-Host '  newest row already holds. Keep the newest N per thread instead:' -ForegroundColor Gray
+    Write-Host '      .\scripts\prune-checkpoints.ps1                      # dry run, shows what it reclaims' -ForegroundColor Gray
+    Write-Host '      .\scripts\prune-checkpoints.ps1 -Delete              # back up, prune, VACUUM' -ForegroundColor Gray
+    Write-Host '  Do NOT delete threads to reclaim space - that destroys conversations and is not' -ForegroundColor Gray
+    Write-Host '  necessary. (clean-thread-workspaces.ps1 still exists for retention/abandonment,' -ForegroundColor Gray
+    Write-Host '  which is a different question.)' -ForegroundColor Gray
+    Write-Host '  VACUUM matters: auto_vacuum is 0 here, so without it the freed pages are never' -ForegroundColor Gray
+    Write-Host '  returned - which is why a 15.9 GB file can hold only a few hundred MB of rows.' -ForegroundColor Gray
+    Write-Host '  If growth recurs after pruning, THEN consider (restart-required, one-way):' -ForegroundColor Gray
+    Write-Host '      database.checkpoint_channel_mode: delta' -ForegroundColor Gray
     Write-Host ("RESULT: 1 passed, 0 failed (CANNOT CHECK - store too large to verify)") -ForegroundColor Yellow
     exit 2
 }
@@ -272,8 +290,9 @@ if ($info.threads) {
         Write-Host '         It is the shape that produced the 13 GB store: every super-step' -ForegroundColor Gray
         Write-Host '         writes a whole-snapshot checkpoint (checkpoint_channel_mode=full).' -ForegroundColor Gray
         Write-Host '         Reclaim with the documented path, and check why the run never' -ForegroundColor Gray
-        Write-Host '         converged rather than only deleting the evidence:' -ForegroundColor Gray
-        Write-Host '           .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 1 -WhatIf' -ForegroundColor Gray
+        Write-Host '         converged rather than only pruning the evidence:' -ForegroundColor Gray
+        Write-Host '           .\scripts\prune-checkpoints.ps1              # dry run, every thread kept' -ForegroundColor Gray
+        Write-Host '           .\scripts\prune-checkpoints.ps1 -Delete      # back up, prune, VACUUM' -ForegroundColor Gray
     }
     else {
         Pass ("no thread exceeds {0:N0} checkpoints (deepest: {1:N0}; {2:N0} rows total)" -f `
@@ -339,11 +358,16 @@ if ($script:failed -gt 0) {
         $advice += '    (it backs up first and refuses to proceed on an incomplete copy)'
     }
     if ($script:growthFailed) {
-        $advice += '  The store is growing without bound. quick_check being ok does NOT help:'
-        $advice += '    the remedy is DELETING threads, not repairing pages.'
-        $advice += '      .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 1 -WhatIf   # review'
-        $advice += '      .\scripts\clean-thread-workspaces.ps1 -OlderThanDays 1 -Delete    # reclaim'
-        $advice += '    Then stop the RECURRENCE (restart-required):'
+        $advice += '  One thread holds more checkpoints than any real conversation needs:'
+        $advice += '    that is a RUNAWAY LOOP writing a whole snapshot per super-step, and the'
+        $advice += '    remedy is to prune redundant snapshots - NOT to delete threads.'
+        $advice += '      .\scripts\prune-checkpoints.ps1                 # dry run: shows reclaim + which thread'
+        $advice += '      .\scripts\prune-checkpoints.ps1 -Delete         # back up, prune, VACUUM'
+        $advice += '    Every thread and every message is kept; only repeated historical'
+        $advice += '    snapshots are removed (in `full` mode the newest row holds the state).'
+        $advice += '    If the same thread runs away again, that is a loop defect - find why it'
+        $advice += '    never converged rather than only pruning the evidence.'
+        $advice += '    Bounding recurrence is a separate, restart-required change:'
         $advice += '      database.checkpoint_channel_mode: delta   # default is "full"'
     }
     if ($script:walFailed) {
