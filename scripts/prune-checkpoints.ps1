@@ -78,21 +78,21 @@ function Die($m) { Bad $m; Restore-Service; exit 1 }
 
 Step '1. Preconditions'
 $state = (& docker inspect $Container --format '{{.State.Running}}' 2>$null | Out-String).Trim()
+# THE ANALYSIS RUNS BEFORE THE STOP, ALWAYS.
+#
+# An earlier version stopped the container here and then analysed through
+# `docker exec`, which cannot reach a stopped container: `-Delete` would take the
+# service down, the analysis would fail, and nothing would be pruned. `docker exec`
+# against a stopped container returns nothing, and an empty string casts to 0 - which
+# is exactly the failure repair-deer-flow-checkpoints.ps1 documents at its own backup
+# step, and I reproduced it anyway.
+#
+# So: read first (read-only, no disruption), and only stop once we know there is work
+# to do and a verified backup to fall back on.
 if (-not $Delete) {
-    # A DRY RUN MUST NOT STOP ANYTHING. The analysis is read-only, and taking the
-    # stack down to look at it would be the same mistake this script exists to avoid.
     Write-Host '  dry run - the stack is NOT stopped' -ForegroundColor DarkGray
 }
-elseif ($state -eq 'true' -and -not $AllowRunning) {
-    Write-Host "  stopping $Container (pruning must not race a writer)" -ForegroundColor DarkGray
-    $null = & docker stop $Container 2>&1
-    $script:wasRunning = $true
-    Start-Sleep -Seconds 5
-}
-elseif ($state -eq 'true') {
-    Write-Host '  -AllowRunning: proceeding against a live stack (a concurrent write may abort the VACUUM)' -ForegroundColor Yellow
-}
-Ok "$Container running=$(((& docker inspect $Container --format '{{.State.Running}}').Trim()))"
+Ok "$Container running=$($state)"
 
 # ── analyse: what WOULD be deleted, per thread ──────────────────────────────
 Step "2. Analyse (keep newest $KeepPerThread per thread)"
@@ -206,8 +206,23 @@ if (-not $Delete) {
     exit 0
 }
 
+# ── NOW stop the writer, with the plan already validated above ─────────────
+Step '3. Quiesce the writer'
+$stillRunning = (& docker inspect $Container --format '{{.State.Running}}' 2>$null | Out-String).Trim()
+if ($stillRunning -eq 'true' -and -not $AllowRunning) {
+    Write-Host "  stopping $Container (pruning and VACUUM must not race a writer)" -ForegroundColor DarkGray
+    $null = & docker stop $Container 2>&1
+    $script:wasRunning = $true
+    Start-Sleep -Seconds 5
+}
+elseif ($stillRunning -eq 'true') {
+    Write-Host '  -AllowRunning: pruning against a live stack; a concurrent write may abort the VACUUM' -ForegroundColor Yellow
+}
+$nowState = (& docker inspect $Container --format '{{.State.Running}}' 2>$null | Out-String).Trim()
+Ok "$Container running=$nowState"
+
 # ── back up, verify, prune, vacuum ──────────────────────────────────────────
-Step '3. Backup and verify'
+Step '4. Backup and verify'
 New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
 function OnVolume([string]$sh) {
     ((& docker run --rm --volumes-from $Container --entrypoint sh 'alpine:3.20' -c $sh 2>$null | Out-String).Trim())
