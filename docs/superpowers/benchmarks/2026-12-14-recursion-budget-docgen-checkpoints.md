@@ -105,3 +105,33 @@ chat-page 500s (15 concurrent reads per page load), not recursion.
 - The 500 investigation used the access log, not APM traces; the cold-start window is
   inferred from container `StartedAt` vs log timestamps.
 - `prune-checkpoints.ps1 -Delete` was NOT executed - only its dry run was verified.
+
+## ADDENDUM 2026-12-14 (later): the load test WAS run, and it changes the ranking
+
+The concurrent-read measurement was done after this record was written. Result:
+
+| concurrency | p50 | p95 |
+| --- | --- | --- |
+| 1 | 4,851 ms | 4,902 ms |
+| 4 | 6,446 ms | 6,562 ms |
+| 8 | 8,863 ms | 10,427 ms |
+| 16 | 17,591 ms | 17,966 ms |
+
+Reads serialize rather than scale, and p95 crosses 10 s at 8 readers - past where a
+gateway timeout kills the request. **That is the mechanism behind the 647 500s.**
+
+Cause, isolated by A/B on the SAME file with the SAME query:
+
+| thread | rows | read |
+| --- | --- | --- |
+| 2fd5e02f (pruned to 100) | 100 | **19.5 ms** |
+| 3f239fab (unpruned) | 16,564 | **3,151 ms** |
+
+**161x, from row count alone.** So pruning is the primary fix, and it is worth more than
+any index change. A composite index was tested and did NOT remove the temp B-tree.
+
+Practical warning: mutating this file through Docker Desktop's Windows bind mount is
+prohibitively slow. Deleting 23k rows ran >81 minutes without finishing; `VACUUM INTO`
+was still writing at 12.6 GB after ~50 minutes. Budget HOURS for the prune, with the
+stack stopped, not minutes.
+
