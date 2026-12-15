@@ -315,12 +315,18 @@ print(json.dumps(res))
 
 $pp = Join-Path ([System.IO.Path]::GetTempPath()) 'df-prune.py'
 [System.IO.File]::WriteAllText($pp, $prune, (New-Object System.Text.UTF8Encoding($false)))
-$null = & docker cp $pp "${Container}:/tmp/df-prune.py" 2>&1
-Remove-Item $pp -ErrorAction SilentlyContinue
-# Through a throwaway container: the app is stopped, so `docker exec` would fail and its
-# empty output would cast to 0 - the false zero this repo has hit twice.
+# MOUNT THE SCRIPT IN; do NOT `docker cp` it to the container.
+#
+# The prune runs in a THROWAWAY container over `--volumes-from`, because the app is
+# stopped and `docker exec` cannot reach a stopped container. A file copied into
+# `<container>:/tmp` therefore does NOT exist for that throwaway container - measured
+# 2026-12-15: "can't open file '/tmp/df-prune.py'". The script is mounted from the host
+# instead, which is the same technique repair-deer-flow-checkpoints.ps1 uses.
+#
+# The host path is passed as-is: Docker Desktop accepts the Windows path on a -v mount.
 $img = (& docker inspect $Container --format '{{.Config.Image}}' | Out-String).Trim()
-$pRaw = (& docker run --rm --volumes-from $Container --entrypoint $py $img /tmp/df-prune.py 2>&1 | Out-String).Trim()
+$pRaw = (& docker run --rm --volumes-from $Container -v "${pp}:/tmp/df-prune.py:ro" --entrypoint $py $img /tmp/df-prune.py 2>&1 | Out-String).Trim()
+Remove-Item $pp -ErrorAction SilentlyContinue
 
 $p = $null
 try { $p = $pRaw | ConvertFrom-Json } catch { }
