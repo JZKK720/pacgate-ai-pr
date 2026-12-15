@@ -144,7 +144,7 @@ RUN uv pip install --python /app/backend/.venv/bin/python \
 #   2. SELF-UPDATE. The binary rewrites itself from github.com on first run. That
 #      makes the deployed version depend on the client network and on the day it
 #      ran - unversioned and unreproducible. The runtime env below disables it.
-ARG OFFICECLI_VERSION=v1.0.164
+ARG OFFICECLI_VERSION=v1.0.165
 RUN python3 -c "import urllib.request,os,sys; \
     v=sys.argv[1]; \
     url='https://github.com/iOfficeAI/OfficeCLI/releases/download/'+v+'/officecli-linux-x64'; \
