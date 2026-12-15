@@ -116,23 +116,96 @@ if ($WhatIf) {
     exit 0
 }
 
-$action = New-ScheduledTaskAction -Execute 'pwsh.exe' `
-    -Argument "-NoProfile -NoLogo -ExecutionPolicy Bypass -File `"$PSScriptRoot\keep-frontend-token-fresh.ps1`" -RunOnce -RenewBelowMinutes $RenewBelowMinutes" `
-    -WorkingDirectory $repoRoot
-$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) `
-    -RepetitionInterval (New-TimeSpan -Hours 1)
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopOnIdleEnd `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances IgnoreNew
-$principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) `
-    -LogonType S4U -RunLevel Highest
+# RESOLVE THE INTERPRETER TO AN ABSOLUTE PATH, AND PREFER schtasks.
+#
+# Two failures measured 2026-12-15, both of which produced a task that LOOKED registered
+# and silently never ran:
+#
+#   1. `Register-ScheduledTask` (any RunLevel) requires an ELEVATED shell on this account
+#      and fails with "Access is denied". So the fix could not be installed at all.
+#   2. `schtasks` installed it fine, but the task stored the bare name `pwsh.exe`. On a
+#      Windows Store PowerShell that name is an App Execution Alias, and a non-interactive
+#      task cannot reparse it: the run returned 0x80070002 (file not found) with the task
+#      still marked Ready. The keeper was "installed" and did nothing - the same
+#      green-that-cannot-fail shape as everything else this release fixed.
+#
+# So: resolve a real pwsh.exe, write the absolute path into the command, and PROVE it by
+# running the task and checking the exit code before claiming success.
+function Resolve-PwshPath {
+    $cmd = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $src = $cmd.Source
+        # A WindowsApps alias is a reparse point with no Target; reject it.
+        if ($src -and $src -notmatch 'WindowsApps') { return $src }
+    }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\powershell\7\pwsh.exe'),
+        (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'PowerShell\7\pwsh.exe')
+    )
+    foreach ($c in $candidates) { if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
+    return $null
+}
 
+$pwshPath = Resolve-PwshPath
+if (-not $pwshPath) {
+    Write-Host '[FAIL] could not resolve a real pwsh.exe (only a WindowsApps alias was found).' -ForegroundColor Red
+    Write-Host '       A scheduled task cannot run the alias; install PowerShell 7 or pass an absolute path.' -ForegroundColor Yellow
+    exit 1
+}
+Write-Host "[..] interpreter: $pwshPath" -ForegroundColor DarkGray
+
+$taskCmd = "`"$pwshPath`" -NoProfile -NoLogo -ExecutionPolicy Bypass -File `"$PSScriptRoot\keep-frontend-token-fresh.ps1`" -RunOnce -RenewBelowMinutes $RenewBelowMinutes"
+
+# schtasks first: it works unelevated here, and it is the path that was verified.
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Write-Host "[..] Task '$TaskName' exists - replacing it." -ForegroundColor Cyan
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    & schtasks /delete /tn $TaskName /f 2>&1 | Out-Null
 }
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
-    -Settings $settings -Principal $principal `
-    -Description 'Refresh the Pacgate frontend service token hourly (8h TTL, so a daily job cannot keep up).' | Out-Null
-Write-Host "[OK] Registered '$TaskName' - hourly, renews when <= $RenewBelowMinutes minutes remain." -ForegroundColor Green
-Write-Host '     Verify with: .\scripts\keep-frontend-token-fresh.ps1 -Status' -ForegroundColor DarkGray
-exit 0
+$created = $false
+try {
+    $out = & schtasks /create /tn $TaskName /tr $taskCmd /sc hourly /st 00:05 /f 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[OK] Registered '$TaskName' (hourly, renews at <= $RenewBelowMinutes min)." -ForegroundColor Green
+        $created = $true
+    }
+    else {
+        Write-Host "[warn] schtasks failed: $out" -ForegroundColor Yellow
+    }
+}
+catch { Write-Host "[warn] schtasks threw: $($_.Exception.Message)" -ForegroundColor Yellow }
+
+if (-not $created) {
+    # Fall back to the cmdlet, which needs elevation but supports repetition properly.
+    try {
+        $action = New-ScheduledTaskAction -Execute $pwshPath -Argument "-NoProfile -NoLogo -ExecutionPolicy Bypass -File `"$PSScriptRoot\keep-frontend-token-fresh.ps1`" -RunOnce -RenewBelowMinutes $RenewBelowMinutes" -WorkingDirectory $repoRoot
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours 1)
+        $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopOnIdleEnd -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
+            -Description 'Refresh the Pacgate frontend service token hourly (8h TTL, so a daily job cannot keep up).' | Out-Null
+        Write-Host "[OK] Registered '$TaskName' via the task cmdlet." -ForegroundColor Green
+        $created = $true
+    }
+    catch {
+        Write-Host '[FAIL] could not register the task (the cmdlet path needs an elevated shell).' -ForegroundColor Red
+        Write-Host '       Run this from an Administrator prompt, or create the task by hand with:' -ForegroundColor Yellow
+        Write-Host "         $taskCmd" -ForegroundColor Gray
+        exit 1
+    }
+}
+
+# PROVE IT RUNS. A registered task that returns 0x80070002 is the failure this exists for.
+Write-Host '[..] running the task once to verify it actually executes...' -ForegroundColor DarkGray
+& schtasks /run /tn $TaskName 2>&1 | Out-Null
+Start-Sleep -Seconds 45
+$verify = & schtasks /query /tn $TaskName /fo LIST /v 2>&1
+$lastResult = ($verify | Select-String -Pattern 'Last Result:\s+(-?\d+)' | Select-Object -First 1)
+if ($lastResult -and $lastResult.Matches[0].Groups[1].Value -eq '0') {
+    Write-Host "[OK] the task ran and exited 0 - the keeper is genuinely installed." -ForegroundColor Green
+    exit 0
+}
+$code = if ($lastResult) { $lastResult.Matches[0].Groups[1].Value } else { 'unknown' }
+Write-Host "[FAIL] the task is registered but did NOT run successfully (Last Result: $code)." -ForegroundColor Red
+Write-Host '       0x80070002 means the command path could not be resolved by the task host.' -ForegroundColor Yellow
+Write-Host "       Stored command: $taskCmd" -ForegroundColor Gray
+exit 1
