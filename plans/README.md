@@ -271,3 +271,4 @@ added without updating it.
 
 - 007 is reserved for the AIPC handoff workstream.
 - Number 011+ sequentially; do not reuse 007.
+| 042 | Carry resolved tool arguments across workflow steps | **P1** | **TODO** — a 3-step workflow called `find_in_document` 27 times because step 1's resolved `document_id` never reaches step 2; the duplicate detector cannot fire because the arguments differ each call. Measured, reproducible every run. See `042-carry-resolved-tool-args-across-steps.md` |
