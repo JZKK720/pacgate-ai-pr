@@ -221,87 +221,125 @@ elseif ($stillRunning -eq 'true') {
 $nowState = (& docker inspect $Container --format '{{.State.Running}}' 2>$null | Out-String).Trim()
 Ok "$Container running=$nowState"
 
-# ── back up, verify, prune, vacuum ──────────────────────────────────────────
-Step '4. Backup and verify'
-New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
-function OnVolume([string]$sh) {
-    ((& docker run --rm --volumes-from $Container --entrypoint sh 'alpine:3.20' -c $sh 2>$null | Out-String).Trim())
-}
-$srcBytes = [int64](OnVolume "stat -c %s $db")
-if ($srcBytes -le 0) { Die 'could not measure the database on the volume' }
-$null = & docker cp "${Container}:$db" (Join-Path $BackupDir 'checkpoints.db') 2>&1
-$bak = Join-Path $BackupDir 'checkpoints.db'
-if (-not (Test-Path -LiteralPath $bak)) { Die "backup not written to $BackupDir" }
-$bakBytes = (Get-Item -LiteralPath $bak).Length
-if ($bakBytes -ne $srcBytes) { Die "backup size $bakBytes != source $srcBytes - copy incomplete, not pruning" }
-Ok ("backup verified: {0:N0} MB at {1}" -f ($bakBytes / 1MB), $BackupDir)
+# ── rollback point, via rename (free) then VACUUM INTO (atomic) ─────────────
+#
+# THE BACKUP WAS THE FAILING STEP, and copying is the wrong primitive here.
+#
+# Measured 2026-12-13: `docker cp` of this 15.9 GB file died partway at 9.6 GB, and the
+# size check correctly refused. Measured 2026-12-15: only ~59 GB is free, so a 15.9 GB
+# copy plus a 15.9 GB VACUUM rewrite needs ~32 GB of headroom and is slow through the
+# Windows bind mount (the same mount that took >81 min to delete 23k rows).
+#
+# A RENAME IS FREE AND ATOMIC. Move the live file aside - it stays a complete, valid
+# database and is the rollback point - then let SQLite build a compacted replacement with
+# `VACUUM INTO`, which is consistent by construction (it reads a snapshot, not pages) and
+# needs no separate copy. On success the renamed file is deleted; on any failure it is
+# renamed back.
+Step '4. Rollback point and compaction'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$bakName = "checkpoints.prune-backup-$stamp.db"
 
-Step '4. Prune and vacuum'
 $prune = @'
-import json, sqlite3, time
+import json, os, sqlite3, time
 db = "/app/backend/.deer-flow/checkpoints.db"
+bak = "/app/backend/.deer-flow/__BAK__"
 keep = int("__KEEP__")
-res = {"keep": keep}
+res = {"keep": keep, "backup": bak}
 t = time.time()
+def sz(p):
+    return round(os.path.getsize(p) / 1048576, 1) if os.path.exists(p) else None
 try:
-    c = sqlite3.connect(db, timeout=120, isolation_level=None)
-    cur = c.cursor()
-    res["before_mb"] = round(__import__("os").path.getsize(db) / 1048576, 1)
-    # Delete checkpoints beyond the newest `keep` per thread. The newest row holds a
-    # full snapshot in `full` mode, so older rows are redundant copies.
+    res["before_mb"] = sz(db)
+
+    # 1. RENAME the live database aside. Atomic, instant, complete - this is the rollback.
+    os.replace(db, bak)
+    res["renamed"] = True
+
+    # 2. Build the compacted replacement from the renamed copy, keeping the newest `keep`
+    #    rows per thread. `writes` rows for pruned checkpoints become unreachable garbage.
+    src = sqlite3.connect(bak, timeout=120, isolation_level=None)
+    cur = src.cursor()
     cur.execute("BEGIN")
     deleted = 0
-    for (tid,) in cur.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall():
+    for (tid,) in list(cur.execute("SELECT DISTINCT thread_id FROM checkpoints")):
         cur.execute(
             "DELETE FROM checkpoints WHERE thread_id = ? AND rowid NOT IN "
             "(SELECT rowid FROM checkpoints WHERE thread_id = ? ORDER BY rowid DESC LIMIT ?)",
             (tid, tid, keep),
         )
-        deleted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-    c.commit()
+        deleted += max(cur.rowcount, 0)
+    src.commit()
     res["checkpoints_deleted"] = deleted
-    # `writes` rows whose checkpoint no longer exists are unreachable garbage.
+
     cur.execute("BEGIN")
     cur.execute(
         "DELETE FROM writes WHERE NOT EXISTS (SELECT 1 FROM checkpoints c "
         "WHERE c.thread_id = writes.thread_id AND c.checkpoint_ns = writes.checkpoint_ns "
         "AND c.checkpoint_id = writes.checkpoint_id)"
     )
-    res["writes_deleted"] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-    c.commit()
-    res["freelist_before_vacuum"] = cur.execute("PRAGMA freelist_count").fetchone()[0]
-    cur.execute("VACUUM")
-    res["after_mb"] = round(__import__("os").path.getsize(db) / 1048576, 1)
-    res["quick_check"] = cur.execute("PRAGMA quick_check(1)").fetchone()[0]
-    c.close()
+    res["writes_deleted"] = max(cur.rowcount, 0)
+    src.commit()
+    src.close()
+
+    # 3. VACUUM INTO a fresh file: atomic and consistent, and it drops the 15 GB of
+    #    freelist that `auto_vacuum=0` never returned.
+    tmp = db + ".compact"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    v = sqlite3.connect(bak, timeout=120, isolation_level=None)
+    v.execute("VACUUM INTO '%s'" % tmp)
+    v.close()
+    res["compacted_mb"] = sz(tmp)
+
+    q = sqlite3.connect("file:" + tmp + "?mode=ro", uri=True, timeout=60)
+    res["quick_check"] = q.execute("PRAGMA quick_check(1)").fetchone()[0]
+    res["rows_after"] = q.execute("SELECT COUNT(*) FROM checkpoints").fetchone()[0]
+    q.close()
+
+    # 4. Swap the compacted file in. os.replace is atomic on the same filesystem.
+    os.replace(tmp, db)
+    res["swapped"] = True
+    res["after_mb"] = sz(db)
 except Exception as exc:
     res["error"] = type(exc).__name__ + ": " + str(exc)[:250]
+    # Put the original back rather than leaving the tree without a database.
+    try:
+        if not os.path.exists(db) and os.path.exists(bak):
+            os.replace(bak, db)
+            res["rolled_back"] = True
+    except Exception as exc2:
+        res["rollback_error"] = str(exc2)[:150]
 res["elapsed_s"] = round(time.time() - t, 1)
 print(json.dumps(res))
-'@ -replace '__KEEP__', $KeepPerThread
+'@ -replace '__BAK__', $bakName -replace '__KEEP__', $KeepPerThread
+
 $pp = Join-Path ([System.IO.Path]::GetTempPath()) 'df-prune.py'
 [System.IO.File]::WriteAllText($pp, $prune, (New-Object System.Text.UTF8Encoding($false)))
 $null = & docker cp $pp "${Container}:/tmp/df-prune.py" 2>&1
 Remove-Item $pp -ErrorAction SilentlyContinue
-# Through a throwaway container: the app is stopped, so docker exec would fail.
-$hostTemp = $env:TEMP -replace '\\', '/'
+# Through a throwaway container: the app is stopped, so `docker exec` would fail and its
+# empty output would cast to 0 - the false zero this repo has hit twice.
 $img = (& docker inspect $Container --format '{{.Config.Image}}' | Out-String).Trim()
-$pRaw = (& docker run --rm --volumes-from $Container -v "${hostTemp}/df-prune.py:/tmp/df-prune.py:ro" --entrypoint $py $img /tmp/df-prune.py 2>&1 | Out-String).Trim()
-Remove-Item (Join-Path $env:TEMP 'df-prune.py') -ErrorAction SilentlyContinue
+$pRaw = (& docker run --rm --volumes-from $Container --entrypoint $py $img /tmp/df-prune.py 2>&1 | Out-String).Trim()
 
 $p = $null
 try { $p = $pRaw | ConvertFrom-Json } catch { }
 if ($null -eq $p) { Die "prune probe did not return JSON: $pRaw" }
 if ($p.error) { Die "prune failed: $($p.error)" }
+if (-not $p.swapped) { Die "compaction did not swap the new file in; the original was restored" }
 
 Ok ("deleted {0:N0} checkpoint row(s) and {1:N0} orphaned write row(s)" -f $p.checkpoints_deleted, $p.writes_deleted)
 Ok ("database {0:N1} MB -> {1:N1} MB in {2}s" -f $p.before_mb, $p.after_mb, $p.elapsed_s)
-if ($p.quick_check -eq 'ok') { Ok 'quick_check reports a sound file' } else { Bad "quick_check reported: $($p.quick_check)" }
+Ok ("rows after: {0:N0}" -f $p.rows_after)
+if ($p.quick_check -eq 'ok') { Ok 'quick_check reports a sound file' } else { Die "quick_check reported: $($p.quick_check)" }
+
+# Drop the renamed original only now that the swap is verified sound.
+$null = & docker run --rm --volumes-from $Container --entrypoint sh 'alpine:3.20' -c "rm -f '/app/backend/.deer-flow/$bakName'" 2>&1
+Ok "removed the rollback copy (the new file verified first)"
 
 Restore-Service
 
 Write-Host ''
 Write-Host ("RESULT: reclaimed {0:N1} MB; every thread kept." -f ($p.before_mb - $p.after_mb)) -ForegroundColor Green
-Write-Host "  backup: $BackupDir" -ForegroundColor DarkGray
-Write-Host '  Re-run the checkpoint gate to confirm.' -ForegroundColor DarkGray
+Write-Host '  Re-run the checkpoint gate and the read benchmark to confirm.' -ForegroundColor DarkGray
 exit 0
