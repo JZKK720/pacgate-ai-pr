@@ -1,11 +1,9 @@
+# officecli help reference - captured from the released binary
+# officecli version: 1.0.165
+# captured: 2026-12-17 (read-only; officecli help <topic> output verbatim)
 
-# officecli help reference - captured from the live deer-flow container
-# officecli version: 1.0.164
-# captured: 2026-12-10 (read-only; officecli help <topic> output verbatim)
+# ── global: officecli help ─────────────────────────────────────────────
 
-================================================================
-officecli help
-================================================================
 Description:
   officecli: AI-friendly CLI for Office documents (.docx, .xlsx, .pptx)
   
@@ -84,62 +82,8 @@ Tip: most shells expand [brackets] — quote paths: officecli get doc.docx "/bod
 
 Exit codes: 0 = landed · 1 = failed (envelope carries error) · 2 = ran with caveats (warnings[]; read `success` — it may be false when every prop was refused)
 
-================================================================
-officecli help docx
-================================================================
-Elements for docx:
-  abstractNum
-    level
-  body
-  diagram
-  document
-  footer
-  header
-  markdown
-  num
-  numbering
-  paragraph
-    bookmark
-    bookmarkEnd
-    chart
-      chart-axis
-      chart-series
-    comment
-    endnote
-    equation
-    field
-    fieldchar
-    footnote
-    formfield
-    hyperlink
-    instrtext
-    ole
-    pagebreak
-    permStart
-    picture
-    ptab
-    revision
-    run
-    sdt
-    tab
-    toc
-  raw
-  section
-  shape
-  style
-  styles
-  table
-    table-column
-    table-row
-      table-cell
-  textbox
-  watermark
+# ── officecli help docx section ─────────────────────────────────────────
 
-Run 'officecli help docx <element>' for detail.
-
-================================================================
-officecli help docx section
-================================================================
 docx section
 --------------
 Parent: body
@@ -362,9 +306,8 @@ Properties:
 
 Note: Sections are section-break paragraphs carrying SectionProperties. Canonical length readback is cm (via FormatTwipsToCm). Lenient length input (twips int, or 2cm/0.5in/24pt via ParseTwips).
 
-================================================================
-officecli help docx markdown
-================================================================
+# ── officecli help docx markdown ─────────────────────────────────────────
+
 docx markdown
 --------------
 Parent: body
@@ -385,9 +328,8 @@ Properties:
 
 Note: Expands a Markdown subset into ordinary, editable Word elements (paragraphs, headings, lists, tables, code, blockquotes). ADD-ONLY (like 'diagram'/'equation'): there is no persistent 'markdown' node — the expansion produces native elements you then edit individually (no matching set/get/query/remove); Add returns the path of the first block. Supported subset: ATX headings (# .. ######), blank-line paragraphs, ordered/unordered lists (-/*/+ and 1. / 3. with the first ordinal honored, 2-space nesting, same-line and next-line fenced code as item content), fenced code blocks (```lang), GFM pipe tables (the header row is marked header=true, so it repeats on every page the table spans), blockquotes, thematic breaks, and inline **bold** / *italic* / `code` / ~~strike~~ / [text](url) / ![alt](img) with CommonMark backslash escapes. KNOWN LIMITATIONS: links and images degrade to their visible text only (no hyperlink relationship / no embedded picture — '[t](u)' keeps 't', '![a](u)' becomes '!a'); table cells carry plain text (no inline formatting inside cells); nested blockquotes flatten to a single level; a 'loose' list (blank line between the marker and its fenced content) is not treated as item content. Input mirrors 'diagram': inline via canonical 'markdown' (aliases 'text' / 'md'), or a file via 'src' (alias 'path').
 
-================================================================
-officecli help docx style
-================================================================
+# ── officecli help docx style ─────────────────────────────────────────
+
 docx style
 --------------
 Parent: styles
@@ -685,9 +627,8 @@ Properties:
 
 Note: Style type defaults to paragraph. 'id' must be unique in styles.xml; duplicate id rejected if explicit, else auto-suffixed. Built-in ids (Normal, Heading1..9, Title, Subtitle, Quote, IntenseQuote, ListParagraph, NoSpacing, TOCHeading) bypass the customStyle=true flag. Path forms /style[@name=NAME] and /style[N] are NOT supported — only /styles/StyleId resolves; navigation does not handle a bare 'style' top-level segment.
 
-================================================================
-officecli help docx header
-================================================================
+# ── officecli help docx header ─────────────────────────────────────────
+
 docx header
 --------------
 Parent: /
@@ -752,9 +693,8 @@ Examples:
     3) officecli add file.docx "/header[1]/p[1]" --type run --prop text=" of "
     4) officecli add file.docx "/header[1]/p[1]" --type field --prop fieldType=numpages
 
-================================================================
-officecli help docx footer
-================================================================
+# ── officecli help docx footer ─────────────────────────────────────────
+
 docx footer
 --------------
 Parent: /
@@ -816,9 +756,8 @@ Examples:
     3) officecli add file.docx "/footer[1]/p[1]" --type run --prop text=" of "
     4) officecli add file.docx "/footer[1]/p[1]" --type field --prop fieldType=numpages
 
-================================================================
-officecli help docx diagram
-================================================================
+# ── officecli help docx diagram ─────────────────────────────────────────
+
 docx diagram
 --------------
 Parent: body
@@ -867,9 +806,8 @@ Properties:
 
 Note: Renders a mermaid diagram into native, editable drawing shapes + connectors in the body. Aliases: flowchart. ADD-ONLY synthesizer (like 'equation'): there is no persistent 'diagram' node, but the whole diagram is wrapped in ONE group (wpg:wgp) and Add returns its path (/body/group[N]), so it stays adjustable as a unit. get /body/group[N] reads the group back (type=group with x/y/width/height); set /body/group[N] --prop width=… --prop height=… resizes the whole diagram — child font sizes re-bake with the resize so text stays proportional; a lone width/height changes only that axis; add keepAspect=true to scale the other proportionally, or give BOTH for an exact box. set /body/group[N] --prop x=… --prop y=… moves the whole diagram (rewrites the floating anchor offset; a single axis leaves the other in place). remove /body/group[N] deletes it (the group and every child, no husk). Non-positive sizes are rejected. A human can instead drag the single group object in Word (note: an interactive drag scales the geometry but Word does not re-bake the absolute font size — use the CLI set for text to scale too). Individual node text is still reachable at /body/textbox[K]. (docx has no drawing 'query' — address the group by index.) The mermaid header selects the layout engine; supported: flowchart / graph, sequenceDiagram. Other mermaid types (gantt, pie, classDiagram, stateDiagram, erDiagram, ...) are rejected with a clear message until implemented. SIZING: docx has no slide to resize (no pptx-style poster) — the diagram always scales into the available space. Give width/height for an explicit box (may enlarge, aspect ratio preserved, like picture/chart); with neither it fits the section's text-area width and is never enlarged. Placed as floating shapes anchored to the page margin. The parse + layout engine is shared with the pptx 'diagram' emitter; only the docx drawing output differs.
 
-================================================================
-officecli help docx toc
-================================================================
+# ── officecli help docx toc ─────────────────────────────────────────
+
 docx toc
 --------------
 Parent: body|paragraph
@@ -903,9 +841,8 @@ Properties:
 
 Note: Aliases: tableofcontents. Inserts a TOC field (complex fldChar). Word rebuilds the rendered entries on open unless 'pre-render' is used.
 
-================================================================
-officecli help docx picture
-================================================================
+# ── officecli help docx picture ─────────────────────────────────────────
+
 docx picture
 --------------
 Parent: paragraph
@@ -1025,9 +962,8 @@ Properties:
 
 Note: Aliases: image, img. 'src' is required (alias 'path'). Image source resolved via ImageSource — accepts file path, URL, data-URI, or raw bytes. SVGs auto-generate a PNG fallback.
 
-================================================================
-officecli help docx paragraph
-================================================================
+# ── officecli help docx paragraph ─────────────────────────────────────────
+
 docx paragraph
 --------------
 Paths: /body/p[@paraId=ID]  /body/p[N]
@@ -1503,9 +1439,8 @@ Children:
 
 Note: Get returns canonical keys: spaceBefore/spaceAfter/lineSpacing/align (legacy aliases spacebefore/linespacing/halign still accepted on Add/Set). effective.* keys are read-only values resolved through paragraph style → docDefaults from the first run; each carries an effective.X.src pointer to the writing layer (e.g. /styles/Heading1). Suppressed when the paragraph (or first run) sets the direct value.
 
-================================================================
-officecli help docx table
-================================================================
+# ── officecli help docx table ─────────────────────────────────────────
+
 docx table
 --------------
 Parent: body
@@ -1633,9 +1568,255 @@ Children:
 
 Note: Tables default to Single/Size=4 borders on all sides. Length props use twips (raw int) or unit-qualified. Data can be seeded via 'data' (semicolon rows, comma cells) or per-cell 'r{R}c{C}' props. cantSplit / noWrap / hideMark are row/cell-scoped, not table props — see 'help docx table-row' / 'help docx table-cell'.
 
-================================================================
-officecli help docx field
-================================================================
+# ── officecli help docx table-row ─────────────────────────────────────────
+
+docx row
+--------------
+Parent: table
+Paths: /body/tbl[N]/tr[R]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> /body/tbl[N] --type row [--prop key=val ...]
+  officecli set <file> /body/tbl[N]/tr[R] --prop key=val ...
+  officecli get <file> /body/tbl[N]/tr[R]
+  officecli query <file> row
+  officecli remove <file> /body/tbl[N]/tr[R]
+
+Properties:
+  height.exact   length   [add/set]
+    description: row height in twips (Exact rule, cannot grow). Add/Set only — Get does not surface a separate exact-height key; inspect `height.rule=exact` paired with `height` instead.
+    example: --prop height.exact=500
+    readback: n/a (inspect height + height.rule)
+  header   bool   [add/set/get]
+    description: repeat row as table header on every page.
+    example: --prop header=true
+    readback: true when header, key absent otherwise
+  cantSplit   bool   [add/set/get]
+    description: w:cantSplit — keep the row on one page (no break across pages). Row-scoped: apply per row, not on the table (Word stores it per-row too).
+    example: --prop cantSplit=true
+    readback: true when set, key absent otherwise
+  height.rule   string   [get]
+    description: row height rule readback — `exact` when the row enforces a fixed height, otherwise absent (auto/atLeast).
+    readback: `exact` when set
+  cnfStyle   string   [set/get]
+    description: conditional-formatting bitmask (ST_Cnf @val) on the row (trPr). A 12-digit binary string — each '0'/'1' flags one region in order: firstRow, lastRow, firstColumn, lastColumn, oddVBand, evenVBand, oddHBand, evenHBand, firstRowFirstColumn, firstRowLastColumn, lastRowFirstColumn, lastRowLastColumn. Short binary input is right-padded to 12. Not a hex number.
+    example: --prop cnfStyle=100000000000
+    readback: 12-digit binary bitmask string
+  gridBefore   int   [add/set/get]
+    description: number of leading grid columns this row skips (w:gridBefore @val). Pairs with wBefore (the preferred width reserved for the skipped span) to indent the row's left edge — produces a ragged/indented table edge.
+    example: --prop gridBefore=2
+    readback: integer column count
+  wBefore   string   [add/set/get]
+    description: preferred width of the leading skipped-column span (w:wBefore w:w/w:type). Same unit-qualified form as cell width: 'Ndxa', 'N%', 'auto', or 'nil'.
+    example: --prop wBefore=100dxa
+    readback: 'Ndxa' | 'N%' | 'auto' | 'nil'
+  gridAfter   int   [add/set/get]
+    description: number of trailing grid columns this row skips (w:gridAfter @val). Pairs with wAfter (the preferred width reserved for the skipped span) to shorten the row's right edge — produces a ragged/indented table edge.
+    example: --prop gridAfter=1
+    readback: integer column count
+  wAfter   string   [add/set/get]
+    description: preferred width of the trailing skipped-column span (w:wAfter w:w/w:type). Same unit-qualified form as cell width: 'Ndxa', 'N%', 'auto', or 'nil'.
+    example: --prop wAfter=14dxa
+    readback: 'Ndxa' | 'N%' | 'auto' | 'nil'
+  cellSpacing   number   [set/get]
+    description: Spacing between cells in the row, in twips (w:tblCellSpacing on trPr).
+    example: --prop cellSpacing=100
+  cols   int   [add]
+    description: asserts the new row's cell count matches the table grid. The row is structurally locked to the existing <a:tblGrid> — to widen, add a column first (or set gridSpan on cell 1 to merge into a wider span). Defaults to the existing grid column count when omitted.
+    example: --prop cols=2
+    readback: n/a (structural — cell count surfaces via DocumentNode.Children, not Format)
+  height   length   [add/set/get]
+    description: row height in EMU-parseable length. Defaults to first-row height or ~1cm.
+    example: --prop height=1cm
+    example: --prop height=500
+    readback: length in cm (e.g. "2cm")
+
+Note: Row column count defaults to the parent table grid. height uses AtLeast rule; height.exact forces Exact rule.
+
+# ── officecli help docx table-cell ─────────────────────────────────────────
+
+docx cell
+--------------
+Parent: row
+Paths: /body/tbl[N]/tr[R]/tc[C]
+Operations: add set get query remove
+
+Usage:
+  officecli add <file> /body/tbl[N]/tr[R] --type cell [--prop key=val ...]
+  officecli set <file> /body/tbl[N]/tr[R]/tc[C] --prop key=val ...
+  officecli get <file> /body/tbl[N]/tr[R]/tc[C]
+  officecli query <file> cell
+  officecli remove <file> /body/tbl[N]/tr[R]/tc[C]
+
+Properties:
+  width   string   [add/set/get]
+    description: cell preferred width (w:tcW). Accepts a bare twips integer or unit-qualified 'Ndxa' (Dxa), 'N%' (percent of table width), 'auto' (auto-fit, no preferred width), or 'nil' (no preferred width — distinct from a zero-twip explicit width). Get echoes the same unit-qualified form so the type round-trips losslessly.
+    example: --prop width=2500
+    example: --prop width=25%
+    example: --prop width=auto
+    example: --prop width=nil
+    readback: 'Ndxa' | 'N%' | 'auto' | 'nil' | '0dxa'
+  skipGridSync   bool   [set]
+    description: suppress the per-cell tblGrid synchronization side effect that normally fires when `width` is set. Used by dump → batch replay to preserve the source table's authoritative colWidths when individual tcW values disagree with the gridCol widths (Word renders by tcW; tblGrid is a layout hint). Set-only.
+    example: --prop skipGridSync=true
+    readback: n/a
+  font   string   [set/get]   aliases: fontname, fontFamily
+    description: font family applied to every run in every paragraph in the cell (set-only; apply after add).
+    example: --prop font="Times New Roman"
+    readback: from first run's RunFonts.Ascii
+  size   font-size   [set/get]   aliases: fontsize
+    description: font size applied to every run in the cell. Accepts raw number (points), '14pt', '10.5pt' (set-only; apply after add).
+    example: --prop size=14pt
+    example: --prop size=10.5pt
+    readback: unit-qualified, e.g. "14pt"
+  bold   bool   [set/get]
+    description: bold applied to every run in the cell (set-only; apply after add).
+    example: --prop bold=true
+    readback: true | (absent)
+  italic   bool   [set/get]
+    description: italic applied to every run in the cell (set-only; apply after add).
+    example: --prop italic=true
+    readback: true | (absent)
+  underline   enum   [set/get]
+    description: underline style applied to every run in the cell (set-only; apply after add).
+    values: none, single, double, thick, dotted, dash, wave, words
+    example: --prop underline=single
+    example: --prop underline=double
+    readback: one of values
+  strike   bool   [set/get]
+    description: strike-through applied to every run in the cell (set-only; apply after add).
+    example: --prop strike=true
+    readback: true | (absent)
+  color   color   [set/get]
+    description: run text color applied to every run in the cell (set-only; apply after add).
+    example: --prop color=FF0000
+    example: --prop color=#FF0000
+    example: --prop color=red
+    readback: #RRGGBB uppercase
+  highlight   color   [set/get]
+    description: text highlight color. Mapped to Word's named highlight palette (yellow, green, cyan, magenta, blue, red, darkBlue, …) (set-only; apply after add).
+    example: --prop highlight=yellow
+    readback: highlight palette name
+  fill   color   [set/get]   aliases: shd, shading
+    description: cell background shading (w:shd @fill). Accepts a solid color — hex ('FF0000'), '#'-prefixed hex ('#FF0000'), named color ('red'), rgb(...) notation, or 'transparent' to clear. docx <w:shd> has no native gradient primitive: the CSS-style hyphen form 'COLOR1-COLOR2[-ANGLE]' is NOT accepted (native gradient cell fill is a pptx-only feature). A synthetic two-stop gradient is available via the semicolon form 'gradient;STARTCOLOR;ENDCOLOR[;ANGLE]', emulated with a shading pattern. Bare 'none' is not accepted — use 'transparent'. Set-only; apply after add.
+    example: --prop fill=FFFF00
+    example: --prop fill=#FF0000
+    example: --prop fill=red
+    example: --prop fill=transparent
+    example: --prop fill="gradient;FF0000;0000FF;90"
+    readback: #RRGGBB uppercase, or 'gradient' (with a separate 'gradient' key)
+  align   enum   [set/get]   aliases: alignment
+    description: horizontal paragraph alignment applied to every paragraph in the cell (set-only; apply after add).
+    values: left, center, right, justify, both, distribute
+    example: --prop align=center
+    readback: one of values (from first paragraph)
+  valign   enum   [set/get]
+    description: vertical alignment of cell contents (set-only; apply after add).
+    values: top, center, bottom
+    example: --prop valign=center
+    readback: one of values
+  colspan   int   [set/get]   aliases: gridspan
+    description: number of grid columns this cell spans. Aliases: gridspan. Adjusts cell width to the sum of spanned grid columns and removes now-redundant trailing cells in the row (set-only; apply after add).
+    example: --prop colspan=2
+    readback: under key 'colspan' when > 1
+  fitText   bool   [set]   aliases: fittext
+    description: enable w:fitText on every run so text is squeezed to the cell width (set-only; apply after add).
+    example: --prop fitText=true
+    readback: n/a
+  textDirection   enum   [set/get]   aliases: textdir
+    description: text flow direction inside the cell. Aliases: textdir (set-only; apply after add).
+    values: lrtb, btlr, tbrl, horizontal, vertical, vertical-rl, tbrl-r, lrtb-r, tblr-r
+    example: --prop textDirection=btlr
+    readback: OpenXML enum inner text
+  direction   enum   [add/set/get]   aliases: dir, bidi
+    description: Reading direction (Arabic / Hebrew). 'rtl' writes <w:bidi/> on every cell paragraph, <w:rtl/> on each paragraph mark, and <w:rtl/> on every run; 'ltr' clears all three. Distinct from textDirection (which controls vertical/horizontal text flow inside the cell).
+    values: rtl, ltr
+    example: --prop direction=rtl
+    readback: rtl when set, key absent otherwise
+  nowrap   bool   [add/set/get]
+    description: disable text wrapping inside the cell.
+    example: --prop nowrap=true
+    readback: true | (absent)
+  hideMark   bool   [add/set/get]   aliases: hidemark
+    description: w:hideMark — ignore the cell's end-of-cell mark when measuring the row height for autofit (the cell appears empty even though it holds a paragraph mark).
+    example: --prop hideMark=true
+    readback: true | (absent)
+  tcFitText   bool   [add/set/get]   aliases: tcfittext
+    description: w:tcFitText — fit the cell's text to its width (the tcPr-level toggle). Distinct from the run-level 'fitText' property, which squeezes each run via w:fitText.
+    example: --prop tcFitText=true
+    readback: true | (absent)
+  padding.top   number   [set/get]
+    description: top cell margin in twips (integer; 1 twip = 1/20 pt, e.g. 100 = 5pt). Raw integer only — no unit suffix.
+    example: --prop padding.top=100
+    readback: twips integer
+  padding.bottom   number   [set/get]
+    description: bottom cell margin in twips (integer; 1 twip = 1/20 pt, e.g. 100 = 5pt). Raw integer only — no unit suffix.
+    example: --prop padding.bottom=100
+    readback: twips integer
+  padding.left   number   [set/get]
+    description: left cell margin in twips (integer; 1 twip = 1/20 pt, e.g. 100 = 5pt). Raw integer only — no unit suffix.
+    example: --prop padding.left=100
+    readback: twips integer
+  padding.right   number   [set/get]
+    description: right cell margin in twips (integer; 1 twip = 1/20 pt, e.g. 100 = 5pt). Raw integer only — no unit suffix.
+    example: --prop padding.right=100
+    readback: twips integer
+  vmerge   enum   [set/get]
+    description: vertical merge marker (w:vMerge). 'restart' marks the top cell of a vertical span; 'continue' marks subsequent merged cells in the same column. Bare <w:vMerge/> reads as 'continue'.
+    values: restart, continue
+    example: --prop vmerge=restart
+    example: --prop vmerge=continue
+    readback: restart|continue
+  hmerge   enum   [set/get]
+    description: horizontal merge marker (w:hMerge — legacy form). 'restart' marks the leading cell of a horizontal span; 'continue' marks subsequent merged cells. Most modern docs prefer gridSpan; hmerge is preserved for round-trip with files that already use it.
+    values: restart, continue
+    example: --prop hmerge=restart
+    example: --prop hmerge=continue
+    readback: restart|continue
+  cnfStyle   string   [set/get]
+    description: conditional-formatting bitmask (ST_Cnf @val) on the cell (tcPr). A 12-digit binary string — each '0'/'1' flags one region in order: firstRow, lastRow, firstColumn, lastColumn, oddVBand, evenVBand, oddHBand, evenHBand, firstRowFirstColumn, firstRowLastColumn, lastRowFirstColumn, lastRowLastColumn. Short binary input is right-padded to 12. Not a hex number.
+    example: --prop cnfStyle=100000000000
+    readback: 12-digit binary bitmask string
+  border.all   string   [add/set]   aliases: border
+    description: all four cell edges. Format: 'WIDTH[ DASH][ COLOR]' (e.g. '1pt solid FF0000') or 'STYLE;WIDTH;COLOR[;DASH]' (style ignored — kept for docx parity). DASH ∈ solid|dot|dash|lgDash|dashDot|sysDot|sysDash. Use 'none' to clear. Alias: border. Stored as a:lnL/lnR/lnT/lnB on a:tcPr. Cross-format note: docx only accepts the semicolon form 'STYLE;SIZE;COLOR' — pptx is more lenient.
+    example: --prop border.all="single;1pt;FF0000"
+    example: --prop border.all="1pt solid FF0000"
+    example: --prop border=none
+  border.bottom   string   [set]
+    description: bottom border. Format: STYLE[;SIZE[;COLOR[;SPACE]]]. Cross-format note: pptx accepts a space-separated 'WIDTH DASH COLOR' form; docx only accepts the semicolon form 'STYLE;SIZE;COLOR' (SIZE is in 1/8 pt units).
+    example: --prop border.bottom="single;1pt;808080"
+    example: --prop border.bottom="1pt solid 808080"
+    example: --prop border.bottom="double;6;0000FF"
+  border.left   string   [set]
+    description: left border. Format: STYLE[;SIZE[;COLOR[;SPACE]]]. Cross-format note: pptx accepts a space-separated 'WIDTH DASH COLOR' form; docx only accepts the semicolon form 'STYLE;SIZE;COLOR' (SIZE is in 1/8 pt units).
+    example: --prop border.left="single;1pt;808080"
+    example: --prop border.left="1pt solid 808080"
+  border.right   string   [set]
+    description: right border. Format: STYLE[;SIZE[;COLOR[;SPACE]]]. Cross-format note: pptx accepts a space-separated 'WIDTH DASH COLOR' form; docx only accepts the semicolon form 'STYLE;SIZE;COLOR' (SIZE is in 1/8 pt units).
+    example: --prop border.right="single;1pt;808080"
+    example: --prop border.right="1pt solid 808080"
+  border.tl2br   string   [add/set/get]
+    description: diagonal from top-left to bottom-right (a:lnTlToBr). Format same as border.all. Cross-format note: docx only accepts the semicolon form 'STYLE;SIZE;COLOR' — pptx is more lenient. Get returns a summary border.tl2br key plus sub-keys: docx surfaces border.tl2br (style) / border.tl2br.sz / border.tl2br.color; pptx surfaces border.tl2br.color / border.tl2br.width / border.tl2br.dash.
+    example: --prop border.tl2br="single;1pt;FF0000"
+    example: --prop border.tl2br="1pt solid FF0000"
+  border.top   string   [set]
+    description: top border. Format: STYLE[;SIZE[;COLOR[;SPACE]]]. Cross-format note: pptx accepts a space-separated 'WIDTH DASH COLOR' form; docx only accepts the semicolon form 'STYLE;SIZE;COLOR' (SIZE is in 1/8 pt units).
+    example: --prop border.top="single;2pt;000000"
+    example: --prop border.top="2pt solid 000000"
+  border.tr2bl   string   [add/set/get]
+    description: diagonal from top-right to bottom-left (a:lnBlToTr). Format same as border.all. Cross-format note: docx only accepts the semicolon form 'STYLE;SIZE;COLOR' — pptx is more lenient. Get returns a summary border.tr2bl key plus sub-keys: docx surfaces border.tr2bl (style) / border.tr2bl.sz / border.tr2bl.color; pptx surfaces border.tr2bl.color / border.tr2bl.width / border.tr2bl.dash.
+    example: --prop border.tr2bl="single;1pt;FF0000"
+    example: --prop border.tr2bl="1pt solid FF0000"
+  text   string   [add/set/get]
+    description: single-run text content placed in a fresh paragraph.
+    example: --prop text="Hello"
+    readback: concatenated run text
+
+Note: Only 'text' and 'width' are honored at Add time; every other property is applied via Set after the cell exists. Run-level formatting (font/size/bold/italic/color/highlight/underline/strike) is written to every run in every paragraph in the cell — and to ParagraphMarkRunProperties when the cell has no runs yet. Border value format is STYLE[;SIZE[;COLOR[;SPACE]]], e.g. 'single;4;FF0000'.
+
+# ── officecli help docx field ─────────────────────────────────────────
+
 docx field
 --------------
 Parent: paragraph|body
@@ -1706,9 +1887,8 @@ Properties:
 
 Note: Complex field (fldChar: begin/instr/separate/result/end), addressed as a whole at /field[N]; /body/p[N]/r[M] returns the inner fieldChar run, not the field. Per-type required props: mergefield/ref → name (aka fieldName/bookmarkName); seq → identifier; styleref → styleName; docproperty → propertyName; if → expression (+ optional trueText/falseText); date/time accept optional format.
 
-================================================================
-officecli help docx bookmark
-================================================================
+# ── officecli help docx bookmark ─────────────────────────────────────────
+
 docx bookmark
 --------------
 Parent: body|paragraph
@@ -1737,9 +1917,8 @@ Properties:
 
 Note: Bookmarks are BookmarkStart/End pairs. Name must be addressable: no whitespace, no '/[]"', no leading '@' or single quote. Duplicate names are allowed at Add (Word permits them; the bookmark id stays unique) and emit a warning — /bookmark[@name=NAME] then resolves to the first match.
 
-================================================================
-officecli help docx comment
-================================================================
+# ── officecli help docx comment ─────────────────────────────────────────
+
 docx comment
 --------------
 Parent: paragraph|run
@@ -1801,9 +1980,8 @@ Properties:
 
 Note: Comments live in WordprocessingCommentsPart. Anchor: CommentRangeStart/End surround the target run or paragraph; CommentReference marks the inline anchor.
 
-================================================================
-officecli help docx chart
-================================================================
+# ── officecli help docx chart ─────────────────────────────────────────
+
 docx chart
 --------------
 Parent: paragraph|body
@@ -2234,4 +2412,5 @@ Properties:
     example: --prop width=15cm
 
 Note: Embedded as inline DrawingML chart (c:chart) or extended chart (cx:chart) depending on chartType. Data via inline spec or per-series props. Mirrors pptx/chart surface. Axis configuration: chart-level axis* props (axismin, axismax, axistitle, axisfont, ...) are Add-time only; for post-creation axis Set/Get use the chart-axis element.
+
 

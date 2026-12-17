@@ -33,7 +33,9 @@ param(
     [string]$Version = '',
     [string]$Repo = 'iOfficeAI/OfficeCLI',
     [string]$Dockerfile = '',
-    [string]$HelpReference = ''
+    [string]$HelpReference = '',
+    # The running container whose baked officecli is captured for the help reference.
+    [string]$Container = 'deer-flow'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,22 +86,13 @@ if ($PSCmdlet.ShouldProcess($Dockerfile, "set OFFICECLI_VERSION=$Version")) {
 }
 
 # -- 2. re-capture the help reference from the NEW binary ---------------------
-# A throwaway container of the target version is the only honest source for this
-# text. Fetch the release asset and run it against a plain Debian base so the
-# capture is not contaminated by the current image's binary.
+# The running container that bakes the target version is the honest source for this
+# text. This used to download the Linux release asset and execute it directly, which
+# produced empty output on Windows (see the note at the capture below).
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("officecli-bump-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 try {
     if ($PSCmdlet.ShouldProcess($HelpReference, "re-capture help from $Version")) {
-        $url = "https://github.com/$Repo/releases/download/$Version/officecli-linux-x64"
-        $binPath = Join-Path $tempDir 'officecli'
-        Info "downloading $url"
-        try {
-            Invoke-WebRequest -Uri $url -OutFile $binPath -TimeoutSec 300 -UseBasicParsing
-        } catch {
-            Fail "download failed: $($_.Exception.Message). The reference was NOT updated; the pin now disagrees with it - run scripts/test-officecli-version-coherence.ps1 and fix before committing."
-        }
-
         $capture = Join-Path $tempDir 'officecli-help.txt'
         $sb = [System.Text.StringBuilder]::new()
         $stamp = Get-Date -Format 'yyyy-MM-dd'
@@ -110,11 +103,23 @@ try {
         [void]$sb.AppendLine('# ── global: officecli help ─────────────────────────────────────────────')
         [void]$sb.AppendLine('')
 
-        function Capture-Cmd($args) {
-            $out = & $script:binPath @args 2>&1
+        # CAPTURE VIA THE LIVE CONTAINER, NOT BY EXECUTING THE LINUX ELF ON WINDOWS.
+        #
+        # Measured 2026-12-15: this ran `& $script:binPath @args` directly. The download
+        # is `officecli-linux-x64` - a Linux ELF - and on Windows it produces NO output,
+        # so every section came back empty and the reference was overwritten with 20
+        # lines of bare section headers. The tag then shipped pin v1.0.165 next to a help
+        # file stamped 1.0.164, and test-officecli-version-coherence went RED on the
+        # release.
+        #
+        # The comment above says the capture comes from "a throwaway container of the new
+        # version" - but no container was ever created. The honest source is the running
+        # deer-flow container, which already bakes the target version.
+        function Capture-Cmd($words) {
+            $cmd = (@('officecli') + $words) -join ' '
+            $out = & docker exec $Container sh -c $cmd 2>&1
             ($out | Out-String).TrimEnd()
         }
-        $script:binPath = $binPath
 
         [void]$sb.AppendLine((Capture-Cmd @('help')))
         [void]$sb.AppendLine('')
@@ -134,10 +139,21 @@ try {
             [void]$sb.AppendLine('')
         }
 
-        Set-Content -Path $capture -Value $sb.ToString() -Encoding utf8
+        # A REFERENCE THAT IS ALL HEADERS IS NOT A REFERENCE. Refuse to write it.
+        #
+        # This is what makes the failure above impossible to repeat: the capture has to
+        # contain real help output before it is allowed to replace the committed file.
+        $body = $sb.ToString()
+        $contentLines = @($body -split "`r?`n" | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') })
+        if ($contentLines.Count -lt 50) {
+            Fail ("capture returned only {0} content line(s) - the binary produced no help output. " -f $contentLines.Count +
+                "The reference was NOT updated. Is $Container running the target officecli version?") 
+        }
+
+        Set-Content -Path $capture -Value $body -Encoding utf8
         $bytes = (Get-Item $capture).Length
         Copy-Item $capture $HelpReference -Force
-        Info "help reference re-captured ($bytes bytes) -> $HelpReference"
+        Info "help reference re-captured ($bytes bytes, $($contentLines.Count) content lines) -> $HelpReference"
     }
 } finally {
     Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
