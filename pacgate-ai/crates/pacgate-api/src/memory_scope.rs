@@ -35,8 +35,13 @@ use pacgate_redact::detect::tier_one_detectors;
 
 /// Ceiling on a memory payload.
 ///
-/// Roughly 30x the largest memory file observed on the dev box (2.5 KB), so this
-/// is a boundary against a category error rather than a working constraint.
+/// A boundary against a category error (a contract dump in the memory lane), not
+/// a working constraint. Raised 2026-12-18: the dev box's largest memory file
+/// reached 64.6 KB compact with deermem's default `max_facts: 100` plus the
+/// summaries, one new fact pushed the POST past this cap, and every extraction
+/// 422'd. The cap was kept and the working envelope was bounded in deer-flow's
+/// config instead (max_facts 60, hybrid-v1 eviction, summary length overlay -
+/// see deploy/client-bundle/deer-flow-config.yaml).
 pub const MEMORY_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
