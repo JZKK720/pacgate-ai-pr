@@ -503,6 +503,32 @@ memory:
   manager_class: deermem
   backend_config:
     storage_class: pacgate_deerflow_adapter.matter_memory.PacgateMatterMemoryStorage
+    # Pacgate 2026-12-18: keep the WHOLE memory document inside pacgate-api's
+    # 64 KiB scope cap (MEMORY_MAX_BYTES; overflow is a 422). Measured on the
+    # live 4e1d30cc memory at the default max_facts=100: compact JSON 64.6 KB,
+    # facts 34 KB and summaries 30 KB. One new fact pushed the POST over the
+    # cap and every extraction 422'd, freezing memory at its last good state.
+    # The cap is the sanitization boundary and is NOT raised; the working
+    # envelope is bounded to fit under it.
+    #
+    # max_facts 60 + hybrid-v1: the default "confidence" policy ties on the
+    # 100 facts all at confidence 1.0 and kept the FIRST (oldest) ones, evicting
+    # the newest. hybrid-v1 adds confirmation freshness, so it keeps recent
+    # facts. 60 facts + the current summaries = ~51 KB compact (~13 KB headroom).
+    max_facts: 60
+    fact_eviction_policy: hybrid-v1
+    fact_dedup_enabled: true
+    # The extraction model wrote multi-KB summaries (recentMonths alone was
+    # 7.8 KB) despite the template's "1-2 paragraphs". This overlay is appended
+    # to the system message at runtime by DeerMem (prompt_append), so the
+    # prompts_dir fork stays byte-identical to upstream for the stability gate.
+    prompt_append: |-
+      HARD MEMORY BUDGET (the whole record must stay small):
+      - recentMonths: at most 1,200 characters, one paragraph. Fold older detail in, do not append.
+      - workContext / topOfMind / cognitiveStyle: at most 400 characters each.
+      - personalContext / earlierContext / longTermBackground: at most 250 characters each.
+      - newFacts: only durable facts not already stated; keep each fact under 300 characters.
+      The stored record is rejected with 422 if it grows past the deployment's size cap.
     # Pacgate 2026-11-24: prompts_dir points at a fork of upstream's memory_update
     # chat prompt with the conversation block moved ahead of the volatile
     # <current_memory> block. Without it, every memory extraction pays a full cold

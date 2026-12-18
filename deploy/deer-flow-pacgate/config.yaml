@@ -274,6 +274,21 @@ memory:
   manager_class: deermem
   backend_config:
     storage_class: pacgate_deerflow_adapter.matter_memory.PacgateMatterMemoryStorage
+    # Pacgate 2026-12-18: match the client bundle - keep the whole memory
+    # document under pacgate-api's 64 KiB scope cap (422 on overflow) by
+    # bounding facts (max_facts 60, newest kept via hybrid-v1, near-duplicates
+    # merged) and constraining summary length through prompt_append. See
+    # deploy/client-bundle/deer-flow-config.yaml for the measured basis.
+    max_facts: 60
+    fact_eviction_policy: hybrid-v1
+    fact_dedup_enabled: true
+    prompt_append: |-
+      HARD MEMORY BUDGET (the whole record must stay small):
+      - recentMonths: at most 1,200 characters, one paragraph. Fold older detail in, do not append.
+      - workContext / topOfMind / cognitiveStyle: at most 400 characters each.
+      - personalContext / earlierContext / longTermBackground: at most 250 characters each.
+      - newFacts: only durable facts not already stated; keep each fact under 300 characters.
+      The stored record is rejected with 422 if it grows past the deployment's size cap.
     # Baked into the image at /app/prompts/memory (see Dockerfile). Same fork as
     # the client bundle: conversation block first, volatile <current_memory> last.
     prompts_dir: /app/prompts/memory

@@ -93,6 +93,42 @@ else {
 }
 
 # ---------------------------------------------------------------------------
+# 1b. The memory WORKING ENVELOPE must fit under pacgate-api's 64 KiB scope cap.
+#
+# The cap (MEMORY_MAX_BYTES in memory_scope.rs) is the sanitization boundary and
+# is not raised. On 2026-12-18 the live 4e1d30cc memory hit it: 100 facts (the
+# Deermem default max_facts) + summaries totalled 64.6 KB compact, one new fact
+# pushed the POST over 65,536 bytes, and every memory extraction 422'd. The
+# agent's memory stayed frozen while /health and every other tool looked fine.
+# The envelope is bounded in CONFIG: fewer facts, a policy that keeps the newest
+# rather than the first-listed, near-duplicate merging, and a length overlay on
+# the extraction prompt. The prompt itself stays upstream-identical (gate 1).
+# ---------------------------------------------------------------------------
+foreach ($cfgFile in @("$bundle/deer-flow-config.yaml", 'deploy/deer-flow-pacgate/config.yaml')) {
+    if (-not (Test-Path $cfgFile)) { continue }
+    $text = Get-Content $cfgFile -Raw
+    $mf = [regex]::Match($text, '(?m)^\s+max_facts:\s*(\d+)\s*$')
+    if ($mf.Success -and [int]$mf.Groups[1].Value -le 80 -and [int]$mf.Groups[1].Value -ge 10) {
+        Pass "$cfgFile bounds memory.backend_config.max_facts at $($mf.Groups[1].Value) (fits the 64 KiB cap)"
+    }
+    else {
+        Fail "$cfgFile does not bound memory.backend_config.max_facts <= 80 - the Deermem default of 100 facts plus summaries measured 64.6 KB, over pacgate-api's 65536-byte scope cap (422)"
+    }
+    if ($text -match '(?m)^\s+prompt_append:\s*\|') {
+        Pass "$cfgFile sets prompt_append (summary length overlay is applied at runtime)"
+    }
+    else {
+        Fail "$cfgFile has no backend_config.prompt_append - the extraction model wrote multi-KB summaries (recentMonths 7.8 KB) and pushed the record over the cap"
+    }
+    if ($text -match '(?m)^\s+fact_eviction_policy:\s*hybrid-v1\s*$') {
+        Pass "$cfgFile keeps recent facts via fact_eviction_policy=hybrid-v1"
+    }
+    else {
+        Fail "$cfgFile does not set fact_eviction_policy=hybrid-v1 - the default confidence policy ties on confidence 1.0 facts and evicts the newest first"
+    }
+}
+
+# ---------------------------------------------------------------------------
 # 2. Every BASE compose that wires the adapter also feeds it its required env.
 #
 # DISCOVERED, not hardcoded. A base file is one that defines the deer-flow
