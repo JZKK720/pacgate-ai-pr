@@ -129,6 +129,7 @@ class ScriptedTransport(httpx.BaseTransport):
                 "auth": request.headers.get("authorization"),
                 "content_type": request.headers.get("content-type"),
                 "if_match": request.headers.get("if-match"),
+                "body": request.read().decode("utf-8", "replace"),
             }
         )
         index = self.counts.get(path, 0)
@@ -374,6 +375,70 @@ def case_7_service_token_is_renewed_with_its_own_scope(module) -> None:
     check(len(mints) == 1, f"exactly one mint (got {len(mints)})")
 
 
+def case_8_sanitize_text_uses_a_matter_in_scope(module) -> None:
+    """pacgate_sanitize_text uploaded into matters[0], which may be out of scope.
+
+    Measured live 2026-12-18: the service token was scoped to two matters, but
+    GET /api/matters still listed the tenant's six, newest first, and the tool
+    uploaded its ephemeral sanitize document into matters[0] (4ddc5f64) - a
+    matter outside the token's allow-list. The 403 surfaced to the agent as
+    an unexplained pacgate-api error. The tool must use PACGATE_MATTER_ID when
+    it is listed, and fall through a scope refusal to the next listed matter.
+    """
+    print("\nCASE 8 - pacgate_sanitize_text picks a matter the caller may write")
+    original_env = os.environ.get("PACGATE_MATTER_ID")
+    try:
+        os.environ.pop("PACGATE_MATTER_ID", None)
+        matters = [{"id": "m-out"}, {"id": "m-in"}, {"id": "m-in"}]
+        check(
+            module._sanitize_matter_candidates(matters) == ["m-out", "m-in"],
+            "no default: listing order kept, duplicates dropped",
+        )
+        os.environ["PACGATE_MATTER_ID"] = "m-in"
+        check(
+            module._sanitize_matter_candidates(matters) == ["m-in", "m-out"],
+            "PACGATE_MATTER_ID is tried first when listed",
+        )
+        os.environ["PACGATE_MATTER_ID"] = "m-elsewhere"
+        check(
+            module._sanitize_matter_candidates(matters) == ["m-out", "m-in"],
+            "a default not in the listing does not create a candidate",
+        )
+        os.environ.pop("PACGATE_MATTER_ID", None)
+
+        transport = ScriptedTransport(
+            {
+                "/api/matters": [(200, [{"id": "m-out"}, {"id": "m-in"}])],
+                "/api/documents": [
+                    (403, {"error": "the caller deer-flow-frontend is not authorized for matter m-out"}),
+                    (200, {"id": "doc-1"}),
+                ],
+                "/api/documents/doc-1/sanitize": [
+                    (200, {"job_id": "job-1", "verdict": "clean", "sanitized_text": "x", "redaction_count": 0, "require_human_review": False})
+                ],
+                "/api/documents/doc-1": [(200, {})],
+            }
+        )
+        api = make_api(module, transport)
+        previous = getattr(module, "_client", None)
+        module._client = api
+        try:
+            module.pacgate_sanitize_text("hello")
+        finally:
+            module._client = previous
+
+        uploads = transport.calls_to("/api/documents")
+        upload_posts = [u for u in uploads if u["method"] == "POST"]
+        check(len(upload_posts) == 2, f"one refused upload then one retry (got {len(upload_posts)})")
+        check("m-out" in str(upload_posts[0].get("body")), "first upload tried the first listed matter")
+        check("m-in" in str(upload_posts[-1]["body"]), "retry upload used the in-scope matter")
+    finally:
+        if original_env is None:
+            os.environ.pop("PACGATE_MATTER_ID", None)
+        else:
+            os.environ["PACGATE_MATTER_ID"] = original_env
+
+
 def main() -> int:
     global failed
 
@@ -404,6 +469,7 @@ def main() -> int:
         case_5_memory_write_sends_if_match,
         case_6_service_token_plus_password_fails_closed,
         case_7_service_token_is_renewed_with_its_own_scope,
+        case_8_sanitize_text_uses_a_matter_in_scope,
     ):
         try:
             case(module)

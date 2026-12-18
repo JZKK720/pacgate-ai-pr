@@ -1039,10 +1039,12 @@ def pacgate_web_scrape(url: str, max_chars: int = FIRECRAWL_SCRAPE_DEFAULT_CHARS
 
 @mcp.tool()
 def pacgate_list_matters() -> str:
-    """List all matters (cases) for the current tenant.
+    """List the matters (cases) available to the current caller.
 
-    Returns each matter's id, name, description, persona_id, and timestamps so
-    you can scope a document/workflow call to a specific matter.
+    A scoped service token lists only the matters its allow-list names; a human
+    account sees every matter in the tenant. Returns each matter's id, name,
+    description, persona_id, and timestamps so you can scope a
+    document/workflow call to a specific matter.
     """
     client = get_client()
     resp = client.get("/api/matters")
@@ -1651,6 +1653,25 @@ def pacgate_reset_sanitization(document_id: str) -> str:
     return json.dumps(resp.json(), ensure_ascii=False, indent=2)
 
 
+def _sanitize_matter_candidates(matters: list[Any]) -> list[str]:
+    """Matter ids to try for the ephemeral sanitize upload, in priority order.
+
+    PACGATE_MATTER_ID (the deployment's configured matter) wins when it appears
+    in the listing; otherwise the listing order is kept. Duplicates and
+    malformed rows are dropped.
+    """
+    ids: list[str] = []
+    for matter in matters:
+        mid = matter.get("id") if isinstance(matter, dict) else None
+        if isinstance(mid, str) and mid and mid not in ids:
+            ids.append(mid)
+    default_id = _default_matter_id(None)
+    if default_id and default_id in ids:
+        ids.remove(default_id)
+        ids.insert(0, default_id)
+    return ids
+
+
 @mcp.tool()
 def pacgate_sanitize_text(text: str, data_level: str = "T3") -> str:
     """Sanitize raw text through the document pipeline (ephemeral artifact).
@@ -1671,12 +1692,25 @@ def pacgate_sanitize_text(text: str, data_level: str = "T3") -> str:
     matters_resp = client.get("/api/matters")
     _handle_error(matters_resp)
     matters = matters_resp.json()
-    if not matters:
+    if not isinstance(matters, list):
+        raise RuntimeError("pacgate-api /api/matters returned a non-list body")
+    candidates = _sanitize_matter_candidates(matters)
+    if not candidates:
         raise RuntimeError("no matters available; create one in pacgate-api first")
-    matter_id = matters[0]["id"]
     blob = _b64.b64decode(_b64.b64encode(text.encode("utf-8")).decode("ascii"))
     files = {"file": ("sanitize-ephemeral.txt", blob)}
-    up = client.post_multipart("/api/documents", {"matter_id": matter_id}, files)
+    # The ephemeral upload needs ONE matter the caller can write. The first
+    # listed matter is not always it: before pacgate-api filters /api/matters
+    # by token scope, matters[0] is the tenant's newest matter, which may be
+    # outside a service token's allow-list (live 2026-12-18: 403 on 4ddc5f64).
+    # Prefer PACGATE_MATTER_ID when it is listed and fall through on a
+    # scope refusal; any other error is surfaced unchanged.
+    up = None
+    for matter_id in candidates:
+        up = client.post_multipart("/api/documents", {"matter_id": matter_id}, files)
+        if up.status_code == 403 and "not authorized for matter" in up.text:
+            continue
+        break
     _handle_error(up)
     doc = up.json()
     resp = client.post(
