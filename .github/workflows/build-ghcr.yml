@@ -396,7 +396,7 @@ jobs:
         # that is merely slow, because no later step runs until it returns. A timeout
         # turns the slow case into the failure case the warning below already handles.
         #
-        # 45 MINUTES, NOT 25. The first value was measured against the download alone
+        # 120 MINUTES, NOT 25 OR 45. The first value was measured against the download alone
         # and ignored what follows it: the laya Dockerfile re-hashes both checkpoints
         # against pinned SHA-256s before it will bake them. At 25 minutes the staging
         # was CUT OFF mid-transfer, so the bake then failed on
@@ -404,22 +404,28 @@ jobs:
         # gate doing exactly its job on a truncated file. The release survived (that
         # is what continue-on-error is for) but laya-serve silently did not ship.
         #
-        # 45 min covers the 1.4 GB transfer at the documented rate with room for the
-        # verification pass. A slow transfer still degrades to "laya skipped, warn",
-        # never to "the required images never ran".
-        timeout-minutes: 45
+        # 45 minutes was also disproved on 2026-12-18 (v0.3.26): four short-response
+        # retries on multilingual/model.safetensors consumed the whole 45-minute
+        # window, the runner killed the step before its second whole-pass retry, and
+        # the Docker build then copied a complete-length wrong English checkpoint.
+        # stage-laya-models now verifies SHA-256 after every attempt, but a bounded
+        # transfer must still have time to finish those retries. 120 minutes covers
+        # the measured slow path without making a hung mirror run forever.
+        timeout-minutes: 120
         run: |
           # LAYA IS REQUIRED, so staging gets more than one chance. A 1.4 GB fetch
           # from ModelScope was observed returning a short body on 2026-12-10
           # (v0.3.21): the script per-file retry exhausted, the Dockerfile checksum
-          # gate correctly refused the truncated weights, and laya-serve silently did
-          # not publish. Retry the whole staging pass once - a fresh connection
-          # usually clears a mirror having a bad minute.
+          # gate correctly refused the truncated weights, and laya-serve silently
+          # did not publish. Retry the staging pass once, but preserve the first
+          # pass: the stager now SHA-256-verifies cached files and downloads only
+          # missing/bad ones. Deleting the directory here would throw away a
+          # correctly downloaded 803.6 MB checkpoint and restart the entire 1.45 GB
+          # transfer.
           ./scripts/stage-laya-models.ps1 -OutDir deploy/laya-serve/laya-weights
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::warning::laya staging failed on attempt 1; retrying once"
             Start-Sleep -Seconds 30
-            Remove-Item -Recurse -Force deploy/laya-serve/laya-weights -ErrorAction SilentlyContinue
             ./scripts/stage-laya-models.ps1 -OutDir deploy/laya-serve/laya-weights
           }
           if ($LASTEXITCODE -ne 0) {

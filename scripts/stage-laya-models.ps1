@@ -67,6 +67,32 @@ $Repo = 'convaiinnovations/laya'
 $FilesApi = "https://modelscope.cn/api/v1/models/${Repo}/repo/files?Revision=${Revision}&Recursive=true"
 $FileApi = "https://modelscope.cn/api/v1/models/$Repo/repo"
 
+# Release-pinned checkpoint identities. A byte-size check is not enough:
+# ModelScope can return a complete-length but wrong body (observed on
+# 2026-12-18; the 842,609,210-byte download hashed to 093a3769... instead of
+# the required 891102d3...), so the build correctly refused the image but only
+# after the whole staging/build sequence had run. Verify here on every attempt
+# and do not accept a cached file until it passes the same pin the Dockerfile
+# will enforce again.
+$PinnedSha256 = @{
+    'model.safetensors' = '891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c'
+    'multilingual/model.safetensors' = '9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204'
+}
+
+function Get-ExpectedSha256([string]$RelativePath, $Metadata) {
+    if ($PinnedSha256.ContainsKey($RelativePath)) {
+        return $PinnedSha256[$RelativePath]
+    }
+    if ($Metadata -and $Metadata.Sha256 -and $Metadata.Sha256 -match '^[0-9a-fA-F]{64}$') {
+        return [string]$Metadata.Sha256
+    }
+    return ''
+}
+
+function Get-FileSha256([string]$Path) {
+    return ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant())
+}
+
 # A checkpoint is the files laya hands snapshot_download: the config, the weights
 # and the tokenizer/encoder subdirectories. multilingual lives in a subfolder;
 # english lives at the repo root. Anything else is not a checkpoint.
@@ -177,9 +203,14 @@ foreach ($rel in $wanted) {
     if (-not $Force -and (Test-Path -LiteralPath $dest)) {
         $have = (Get-Item -LiteralPath $dest).Length
         if ($size -gt 0 -and $have -eq $size) {
-            Write-Host ("  have    {0}  ({1:n1} MB)" -f $rel, ($have / 1MB)) -ForegroundColor DarkGray
-            $okCount++
-            continue
+            $expectedHash = Get-ExpectedSha256 $rel $meta
+            if (-not $expectedHash -or (Get-FileSha256 $dest) -eq $expectedHash.ToLowerInvariant()) {
+                Write-Host ("  have    {0}  ({1:n1} MB)" -f $rel, ($have / 1MB)) -ForegroundColor DarkGray
+                $okCount++
+                continue
+            }
+            Write-Host ("  retry   {0} - cached content hash does not match the pinned SHA-256" -f $rel) -ForegroundColor DarkYellow
+            Remove-Item -LiteralPath $dest -Force
         }
     }
 
@@ -200,13 +231,27 @@ foreach ($rel in $wanted) {
             if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
             Invoke-WebRequest -Uri $url -OutFile $dest -TimeoutSec 3600
             $got = (Get-Item -LiteralPath $dest).Length
-            if ($size -le 0 -or $got -eq $size) { $done = $true; break }
-            Write-Host ("  retry   {0} - got {1} of {2} bytes" -f $rel, $got, $size) -ForegroundColor DarkYellow
+            if ($size -gt 0 -and $got -ne $size) {
+                Write-Host ("  retry   {0} - got {1} of {2} bytes" -f $rel, $got, $size) -ForegroundColor DarkYellow
+                Start-Sleep -Seconds (3 * $attempt)
+                continue
+            }
+            $expectedHash = Get-ExpectedSha256 $rel $meta
+            if ($expectedHash) {
+                $actualHash = Get-FileSha256 $dest
+                if ($actualHash -ne $expectedHash.ToLowerInvariant()) {
+                    Write-Host ("  retry   {0} - sha256 {1}, expected {2}" -f $rel, $actualHash, $expectedHash.ToLowerInvariant()) -ForegroundColor DarkYellow
+                    Start-Sleep -Seconds (3 * $attempt)
+                    continue
+                }
+            }
+            $done = $true
+            break
         }
         catch {
             Write-Host ("  retry   {0} - {1}" -f $rel, $_.Exception.Message) -ForegroundColor DarkYellow
+            Start-Sleep -Seconds (3 * $attempt)
         }
-        Start-Sleep -Seconds (3 * $attempt)
     }
     if (-not $done) {
         Write-Host ("  FAIL    {0} after {1} attempt(s)" -f $rel, $attempt) -ForegroundColor Red
@@ -247,12 +292,23 @@ foreach ($m in $sets) {
 }
 if (Test-Path -LiteralPath $treesDir) { Write-Host '  [FAIL] a trees/ listing exists - offline load will fail' -ForegroundColor Red }
 
+$checksumMismatch = @()
+foreach ($entry in $PinnedSha256.GetEnumerator()) {
+    $path = Join-Path $snapDir ($entry.Key -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $path)) { continue }
+    $actualHash = Get-FileSha256 $path
+    if ($actualHash -ne $entry.Value) {
+        $checksumMismatch += "$($entry.Key):$actualHash"
+        Write-Host ("  [FAIL] {0} sha256 {1} != {2}" -f $entry.Key, $actualHash, $entry.Value) -ForegroundColor Red
+    }
+}
+
 $totalMb = [math]::Round((Get-ChildItem -LiteralPath $snapDir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 0)
 Write-Host ''
 Write-Host "  staged $okCount file(s), $totalMb MB total at $snapDir"
 
-if ($failCount -gt 0 -or $missing.Count -gt 0) {
-    Write-Host "RESULT: staging INCOMPLETE ($failCount download failure(s), $($missing.Count) missing file(s))." -ForegroundColor Red
+if ($failCount -gt 0 -or $missing.Count -gt 0 -or $checksumMismatch.Count -gt 0) {
+    Write-Host "RESULT: staging INCOMPLETE ($failCount download failure(s), $($missing.Count) missing file(s), $($checksumMismatch.Count) checksum mismatch(es))." -ForegroundColor Red
     exit 1
 }
 

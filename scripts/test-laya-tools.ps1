@@ -461,6 +461,46 @@ else {
         'without the CPU index pip resolves torch from PyPI default and pulls ~4.2 GB of nvidia-* onto a CPU-only AIPC (measured: 9.23 GB image vs 1.79 GB)'
 }
 
+# A size-only staging check accepted the complete-length wrong body that broke
+# the 0.3.26 release: the Dockerfile caught it at build time, but only after the
+# 45-minute staging pass. The stager must enforce the SAME pinned hashes and
+# retry or refuse a cached/downloaded file before the build starts.
+$stagerPath = 'scripts/stage-laya-models.ps1'
+if (-not (Test-Path -LiteralPath $stagerPath)) {
+    Check 'the laya checkpoint stager exists' $false
+}
+else {
+    $stager = [System.IO.File]::ReadAllText((Resolve-Path $stagerPath))
+    Check 'the stager verifies the English checkpoint SHA-256' `
+        ($stager -match 'Get-FileHash.*SHA256' -and $stager -match '891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c') `
+        'a complete-length wrong body can pass a size check and still reach the Docker checksum gate; the stager must reject and retry it first'
+    Check 'the stager verifies the multilingual checkpoint SHA-256' `
+        ($stager -match 'Get-FileHash.*SHA256' -and $stager -match '9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204') `
+        'the bilingual client must verify both baked checkpoints, not just English'
+}
+
+$workflowPath = '.github/workflows/build-ghcr.yml'
+if (-not (Test-Path -LiteralPath $workflowPath)) {
+    Check 'the GHCR workflow exists for laya release staging' $false
+}
+else {
+    $workflow = [System.IO.File]::ReadAllText((Resolve-Path $workflowPath))
+    $stageStart = $workflow.IndexOf('- name: Stage laya weights for baking')
+    $stageEnd = $workflow.IndexOf('- name: Build & push laya-serve', $stageStart)
+    $stageBlock = if ($stageStart -ge 0 -and $stageEnd -gt $stageStart) {
+        $workflow.Substring($stageStart, $stageEnd - $stageStart)
+    }
+    else {
+        ''
+    }
+    Check 'the release stager has a 120-minute transfer ceiling' `
+        ($stageBlock -match '(?m)^\s*timeout-minutes:\s*120\s*$') `
+        'the 45-minute ceiling was measured cutting off the first transfer pass on 2026-12-18, so later build images could not prove a complete legal-journey release'
+    Check 'the release stager retry preserves hash-valid partial downloads' `
+        ($stageBlock -and $stageBlock -notmatch 'Remove-Item\s+-Recurse\s+-Force\s+deploy/laya-serve/laya-weights') `
+        'deleting laya-weights on retry throws away a correct 803.6 MB checkpoint and restarts the full 1.45 GB slow transfer'
+}
+
 # 2. NEITHER shipped lane may bind-mount over the cache directory. A mount there
 #    replaces the baked layer; an empty source reproduces the boot crash baking
 #    removed.
