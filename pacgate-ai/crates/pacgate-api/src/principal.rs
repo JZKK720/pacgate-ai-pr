@@ -77,6 +77,18 @@ impl Caller {
         }
     }
 
+    /// Whether `matter_id` is visible to this caller in a listing.
+    ///
+    /// Same rule as `ensure_matter`, expressed as a predicate so a collection
+    /// route can filter rather than refuse. A scoped service token sees only the
+    /// matters its allow-list names; a human sees every matter in the tenant.
+    pub fn permits_matter(&self, matter_id: &MatterId) -> bool {
+        match self {
+            Caller::User(_) => true,
+            Caller::Service(s) => s.permits_matter(matter_id.as_str().as_str()),
+        }
+    }
+
     /// Refuse unless this caller may touch `matter_id`.
     ///
     /// The tenant match is checked by every caller already; this adds the scope
@@ -157,6 +169,11 @@ impl MatterPrincipal {
 
     pub fn ensure_matter(&self, matter_id: &MatterId) -> Result<(), ApiError> {
         self.0.ensure_matter(matter_id)
+    }
+
+    /// Whether `matter_id` appears in a listing for this caller.
+    pub fn permits_matter(&self, matter_id: &MatterId) -> bool {
+        self.0.permits_matter(matter_id)
     }
 
     /// The role STRING for an audit row.
@@ -242,6 +259,36 @@ mod tests {
         let empty_scope = service(&[]);
         assert!(empty_scope.ensure_matter(&matter()).is_err());
         assert!(human().ensure_matter(&matter()).is_ok());
+    }
+
+    #[test]
+    fn a_service_token_lists_only_the_matters_in_its_scope() {
+        let in_scope = service(&[&matter().as_str()]);
+        assert!(in_scope.permits_matter(&matter()));
+
+        let elsewhere = service(&["550e8400-e29b-41d4-a716-446655440099"]);
+        assert!(!elsewhere.permits_matter(&matter()));
+        assert!(!service(&[]).permits_matter(&matter()));
+
+        assert!(human().permits_matter(&matter()));
+    }
+
+    /// `list_matters` returned the tenant's whole matter list to a scoped
+    /// service token, while every by-id route refused the out-of-scope ones.
+    /// The deer-flow agent read that list as "available", chose one, and got a
+    /// 403 it could not explain. The listing must be filtered by the scope too.
+    #[test]
+    fn list_matters_filters_through_the_token_scope() {
+        let source = include_str!("matters.rs");
+        let start = source
+            .find("pub async fn list_matters")
+            .expect("list_matters must exist");
+        let rest = &source[start..];
+        let end = rest.find("pub async fn get_matter").unwrap_or(rest.len());
+        assert!(
+            rest[..end].contains("permits_matter"),
+            "list_matters must filter the tenant list through the caller's matter scope"
+        );
     }
 
     #[test]

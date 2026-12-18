@@ -226,6 +226,14 @@ pub async fn list_matters(
         .list(&tenant_id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    // A scoped service token lists only the matters its allow-list names - the
+    // same scope `get_matter` enforces. Without this the agent sees the whole
+    // tenant list, treats out-of-scope matters as available, and hits a 403 it
+    // cannot explain.
+    let matters: Vec<_> = matters
+        .into_iter()
+        .filter(|matter| principal.permits_matter(&matter.id))
+        .collect();
     Ok(Json(matters))
 }
 

@@ -15,6 +15,11 @@
 #     consumer that never got that treatment.
 #   * The running container cannot see a changed .env, so a re-mint alone changes
 #     nothing. The recreate is part of the fix, not a step after it.
+#   * Renewal re-mints with the token's OWN `matter_ids` - it can never widen the
+#     scope. A token minted before a matter was granted keeps the old scope
+#     forever; granting a matter means minting a token with the added id, writing
+#     .env, and recreating all three consumers (deer-flow, deer-flow-frontend,
+#     pacgate-mcp), not only the frontend.
 #
 # PRIVILEGE NOTE, because this is the part that is not a coding decision:
 # POST /api/auth/service-tokens requires a PLATFORM ADMIN principal. Renewing
