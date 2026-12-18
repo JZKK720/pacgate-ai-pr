@@ -4,7 +4,7 @@ Privacy-first legal AI platform for multi-tenant attorney offices. Headless Rust
 
 **中文文档：** [README-ZH.md](README-ZH.md) | [员工使用手册](docs/PACGATE-LAW-STAFF-HANDBOOK-ZH.md)
 
-## Release: v0.3.26 (2026-12-18)
+## Release: v0.3.27 (2026-12-18)
 
 - **Durable DeerFlow run plane; engine artifacts now land.** Pacgate records every engine run, event and artifact reference instead of scraping DeerFlow output. An engine-published `CUSTOM`/`artifact` event is projected into `agent_run_artifacts` in the same transaction as the event insert, so a retried delivery is a no-op instead of a lost or duplicated row. Migration `014` lets that table accept a `sourceRefId`-only reference, which is what the DeerFlow worker emits. AG-UI remains a backend transport contract (`PACGATE_AGUI_ENABLED` stays `0`); the frontend still renders fenced OpenUI cards.
 - **Crash-safe cancellation and replay.** The run worker owns leases, heartbeats, cancellation and retention; `engine_cancel_ack` and `source_mismatch` are recorded as auditable events rather than inferred. SSE replay honors `Last-Event-ID`.
@@ -12,7 +12,8 @@ Privacy-first legal AI platform for multi-tenant attorney offices. Headless Rust
 - **A scoped service token now lists only the matters in its scope.** `GET /api/matters` returned the tenant's whole matter list to a scoped service token while every by-id route enforced the allow-list; the deer-flow agent read the list as "available", chose a matter outside its scope, and got a 403 it could not explain. `list_matters` now filters through the same predicate as `ensure_matter`; a human still sees every matter in the tenant.
 - **Matter memory no longer freezes at the 64 KiB scope cap.** The live memory reached 64.6 KB compact at deermem's default 100 facts plus summaries; one new fact pushed the POST over `MEMORY_MAX_BYTES`, every extraction 422'd, and the agent's memory stopped updating while the stack looked healthy. The cap is kept; deer-flow's config bounds the working envelope instead (`max_facts: 60`, `hybrid-v1` eviction so the newest facts are kept, near-duplicate merging, and a `prompt_append` summary-length overlay).
 - **`pacgate_sanitize_text` no longer targets an out-of-scope matter.** It uploaded its ephemeral sanitize document into `matters[0]`, which could be outside the service token's allow-list. It now uses `PACGATE_MATTER_ID` when listed and falls through a scope refusal to the next listed matter.
-- **What a client must do.** Pull the new tags (below) and recreate `pacgate-api` and `pacgate-mcp`. Existing deer-flow memory records over the working envelope are trimmed on the next extraction; to trim immediately, keep the newest 60 facts (a `max_facts` eviction pass) before the next memory update.
+- **v0.3.27 is the coherent full-stack release; v0.3.26 was not.** The v0.3.26 build failed its required `laya-serve` manifest check because ModelScope returned a complete-length wrong `model.safetensors` body: the old stager checked only size, the Dockerfile caught the SHA-256 mismatch, and the 45-minute timeout cut off the retry. The stager now verifies both pinned checkpoint hashes on cached and downloaded files; the workflow gives the transfer 120 minutes and preserves hash-valid partial downloads across its second pass. The v0.3.26 tag remains immutable and must not be deployed as a complete release.
+- **What a client must do.** Pull every 0.3.27 image and recreate the full bundle, including the `laya` profile - `docker compose --profile laya pull && docker compose --profile laya up -d`. Recreating only `pacgate-api`/`pacgate-mcp` is incomplete: deer-flow loads the new memory budget at startup, and the required laya image must also be present. Existing deer-flow memory records over the working envelope are trimmed on the next extraction; to trim immediately, keep the newest 60 facts before the next memory update.
 
 - **Legacy QM upgrades now reconcile live provider state.** `install.ps1 -Update`
   no longer assumes copied config changes the model picker. It re-registers the
@@ -105,7 +106,7 @@ Privacy-first legal AI platform for multi-tenant attorney offices. Headless Rust
   document workflows are untouched.
 - **The verifier no longer treats a model guess as proof of residue.** `verdict()` returned `Block` for ANY surviving span, so a `MatchSource::Model` span was decisive on its own. The circularity: `verify()` re-runs the detectors over the REDACTED text, so a model detector can re-fire on text the redactor already replaced, or on a fragment beside it, and `VerifyScope::inside_placeholder` only excludes a span wholly inside one placeholder. A guess about text that is no longer there became the reason to refuse the whole document. The split is now by **evidence**: a rule match (checksum, pattern, context) is structural and still blocks unconditionally; a model match is a guess and may not. Model spans stay in `residue` and `notes`, so a reviewer still sees them.
 - **What it unblocks.** Documents that were `blocked` on model-only evidence now pass sanitization. Measured on the dev box before the fix: **397 of 868 chunks across four documents**, including 合规律师实用Prompts指南 (144), 基金律师实用Prompts指南 (108) and presented-pacgate-ai-平台实战教程 (73 docx + 70 pdf). The surviving spans the ledger named were a textbook placeholder name (张三), a registered connector name (yuandian), and public bodies (黄山市人民政府, 保定市国资委, 平潭综合实验区国有资产管理局) - none of them client identity.
-- **What a client must do.** Pull `ghcr.io/jzkk720/pacgate-api:0.3.26` and **re-sanitize** the affected documents: `POST /api/documents/:id/sanitize` with `{"data_level":"T3"}`. The verdict is computed at sanitize time and stored, so existing `blocked` rows stay blocked until re-sanitized - pulling the image alone does not release them. Use `/sanitize`, **not** `/sanitize-rescan`: the rescan is a read-only inspection that reports `chunks_offending` and promotes nothing.
+- **What a client must do.** Pull `ghcr.io/jzkk720/pacgate-api:0.3.27` and **re-sanitize** the affected documents: `POST /api/documents/:id/sanitize` with `{"data_level":"T3"}`. The verdict is computed at sanitize time and stored, so existing `blocked` rows stay blocked until re-sanitized - pulling the image alone does not release them. Use `/sanitize`, **not** `/sanitize-rescan`: the rescan is a read-only inspection that reports `chunks_offending` and promotes nothing.
 - **What did NOT change.** No API surface, no schema, no config, no new endpoint. This is a verdict-rule fix. Every other running image is unchanged in content and is rebuilt only because the pipeline has no per-path filter.
 
 ### Carried over (unchanged, still in force)
@@ -132,11 +133,11 @@ heading rather than repeated as release-note bullets.
 - RAG retrieval (pgvector + tsvector + Ollama embeddings, T1-T4 data level filtering) — fully on-device
 - OpenViking memory lane: ov-remember / ov-search / ov-read bridge via qm, MCP recall in deer-flow
 - Auth (JWT + argon2 + SOUL resolver middleware)
-- pacgate-api image: `ghcr.io/jzkk720/pacgate-api:0.3.26` (public; LLM router honors `OLLAMA_BASE_URL`, per-tenant model overrides)
-- deer-flow wrapper image: `ghcr.io/jzkk720/deer-flow-pacgate:0.3.26` (public)
-- pacgate-mcp bridge image: `ghcr.io/jzkk720/pacgate-mcp:0.3.26` (public; exposes **29** MCP tools incl. documents/workflows and DOCX redlines)
-- deer-flow frontend wrapper image: `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.26` (public; gateway URL baked in at build time)
-- OCR service image: `ghcr.io/jzkk720/ocr-service:0.3.26` (public; PaddleOCR extraction, first-class since 0.1.16)
+- pacgate-api image: `ghcr.io/jzkk720/pacgate-api:0.3.27` (public; LLM router honors `OLLAMA_BASE_URL`, per-tenant model overrides)
+- deer-flow wrapper image: `ghcr.io/jzkk720/deer-flow-pacgate:0.3.27` (public)
+- pacgate-mcp bridge image: `ghcr.io/jzkk720/pacgate-mcp:0.3.27` (public; exposes **29** MCP tools incl. documents/workflows and DOCX redlines)
+- deer-flow frontend wrapper image: `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.27` (public; gateway URL baked in at build time)
+- OCR service image: `ghcr.io/jzkk720/ocr-service:0.3.27` (public; PaddleOCR extraction, first-class since 0.1.16)
 - qm collaboration bridge validated (Python CLI, HARNESS=pi, real Ollama)
 - Client deployment bundle checked in at `deploy/client-bundle/` — fresh-clone install path verified
 - Knowledge graph: 935 nodes, 2220 edges, 49 communities
@@ -245,11 +246,11 @@ Pacgate runtime images are **public** (anonymous pull verified). The source repo
 
 | Image | Contents | Base |
 |-------|----------|------|
-| `ghcr.io/jzkk720/pacgate-api:0.3.26` | Rust binary + SQL migrations | `rust:1.94-bookworm` -> `debian:bookworm-slim` |
-| `ghcr.io/jzkk720/pacgate-mcp:0.3.26` | pacgate-api MCP bridge (**29** tools incl. documents/workflows/redlines) | `python:3.12-slim` + `libicu` |
-| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.26` | deer-flow backend + Python adapter | `ghcr.io/bytedance/deer-flow-backend` (pinned SHA) |
-| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.26` | deer-flow Next.js research UI (gateway URL baked in) | `node:22-alpine` |
-| `ghcr.io/jzkk720/ocr-service:0.3.26` | PaddleOCR extraction service (first-class since 0.1.16) | `python:3.12-slim` |
+| `ghcr.io/jzkk720/pacgate-api:0.3.27` | Rust binary + SQL migrations | `rust:1.94-bookworm` -> `debian:bookworm-slim` |
+| `ghcr.io/jzkk720/pacgate-mcp:0.3.27` | pacgate-api MCP bridge (**29** tools incl. documents/workflows/redlines) | `python:3.12-slim` + `libicu` |
+| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.27` | deer-flow backend + Python adapter | `ghcr.io/bytedance/deer-flow-backend` (pinned SHA) |
+| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.27` | deer-flow Next.js research UI (gateway URL baked in) | `node:22-alpine` |
+| `ghcr.io/jzkk720/ocr-service:0.3.27` | PaddleOCR extraction service (first-class since 0.1.16) | `python:3.12-slim` |
 
 Every image also carries `:latest`, kept in lockstep with the version tag.
 
