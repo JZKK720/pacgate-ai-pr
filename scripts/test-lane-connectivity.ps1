@@ -69,6 +69,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib/QmEndpoint.ps1')
+. (Join-Path $PSScriptRoot 'lib/PgQuery.ps1')
 # Derived, not literal. The default here was the retired portal port 8180; after the
 # qm 0.1.18 migration the E5/E6/E7 lanes probed a service that no longer exists and
 # were reported as unreachable. See scripts/lib/QmEndpoint.ps1.
@@ -329,7 +330,7 @@ if (-not $apiUp) {
 # ---------------------------------------------------------------------------
 Write-Host ''
 Write-Host 'E9  data plane (pacgate-db)' -ForegroundColor Cyan
-$dbOut = Invoke-NativeCapture { docker exec pacgate-db psql -U pacgate -d pacgate -tAc "select count(*) from tenants" }
+$dbOut = Invoke-PsqlScalar -Query 'select count(*) from tenants'
 if ($dbOut -match '^\d+$') {
     if ([int]$dbOut -gt 0) { Write-Pass "pacgate-db answers; $dbOut tenant row(s)" }
     else { Write-Fail 'pacgate-db answers but has ZERO tenants - seeding never ran' }

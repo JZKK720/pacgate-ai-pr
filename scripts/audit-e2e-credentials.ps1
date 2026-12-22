@@ -213,8 +213,12 @@ if (-not $dbPass) {
 } else {
     # Passed via PGPASSWORD so the value is never in the command line, where it
     # would land in shell history and in `docker inspect` of the exec session.
-    $out = [string](& docker exec -e "PGPASSWORD=$dbPass" pacgate-db psql -h 127.0.0.1 -U pacgate -d pacgate -tAc 'select 1' 2>&1 | Out-String)
-    if ($out.Trim() -eq '1') {
+    # Keep stderr out of the scalar: Postgres can emit a collation warning on
+    # healthy upgraded volumes, and merging it with stdout makes a valid login
+    # look rejected.
+    $out = & docker exec -e "PGPASSWORD=$dbPass" pacgate-db psql -h 127.0.0.1 `
+        -U pacgate -d pacgate -tAc 'select 1' 2>$null
+    if ($LASTEXITCODE -eq 0 -and (($out | Out-String).Trim() -eq '1')) {
         Pass "PACGATE_DB_PASSWORD (tag $(Get-Tag $dbPass)) -> psql authenticated"
     } else {
         Fail "PACGATE_DB_PASSWORD (tag $(Get-Tag $dbPass)) was REJECTED by pacgate-db - the volume's role password is what counts, and .env does not change an existing volume"

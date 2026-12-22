@@ -49,12 +49,13 @@ function Invoke-PsqlScalar {
     param(
         [Parameter(Mandatory)][string]$Query,
         [string]$Database = 'pacgate',
+        [string]$User = 'pacgate',
         [string]$Container = 'pacgate-db'
     )
 
     # Capture streams separately. `2>&1` here would put the warning back into
     # the value, which is the defect this function exists to close.
-    $out = & docker exec $Container psql -U pacgate -d $Database -t -A -v ON_ERROR_STOP=1 -c $Query 2>$null
+    $out = & docker exec $Container psql -U $User -d $Database -t -A -v ON_ERROR_STOP=1 -c $Query 2>$null
     $code = $LASTEXITCODE
     if ($code -ne 0) { return $null }
     $value = ($out | Out-String).Trim()

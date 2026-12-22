@@ -41,6 +41,7 @@ $ErrorActionPreference = 'Continue'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $sqlPath = Join-Path $repoRoot 'deploy/openviking-postgres/init.sql'
 $migrationsDir = Join-Path $repoRoot 'deploy/openviking-postgres/migrations'
+. (Join-Path $PSScriptRoot 'lib/PgQuery.ps1')
 
 # Every statement in migrations/ must be idempotent (IF NOT EXISTS / IF EXISTS).
 # There is no ledger table; re-running is the normal path on every install.
@@ -90,7 +91,7 @@ if (-not $running) {
 # One table is enough to tell "schema applied" from "not applied": they are all
 # created in the same transaction, so a partial state cannot occur.
 $probe = "select to_regclass('public.ov_accounts') is not null;"
-$present = ((docker exec $Container psql -U $User -d $Database -t -A -c $probe 2>&1) -join '').Trim()
+$present = Invoke-PsqlScalar -Query $probe -Database $Database -User $User -Container $Container
 
 if ($present -eq 't') {
     Write-Host "  [OK] ov_accounts already exists in '$Database'" -ForegroundColor Green

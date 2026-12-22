@@ -46,6 +46,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'lib/PgQuery.ps1')
 
 $script:pass = 0
 $script:fail = 0
@@ -255,8 +256,9 @@ finally {
 # ── Cleanup verification ─────────────────────────────────────────────────────
 # Asserted, not assumed: a probe account left behind is a real account with a
 # password this script just wrote to the console.
-$remaining = (docker exec $Container psql -U pacgate -d pacgate -t -A -c `
-    "SELECT count(*) FROM users WHERE email = '$probeEmail';" 2>&1 | Out-String).Trim()
+$remaining = Invoke-PsqlScalar -Query `
+    "SELECT count(*) FROM users WHERE email = '$probeEmail';" `
+    -Container $Container
 Check 'the probe account was removed' ($remaining -eq '0') "rows remaining: $remaining"
 
 Write-Host ''
