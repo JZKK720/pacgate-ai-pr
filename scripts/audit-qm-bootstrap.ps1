@@ -148,6 +148,31 @@ Assert-True $resolvesSource 'resolves the tracked source (deploy/qm-pacgate)'
 Assert-True $doesCopy 'contains a Copy-Item that stages it'
 Assert-True $excludesEnv 'excludes .env, so a re-run cannot destroy generated secrets'
 Assert-True $refusesMissing 'fails loudly when the source is absent'
+Assert-True (
+    $setupText -match 'PathType Leaf' -and
+    $setupText -match 'dockerCliReady' -and
+    $setupText -match 'Length -ge 10MB' -and
+    $setupText -match 'Remove-Item -LiteralPath \$dockerCliPath -Recurse -Force'
+) 'setup-qm.ps1 replaces an empty docker CLI bind directory with the staged binary' `
+    'Docker creates a directory for a missing bind source, so Test-Path alone falsely declares the CLI installed and qm sandbox calls fail at runtime.'
+$dockerCliCalls = @([regex]::Matches($setupText, 'Ensure-QmDockerCli -QmDir \$QmDir'))
+Assert-True ($dockerCliCalls.Count -ge 2) `
+    'setup-qm.ps1 repairs the docker CLI on first install and re-run' `
+    'A re-run with an existing .env must not return before rebuilding a missing generated docker CLI.'
+
+$composeSandbox = [regex]::Match(
+    (Get-Content 'deploy/qm-pacgate/compose.qm.yaml' -Raw),
+    'LOCAL_SANDBOX_IMAGE:\s*\$\{LOCAL_SANDBOX_IMAGE:-(?<image>[^}]+)\}'
+)
+Assert-True $composeSandbox.Success `
+    'qm compose declares the release-pinned sandbox wrapper image' `
+    'setup-qm.ps1 needs this default to resolve the same artifact that qm will run.'
+Assert-True (
+    $setupText -match 'Get-QmSandboxImage' -and
+    $setupText -match 'Get-QmSandboxImage -ComposePath' -and
+    $setupText -notmatch 'qm-pacgate-sandbox-local:\d+\.\d+\.\d+'
+) 'setup-qm.ps1 derives the sandbox wrapper pin from staged compose' `
+    'A released image literal in setup-qm.ps1 drifts independently of compose and can install an older wrapper on a fresh AIPC.'
 
 if ($resolvesSource -and $doesCopy -and $excludesEnv -and $refusesMissing) {
     Write-Host '  the header claim ("Copies qm-pacgate/ to the target directory") is now true' -ForegroundColor Green
@@ -377,8 +402,38 @@ if ($countBlock.Success) {
         ('Counting a profile-gated service makes a healthy machine report NOT running. ' +
          'Current services that start by default: core, pg.')
 }
+Write-Output '=== 3e. qm front door is patched and mounted ==='
+# 3e: the mounted web-ui patch must exist and the compose must mount it, or the
+# qm front door is unreachable from a plain-HTTP browser.
+#
+# WHY THIS IS ASSERTED STATICALLY. The runtime check lives in test-qm-currentness.ps1
+# because it needs a running stack and a credential. This gate only proves the
+# mounts and files are wired, so a dropped patch file fails the audit instead of
+# resurfacing as an inscrutable blank white page in front of the client.
+$webIndexMount = $qmComposeText -match '\./patch/web-index\.html:/app/plugins/web-ui/dist-web/index\.html'
+Assert-True $webIndexMount 'compose mounts patch/web-index.html into the web UI bundle' `
+    'Without it the browser boots qm with no secure-context shim and the app dies with crypto-randomUUID-not-a-function on any plain-HTTP origin.'
+$shimMount = $qmComposeText -match '\./patch/qm-secure-context-shim\.js:/app/plugins/web-ui/dist-web/assets/qm-secure-context-shim\.js:ro'
+Assert-True $shimMount 'compose mounts patch/qm-secure-context-shim.js into the web UI bundle' `
+    'The mount must target assets/ so the script tag in web-index.html resolves; anything else and the page 404s the shim and stays broken.'
+$authMount = $qmComposeText -match '\./patch/auth-server\.ts:/app/plugins/auth/src/server\.ts:ro'
+Assert-True $authMount 'compose mounts patch/auth-server.ts over the broker' `
+    'Without it the broker pages carry referrer-policy no-referrer, the browser sends Origin null, and every sign-in POST is refused as cross-origin.'
+$portalMount = $qmComposeText -match '\./patch/portal-index\.ts:/app/plugins/portal/src/index\.ts:ro'
+Assert-True $portalMount 'compose mounts patch/portal-index.ts over the portal shell' `
+    'Without it the response header reverts to no-referrer and the portal refuses the same-origin sign-in POST.'
+foreach ($f in @('web-index.html','qm-secure-context-shim.js','auth-server.ts','auth-pages.ts','portal-index.ts')) {
+    $p3 = Join-Path 'deploy/qm-pacgate/patch' $f
+    Assert-True (Test-Path $p3) "patch file $f exists" `
+        'The mount points at a file that must exist, or Docker creates an empty directory in its place.'
+}
+$shimText = Get-Content (Join-Path 'deploy/qm-pacgate/patch' 'qm-secure-context-shim.js') -Raw
+Assert-True ($shimText -match 'randomUUID') 'the shim defines crypto.randomUUID' `
+    'Removing the shim defeats the purpose of mounting it.'
+$webIndexText = Get-Content (Join-Path 'deploy/qm-pacgate/patch' 'web-index.html') -Raw
+Assert-True ($webIndexText -match '/assets/qm-secure-context-shim\.js') 'web-index.html loads the shim' `
+    'The shim file alone does nothing; index.html must reference it before the module bundle.'
 Write-Output ''
-
 # 4. Host-port coupling: does the main stack still publish what qm expects?
 #
 # R1 in deploy/qm-pacgate/INTEGRATION-MAP.md. qm does NOT join the client-bundle

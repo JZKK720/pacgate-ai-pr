@@ -89,6 +89,72 @@ function Get-PortalUrl {
     return $value
 }
 
+function Get-QmSandboxImage {
+    param(
+        [Parameter(Mandatory = $true)][string]$ComposePath
+    )
+
+    if ($env:LOCAL_SANDBOX_IMAGE) {
+        return $env:LOCAL_SANDBOX_IMAGE.Trim()
+    }
+    if (-not (Test-Path -LiteralPath $ComposePath)) {
+        throw "Cannot resolve LOCAL_SANDBOX_IMAGE: compose file not found at $ComposePath"
+    }
+
+    $compose = [System.IO.File]::ReadAllText($ComposePath)
+    $match = [regex]::Match(
+        $compose,
+        'LOCAL_SANDBOX_IMAGE:\s*\$\{LOCAL_SANDBOX_IMAGE:-(?<image>[^}]+)\}'
+    )
+    if (-not $match.Success) {
+        throw 'Cannot resolve LOCAL_SANDBOX_IMAGE: compose.qm.yaml has no default image'
+    }
+
+    $image = $match.Groups['image'].Value.Trim()
+    if ($image -notmatch '^ghcr\.io/jzkk720/qm-pacgate-sandbox-local:\d+\.\d+\.\d+$') {
+        throw "Cannot resolve LOCAL_SANDBOX_IMAGE: unexpected compose default '$image'"
+    }
+    return $image
+}
+
+function Ensure-QmDockerCli {
+    param(
+        [Parameter(Mandatory = $true)][string]$QmDir
+    )
+
+    $dockerCliPath = Join-Path $QmDir 'patch\docker-cli\docker'
+    $dockerCliReady = (Test-Path -LiteralPath $dockerCliPath -PathType Leaf) -and
+        ((Get-Item -LiteralPath $dockerCliPath).Length -ge 10MB)
+    if ($dockerCliReady) {
+        Write-Host "[OK] docker CLI already present" -ForegroundColor DarkGray
+        return
+    }
+
+    $dockerVer = '28.5.2'
+    $tgzName = "docker-$dockerVer.tgz"
+    $expectSha = 'ea90cfd12e1eeb12aa1c971741adb8bd4ed88e2a574eaac13f5029a1dbc6300d'
+    $url = "https://download.docker.com/linux/static/stable/x86_64/$tgzName"
+    Write-Host "`nFetching the static docker CLI ($dockerVer) for the core container..." -ForegroundColor Cyan
+    $tgzPath = Join-Path $env:TEMP $tgzName
+    Invoke-WebRequest -Uri $url -OutFile $tgzPath -TimeoutSec 300
+    $actualSha = (Get-FileHash $tgzPath -Algorithm SHA256).Hash.ToLower()
+    if ($actualSha -ne $expectSha) {
+        Write-Host "ERROR: docker CLI checksum mismatch: want $expectSha got $actualSha" -ForegroundColor Red
+        Write-Host "       Do NOT install an unverified binary. Check the version and update the hash." -ForegroundColor Red
+        exit 1
+    }
+    if (Test-Path -LiteralPath $dockerCliPath) {
+        # Docker creates an empty directory at a missing bind-mount source.
+        # Remove only this generated path before installing the real binary.
+        Remove-Item -LiteralPath $dockerCliPath -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dockerCliPath) | Out-Null
+    tar -xzf $tgzPath -C $env:TEMP "docker/docker"
+    Copy-Item (Join-Path $env:TEMP "docker\docker") $dockerCliPath -Force
+    Remove-Item $tgzPath, (Join-Path $env:TEMP 'docker') -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "[OK] docker CLI staged: $dockerCliPath" -ForegroundColor Green
+}
+
 # $PSScriptRoot = <repo>\deploy\client-bundle, so the repo root is two levels up
 # and the tracked deployment definition lives in deploy/qm-pacgate.
 if (-not $QmSourceDir) { $QmSourceDir = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'deploy/qm-pacgate' }
@@ -520,6 +586,15 @@ try {
         # used to be unreachable on a re-run: the block that mints the account sat
         # after this return. See Ensure-BridgeAccount's own comment.
         Ensure-BridgeAccount
+        Ensure-QmDockerCli -QmDir $QmDir
+        $keeper = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/ensure-qm-sandbox.ps1'
+        if (Test-Path -LiteralPath $keeper) {
+            & $keeper -StagedDir $QmDir
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[WARN] could not establish the sandbox image holder; a prune may remove the image." -ForegroundColor Yellow
+                Write-Host "       Re-run: $keeper" -ForegroundColor DarkGray
+            }
+        }
 
         Write-Host "`n=== QM already bootstrapped (nothing regenerated) ===" -ForegroundColor Green
         Write-Host "  Start/refresh the stack with:" -ForegroundColor White
@@ -754,7 +829,7 @@ QM_PUBLIC_URL=$qmPublicUrl
     # $PSScriptRoot is <repo>\deploy\client-bundle, so the repo root is two up.
     $keeper = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/ensure-qm-sandbox.ps1'
     if (Test-Path -LiteralPath $keeper) {
-        & $keeper -StagedDir $PSScriptRoot
+        & $keeper -StagedDir $QmDir
         if ($LASTEXITCODE -ne 0) {
             # Not fatal: the stack works until a prune removes the image, and this
             # install is otherwise complete. Say so loudly rather than aborting.
@@ -772,30 +847,7 @@ QM_PUBLIC_URL=$qmPublicUrl
     # static client when the staged copy is absent, verify its SHA-256, and
     # install just the client binary. dockerd/runc are NOT installed here - the
     # core must never run a daemon.
-    $dockerCliPath = Join-Path (Get-Location) 'patch\docker-cli\docker'
-    if (-not (Test-Path $dockerCliPath)) {
-        $dockerVer = '28.5.2'
-        $tgzName = "docker-$dockerVer.tgz"
-        $expectSha = 'ea90cfd12e1eeb12aa1c971741adb8bd4ed88e2a574eaac13f5029a1dbc6300d'
-        $url = "https://download.docker.com/linux/static/stable/x86_64/$tgzName"
-        Write-Host "`nFetching the static docker CLI ($dockerVer) for the core container..." -ForegroundColor Cyan
-        $tgzPath = Join-Path $env:TEMP $tgzName
-        Invoke-WebRequest -Uri $url -OutFile $tgzPath -TimeoutSec 300
-        $actualSha = (Get-FileHash $tgzPath -Algorithm SHA256).Hash.ToLower()
-        if ($actualSha -ne $expectSha) {
-            Write-Host "ERROR: docker CLI checksum mismatch: want $expectSha got $actualSha" -ForegroundColor Red
-            Write-Host "       Do NOT install an unverified binary. Check the version and update the hash." -ForegroundColor Red
-            exit 1
-        }
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dockerCliPath) | Out-Null
-        tar -xzf $tgzPath -C $env:TEMP "docker/docker"
-        Copy-Item (Join-Path $env:TEMP "docker\docker") $dockerCliPath -Force
-        Remove-Item $tgzPath, (Join-Path $env:TEMP 'docker') -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "[OK] docker CLI staged: $dockerCliPath" -ForegroundColor Green
-    }
-    else {
-        Write-Host "[OK] docker CLI already present" -ForegroundColor DarkGray
-    }
+    Ensure-QmDockerCli -QmDir $QmDir
 
     # 8a-2. The LOCAL sandbox backend's exec-daemon wrapper image
     # (plan 025, live E2E 2026-10-05). SANDBOX_BACKEND=local reads
@@ -808,7 +860,7 @@ QM_PUBLIC_URL=$qmPublicUrl
     # AIPC could not get from the registry. `build-ghcr.yml` now publishes it, so
     # the installer pulls the release tag and only compiles when the pull fails
     # (air-gapped machine, or a release that did not publish it).
-    $sandboxImage = if ($env:LOCAL_SANDBOX_IMAGE) { $env:LOCAL_SANDBOX_IMAGE } else { 'ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.4' }
+    $sandboxImage = Get-QmSandboxImage -ComposePath (Join-Path $QmDir 'compose.qm.yaml')
     Write-Host "`nResolving the sandbox exec-daemon wrapper ($sandboxImage)..." -ForegroundColor Cyan
     Invoke-WithNativeStderr { docker pull $sandboxImage | Out-Null } | Out-Null
     if ($LASTEXITCODE -eq 0) {

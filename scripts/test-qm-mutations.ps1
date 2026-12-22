@@ -76,6 +76,18 @@ $mutations = @(
        Rx   = "exclude\s*=\s*@\(\s*'\.env',\s*"
        To   = 'exclude = @('
        Want = 'excludes .env, so a re-run cannot destroy generated secrets' }
+
+    @{ N = 'the sandbox wrapper pin is hardcoded instead of derived from compose'
+       File = $setup
+       From = 'Get-QmSandboxImage -ComposePath (Join-Path $QmDir ''compose.qm.yaml'')'
+       To   = "'ghcr.io/jzkk720/qm-pacgate-sandbox-local:0.3.4'"
+       Want = 'setup-qm.ps1 derives the sandbox wrapper pin from staged compose' }
+
+    @{ N = 'an empty docker CLI bind directory is accepted as installed'
+       File = $setup
+       From = '(Test-Path -LiteralPath $dockerCliPath -PathType Leaf)'
+       To   = '(Test-Path -LiteralPath $dockerCliPath)'
+       Want = 'setup-qm.ps1 replaces an empty docker CLI bind directory with the staged binary' }
 )
 
 $ok = Invoke-MutationSuite -Mutations $mutations -SuiteScript $test -GuardPaths @($prod, $qmCfg, $setup)
