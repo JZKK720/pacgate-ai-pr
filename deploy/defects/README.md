@@ -29,6 +29,7 @@ by anything live were moved to [`../archive/`](../archive/).
 | [DEFECT-ps51-native-stderr](DEFECT-ps51-native-stderr.md) | - | Fixed 2026-10-11 and 2026-10-13 |
 | [DEFECT-qm-sandbox-image-unobtainable](DEFECT-qm-sandbox-image-unobtainable.md) | HIGH on a clean machine | Resolved 2026-10-04 |
 | [DEFECT-qm-sandbox-has-no-credentials](DEFECT-qm-sandbox-has-no-credentials.md) | HIGH for the qm co-work lane | Fixed 2026-11-29 |
+| [DEFECT-qm-web-ui-blank-on-http](DEFECT-qm-web-ui-blank-on-http.md) | HIGH for the qm front door | Fixed 2026-12-03 |
 | [DEFECT-recursion-budget-floor](DEFECT-recursion-budget-floor.md) | HIGH | Fixed in `deer-flow-run-recursion-cap.py` |
 | [DEFECT-sanitized-content-not-served](DEFECT-sanitized-content-not-served.md) | - | Fixed and released in 0.1.31 |
 | [DEFECT-summarization-recovery](DEFECT-summarization-recovery.md) | - | Fixed in `deer-flow-summarization-recovery.py` |

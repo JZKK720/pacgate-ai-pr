@@ -231,6 +231,30 @@ services:
       #   docker cp <new-core>:/app/src/sandbox/local-sandbox.ts deploy/qm-pacgate/patch/local-sandbox.ts
       #   then re-apply the "Pacgate: forward the deployment's sandbox credentials" block.
       # audit-qm-bootstrap.ps1 §3c fails if this mount or that block goes missing.
+      # Pacgate: the qm front door serves its sign-in page with
+      # `referrer-policy: no-referrer`, which makes the browser send `Origin: null`
+      # on the sign-in POST. The portal's same-origin guard (plugins/portal/src/index.ts)
+      # only accepts a request whose Origin equals PUBLIC_WEB_URL, so the POST is refused
+      # with 403 {"error":"forbidden","message":"cross-origin request refused"}.
+      # These three mounts change the policy to `same-origin` (still no referrer leaks
+      # cross-origin - the request never leaves this origin), which restores the
+      # Origin header the guard requires.
+      # Regenerate from the image whenever the qm pin moves:
+      #   docker cp qm-pacgate-core:/app/plugins/auth/src/server.ts deploy/qm-pacgate/patch/auth-server.ts
+      #   docker cp qm-pacgate-core:/app/plugins/auth/src/pages.ts  deploy/qm-pacgate/patch/auth-pages.ts
+      #   docker cp qm-pacgate-core:/app/plugins/portal/src/index.ts deploy/qm-pacgate/patch/portal-index.ts
+      # then re-apply the "Pacgate: same-origin" edits above.
+      # Pacgate: the qm web UI calls crypto.randomUUID() at module scope, which browsers
+      # only expose in secure contexts. qm is served over plain HTTP on a LAN host, so
+      # the app boots to a blank page ("crypto.randomUUID is not a function"). These two
+      # files serve a tiny same-origin shim (getRandomValues is available on insecure
+      # origins) loaded from <head> before any module script. See
+      # patch/qm-secure-context-shim.js for the source.
+      - ./patch/web-index.html:/app/plugins/web-ui/dist-web/index.html:ro
+      - ./patch/qm-secure-context-shim.js:/app/plugins/web-ui/dist-web/assets/qm-secure-context-shim.js:ro
+      - ./patch/auth-server.ts:/app/plugins/auth/src/server.ts:ro
+      - ./patch/auth-pages.ts:/app/plugins/auth/src/pages.ts:ro
+      - ./patch/portal-index.ts:/app/plugins/portal/src/index.ts:ro
       - ./patch/local-sandbox.ts:/app/src/sandbox/local-sandbox.ts:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - qm-pacgate-coredata:/data

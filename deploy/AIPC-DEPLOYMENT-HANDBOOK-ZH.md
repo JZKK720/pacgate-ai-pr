@@ -483,7 +483,11 @@ docker compose -f compose.qm.yaml up -d
 验证 qm：
 
 ```powershell
-# 打开 http://localhost:8182  （core）—— qm 的前门：登录表单 + 应用本体
+# 打开 .env 中 QM_PUBLIC_URL 的精确地址（例如 http://<本机名>:8182）。
+# 这是 qm 的前门：登录表单 + 应用本体。
+# 地址的主机名必须与 .env 中的 QM_PUBLIC_URL 完全一致。
+# 浏览器必须以与服务端配置一致的 origin 访问——不同的主机/端口/协议
+# （localhost 与 <本机名>、127.0.0.1 等）会被门户以 403 {"error":"forbidden","message":"cross-origin request refused"} 拒绝。
 # 用 setup-qm.ps1 设置的管理员邮箱和密码登录
 # 发送一条测试消息
 # 询问："List available pacgate workflows"
@@ -493,6 +497,17 @@ docker compose -f compose.qm.yaml up -d
 > （`QM_PUBLIC_PORT`，默认 8182）。不再有单独的 portal 需要绕行，也没有单独的
 > web-ui 需要直接访问——`:8182` 同时是登录表单和应用本体。`:8180` 是 core 的 API
 > 端口。0.1.18 之前的 portal（`:8181`）已经不存在。
+>
+> **Origin 被固定：** `qm-pacgate/.env` 中的 `QM_PUBLIC_URL` 是内置 OAuth broker
+> 与门户 API 接受登录 POST 的唯一 origin（`Origin` 必须精确匹配，或浏览器发送
+> `Sec-Fetch-Site: same-origin`）。它不是列表：`localhost:8182`、`127.0.0.1:8182`、
+> 局域网 IP、隧道域名全部会被拒绝。`install.ps1`/`setup-qm.ps1` 会将其写为
+> `http://<本机名>:8182`；若你通过其他名称访问本机，要么改用该 URL 访问，要么修改
+> `QM_PUBLIC_URL` 并重建 `qm-pacgate-core` 容器。
+>
+> **进入报错页时：** 若地址栏显示的是 `/idp/authorize?...` 而不是 `/`，说明你直接
+> 访问了 broker 端点；它按设计拒绝跨 origin 请求并返回上述 JSON。请改为打开
+> `QM_PUBLIC_URL` 的精确地址，并通过登录表单进入。
 
 > **开发模式替代方案（试点 / 单用户）：** 对于本地试点，你可以让 qm 以
 > **dev/cookie 模式**运行，而不是 OIDC。用 `NODE_ENV=development` +
@@ -624,7 +639,8 @@ curl.exe -s -X POST http://localhost:1933/mcp -H "X-API-Key: $key" -H "Content-T
 # 2. QM 核心访问 openviking + pacgate-api + Ollama
 docker exec qm-pacgate-core sh -c "curl -s -o /dev/null -w 'openviking:%{http_code}\n' http://openviking:1933/mcp; curl -s -o /dev/null -w 'pacgate-api:%{http_code}\n' http://pacgate-api:8080/; curl -s -o /dev/null -w 'ollama:%{http_code}\n' http://host.docker.internal:11434/v1/models"
 
-# 3. QM 登录工作（dev/cookie 模式）
+# 3. QM 登录可用（dev/cookie 模式）
+# 注意：/signin 仅在 dev/cookie 模式下存在；生产 OIDC 登录必须通过门户，且必须打到 QM_PUBLIC_URL 指定的同一主机
 $body = '{"user":"admin@pacgate-law.com"}'
 curl.exe -s -X POST http://localhost:8182/signin -H "Content-Type: application/json" -d $body
 # 预期：{"ok":true,"user":"admin@pacgate-law.com"}
@@ -660,7 +676,7 @@ docker network connect pacgate-ai-bundle_default qm-pacgate-core
 ### qm 协作
 
 - [ ] `docker compose -f compose.qm.yaml ps` 显示 qm 服务运行中
-- [ ] `http://localhost:8182` 加载 qm Web UI
+- [ ] `QM_PUBLIC_URL` 的精确地址可加载 qm Web UI（例如 `http://<本机名>:8182`）；使用其他 origin 登录会被 403 cross-origin request refused 拒绝
 - [ ] 管理员可以登录
 - [ ] qm 可以列出 Pacgate 工作流类别
 - [ ] qm 可以通过桥接执行一个 Pacgate 工作流

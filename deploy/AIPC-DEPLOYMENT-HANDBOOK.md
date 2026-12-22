@@ -552,7 +552,11 @@ docker compose -f compose.qm.yaml up -d
 Verify qm:
 
 ```powershell
-# Open http://localhost:8182  (core) - the qm front door: sign-in form + app
+# Open the exact QM_PUBLIC_URL value (for example http://<this-machine>:8182).
+# This is qm's front door: sign-in form + app.
+# Browsers must reach it with the SAME origin the server is configured for -
+# a different host/port/scheme (localhost vs <machine> vs 127.0.0.1) is refused
+# by the portal with 403 {"error":"forbidden","message":"cross-origin request refused"}.
 # Sign in with the admin email and the password set by setup-qm.ps1
 # Send a test message
 # Ask: "List available pacgate workflows"
@@ -562,6 +566,19 @@ Verify qm:
 > publishes one port (`QM_PUBLIC_PORT`, default 8182). There is no separate portal to go
 > through and no separate web-ui to reach directly - `:8182` is both the sign-in form and
 > the app. `:8180` is core's API port. The pre-0.1.18 portal (`:8181`) no longer exists.
+>
+> **Origin is pinned.** `QM_PUBLIC_URL` in `qm-pacgate/.env` is the single origin the
+> built-in OAuth broker and the portal API will accept a sign-in POST from
+> (`Origin` must match exactly, or `Sec-Fetch-Site: same-origin` must be sent).
+> It is not a list: `localhost:8182`, `127.0.0.1:8182`, LAN IPs and tunnel hostnames are
+> all refused. `install.ps1`/`setup-qm.ps1` set it to `http://<this-machine>:8182`; if you
+> reach the machine by another name, either browse to exactly that URL or change
+> `QM_PUBLIC_URL` and recreate the `qm-pacgate-core` container.
+>
+> **Going through the error page.** If the address bar shows `/idp/authorize?...` rather
+> than `/`, you landed on the broker endpoint directly; it refuses cross-origin requests
+> by design and returns that JSON. Open the exact `QM_PUBLIC_URL` value instead and use
+> the sign-in form.
 
 > **dev/cookie mode (pilot / single-user):** for a local pilot you can run qm in
 > **dev/cookie mode** instead of OIDC. Recreate `qm-pacgate-core` with
@@ -721,6 +738,9 @@ curl.exe -s -X POST http://localhost:1933/mcp -H "X-API-Key: $key" -H "Content-T
 docker exec qm-pacgate-core sh -c "curl -s -o /dev/null -w 'openviking:%{http_code}\n' http://openviking:1933/mcp; curl -s -o /dev/null -w 'pacgate-api:%{http_code}\n' http://pacgate-api:8080/; curl -s -o /dev/null -w 'ollama:%{http_code}\n' http://host.docker.internal:11434/v1/models"
 
 # 3. QM sign-in works (dev/cookie mode)
+# Note: /signin exists only in dev/cookie mode (ALLOW_UNAUTHENTICATED_CORE=1).
+# Production OIDC sign-in must go through the portal, hitting the SAME host named in
+# QM_PUBLIC_URL; any other Origin is refused with 403 cross-origin request refused.
 $body = '{"user":"admin@pacgate-law.com"}'
 curl.exe -s -X POST http://localhost:8182/signin -H "Content-Type: application/json" -d $body
 # Expected: {"ok":true,"user":"admin@pacgate-law.com"}
@@ -758,7 +778,7 @@ Run this checklist on each AIPC independently.
 ### qm collaboration
 
 - [ ] `npm exec qm -- status` shows qm running
-- [ ] `http://localhost:8182` loads the qm web UI
+- [ ] The exact `QM_PUBLIC_URL` loads the qm web UI (for example `http://<machine-name>:8182`); any other origin is refused with 403 cross-origin request refused
 - [ ] Admin can sign in
 - [ ] qm can list Pacgate workflow categories
 - [ ] qm can execute one Pacgate workflow through the bridge
