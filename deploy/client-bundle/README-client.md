@@ -47,6 +47,45 @@ Its front door is port **8182** - sign in there. In 0.1.18+ the old portal/web-u
 services were collapsed into `core`, which serves the browser UI, the sign-in form and the
 API on that one port. There is no separate portal to bypass.
 
+## Default legal skills
+
+Deer-flow ships ten read-only seed skills from `deer-flow-skills/` (mounted
+read-only at `/app/backend/.deer-flow/skills/public`). Three are added for the
+client's legal journey:
+
+| Skill | What it does | Needs |
+|---|---|---|
+| `baichen-legal-docx` | 百宸 brand-format Chinese legal Word documents (internal review memo, external issues matrix, feasibility report) with the bundled header/footer template | nothing (officecli ships in deer-flow) |
+| `pacgate-legal-quotation` | 百宸 client-facing legal service quotations and proposals (DOCX + same-name HTML preview) | nothing |
+| `ima-skill` | IMA (ima.qq.com) notes and knowledge base: search/read/write notes, upload files, search knowledge bases | IMA Client ID + API Key in `data/ima/` and internet access to `ima.qq.com` |
+
+The other seven are the existing playbooks and helpers: `deliverable-docx`,
+`cn-contract-review`, `cn-nda-review`, `en-contract-review`, `en-nda-review`,
+`matter-scoping`, `openui-cards`.
+
+- The seeds are read-only and byte-pinned by `scripts/test-bundled-legal-skills.ps1`.
+  A same-name copy saved under `custom/` takes precedence over a seed; the
+  installer moves such shadow copies out of the way on update
+  (`scripts/quarantine-shadowed-skills.ps1`, never deletes, prints the restore path).
+- IMA credentials: run `scripts/set-ima-credentials.ps1` and enter the Client ID
+  and API Key from `https://ima.qq.com/agent-interface`. They are written as
+  files under the untracked `data/ima/` directory and mounted at
+  `/root/.config/ima` in the deer-flow container. They are never put in `.env`,
+  and DeerFlow's sandbox strips `*KEY*`/`*SECRET*` env vars, so the file route
+  is the only one that reaches the skill.
+- Without credentials `ima-skill` still loads and answers "未找到 IMA 凭证";
+  without internet it fails with a network error. Nothing is sent to IMA unless
+  the firm configures credentials and invokes the skill.
+- `./deer-flow-skills` is also mounted into `pacgate-api` at `/app/skills` and
+  served on `GET /api/skills` and `GET /api/skills/:name` (authenticated), which
+  `pacgate-mcp` (`pacgate_list_skills`, `pacgate_read_skill`) and the qm bridge
+  (`pacgate-qm skills`, `pacgate-qm skill <name>`) call. The installer also
+  seeds the ten skills into OpenViking (`scripts/seed-openviking-skills.ps1`)
+  so the memory lane can recall them.
+- `pacgate-api` must be a build that carries `/api/skills` (0.3.28+). An older
+  image answers 404 to those routes and the MCP/qm skill tools report the
+  upstream error until it is updated.
+
 ## Setting up qm (co-working workspace)
 
 qm runs separately from the main Docker Compose stack. To set it up:

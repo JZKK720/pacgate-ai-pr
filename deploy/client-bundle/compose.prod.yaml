@@ -142,6 +142,10 @@ services:
       # branch when workflows_dir is None. Measured before/after: 10 -> 222.
       # See deploy/defects/DEFECT-workflow-mount-wrong-service.md.
       WORKFLOWS_DIR: /app/workflows
+      # Bundled default legal skills (plan 043). Read-only catalog served by
+      # GET /api/skills and GET /api/skills/:name on pacgate-api; the same
+      # directory is mounted into deer-flow as its public seeds.
+      PACGATE_SKILLS_DIR: /app/skills
       # Workflow tier model tags. These live here, not in the Rust source, because
       # the roster is a property of the machine and the repo cannot observe it.
       # While they were compiled in, `origin/main` and each AIPC disagreed as soon
@@ -201,6 +205,10 @@ services:
       # all (verified in-container), so the mount that used to sit on that
       # service was dead weight. Read-only, as the API only lists and reads them.
       - ./workflows:/app/workflows:ro
+      # Bundled default legal skills (plan 043): read-only seed catalog for
+      # GET /api/skills, so the api/qm lanes expose the same skills deer-flow
+      # loads. Same host directory as deer-flow's public seed mount.
+      - ./deer-flow-skills:/app/skills:ro
     restart: unless-stopped
 
   deer-flow:
@@ -510,6 +518,11 @@ services:
       # container recreation. Without this, every `docker compose up -d` resets
       # the deer-flow admin account and chat history (first-boot each time).
       - ./data/deer-flow:/app/backend/.deer-flow
+      # IMA OpenAPI credentials for the bundled ima-skill (plan 043).
+      # deer-flow HOME is /root; ima_api.cjs reads ~/.config/ima/{client_id,api_key}
+      # (env vars containing KEY are scrubbed from sandbox commands).
+      # ./data/ima is gitignored and persists across container recreation.
+      - ./data/ima:/root/.config/ima
     restart: unless-stopped
 
   # DeerFlow Next.js web UI (the research workspace frontend).

@@ -158,5 +158,28 @@ class PacgateQmToolTests(unittest.TestCase):
         )
 
 
+    def test_list_skills_calls_skills_catalog(self) -> None:
+        calls: list[tuple[str, str, object | None]] = []
+
+        def requestor(config, method, path, token, payload=None):
+            calls.append((method, path, payload))
+            return [{"name": "baichen-legal-docx"}]
+
+        result = pacgate_qm.list_skills(self.config, requestor=requestor)
+        self.assertEqual([{"name": "baichen-legal-docx"}], result)
+        self.assertEqual([("GET", "/api/skills", None)], calls)
+
+    def test_get_skill_quotes_the_name(self) -> None:
+        calls: list[tuple[str, str, object | None]] = []
+
+        def requestor(config, method, path, token, payload=None):
+            calls.append((method, path, payload))
+            return {"name": "baichen-legal-docx", "skill_md": "---\nname: x\n---"}
+
+        result = pacgate_qm.get_skill(self.config, "baichen-legal-docx", requestor=requestor)
+        self.assertEqual("baichen-legal-docx", result["name"])
+        self.assertEqual([("GET", "/api/skills/baichen-legal-docx", None)], calls)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,12 @@ async fn main() -> anyhow::Result<()> {
     let workflows_dir = std::env::var("WORKFLOWS_DIR")
         .map(std::path::PathBuf::from)
         .ok();
+    // Bundled read-only legal skill seeds (plan 043). Compose mounts
+    // ./deer-flow-skills at /app/skills:ro and sets PACGATE_SKILLS_DIR.
+    let skills_dir = std::env::var("PACGATE_SKILLS_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
     // Ollama base URL used by BOTH the LLM router and the RAG embedding
     // service. In containerized deployments this must be host-reachable
     // (e.g. http://host.docker.internal:11434) — localhost would point at
@@ -49,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
         ocr_service_url: std::env::var("OCR_SERVICE_URL").ok().filter(|s| !s.is_empty()),
         ner_model_dir: std::env::var("PACGATE_NER_MODEL_DIR").ok().filter(|s| !s.is_empty()),
         workflows_dir,
+        skills_dir,
         // Unauthenticated account creation. Compose ships PACGATE_ALLOW_REGISTRATION=false
         // to clients (this closed a real exposure - see auth.rs). The parse is
         // permissive in the SAFE direction: anything other than an explicit

@@ -1375,6 +1375,42 @@ def pacgate_convert_document(
 
 
 @mcp.tool()
+def pacgate_list_skills() -> str:
+    """List the bundled default legal skills shipped with this deployment.
+
+    These are the read-only seeds the agent loads from the bundle (百宸法律
+    Word 文档, 百宸报价书, IMA 笔记与知识库, contract/NDA review playbooks,
+    matter scoping, OpenUI cards). Use this to discover which legal skills
+    are available before invoking or quoting one.
+
+    Returns each skill's name, description, path, and file_count.
+    """
+    client = get_client()
+    resp = client.get("/api/skills")
+    _handle_error(resp)
+    results = resp.json()
+    return json.dumps(results, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def pacgate_read_skill(name: str) -> str:
+    """Read one bundled legal skill's SKILL.md and its support-file list.
+
+    Args:
+        name: The skill directory name, e.g. "baichen-legal-docx",
+            "pacgate-legal-quotation", "ima-skill", "deliverable-docx".
+
+    Returns JSON with the skill's name, description, path, the full SKILL.md
+    text, and the relative paths of its supporting files.
+    """
+    client = get_client()
+    resp = client.get(f"/api/skills/{name}")
+    _handle_error(resp)
+    results = resp.json()
+    return json.dumps(results, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
 def pacgate_ocr_document(document_id: str) -> str:
     """Run OCR extraction on a stored document (standalone, no sanitization).
 

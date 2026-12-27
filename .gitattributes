@@ -55,3 +55,5 @@ deploy/frontend-patches/** text eol=lf
 # A fresh clone must hash-match the pinned manifests in
 # scripts/test-bundled-legal-skills.ps1 - CRLF checkout would break that.
 deploy/client-bundle/deer-flow-skills/** text eol=lf
+# Same LF pin for the qm sandbox skills that mirror the bundled defaults.
+deploy/qm-pacgate/sandbox/skills/** text eol=lf

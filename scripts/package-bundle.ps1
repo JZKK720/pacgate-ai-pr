@@ -166,6 +166,20 @@ $RepoFileAssets = @(
         Source = 'scripts/test-aipc-capacity-fit.ps1'
         Destination = 'scripts/test-aipc-capacity-fit.ps1'
     }
+    # Plan 043: install.ps1 runs these from the bundle's scripts/ directory
+    # (skill shadow quarantine, OpenViking skill seeding, IMA credential helper).
+    @{
+        Source = 'scripts/quarantine-shadowed-skills.ps1'
+        Destination = 'scripts/quarantine-shadowed-skills.ps1'
+    }
+    @{
+        Source = 'scripts/seed-openviking-skills.ps1'
+        Destination = 'scripts/seed-openviking-skills.ps1'
+    }
+    @{
+        Source = 'scripts/set-ima-credentials.ps1'
+        Destination = 'scripts/set-ima-credentials.ps1'
+    }
 )
 
 # A commit SHA (or release tag) only identifies the package when every copied

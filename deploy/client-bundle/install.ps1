@@ -2841,6 +2841,38 @@ Write-Host "`nStarting Pacgate-ai..." -ForegroundColor Cyan
 docker compose -f compose.prod.yaml @composeProfileArgs up -d
 Write-Host "[OK] Stack running" -ForegroundColor Green
 
+# 7a-0. Plan 043: keep old same-name custom skill copies from shadowing the
+# bundled default legal skills (baichen-legal-docx, pacgate-legal-quotation,
+# ima-skill). DeerFlow lets a CUSTOM skill overwrite a same-name PUBLIC seed in
+# load_skills(); a broken partial copy left on a client box would otherwise
+# mask the new read-only seeds forever after an update. MOVES (never deletes)
+# each shadow copy into data/deer-flow/_quarantine_skills_<stamp>/.
+$Quarantine = if (Test-Path '.\scripts\quarantine-shadowed-skills.ps1') { '.\scripts\quarantine-shadowed-skills.ps1' }
+              else { Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\quarantine-shadowed-skills.ps1' }
+if (Test-Path -LiteralPath $Quarantine) {
+    try {
+        & $Quarantine -DataDir (Join-Path (Get-Location) 'data\deer-flow') | Out-Host
+        if ($LASTEXITCODE -ne 0) { Write-Host '[WARN] skill quarantine reported a failure - see output above.' -ForegroundColor Yellow }
+    } catch { Write-Host "[WARN] skill quarantine could not run: $($_.Exception.Message)" -ForegroundColor Yellow }
+} else {
+    Write-Host '[WARN] quarantine-shadowed-skills.ps1 not found - skipping skill shadow check.' -ForegroundColor Yellow
+}
+
+# 7a-1. Plan 043: seed the bundled default legal skills into OpenViking so the
+# ov-search lane (qm + deer-flow memory) can recall them. Best-effort: a
+# down OpenViking must not fail an otherwise healthy install.
+$OvSeed = '.\scripts\seed-openviking-skills.ps1'
+if (-not (Test-Path -LiteralPath $OvSeed)) { $OvSeed = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\seed-openviking-skills.ps1' }
+if (Test-Path -LiteralPath $OvSeed) {
+    try {
+        & $OvSeed -EnvFile (Join-Path (Get-Location) '.env') -SkillsDir (Join-Path (Get-Location) 'deer-flow-skills') | Out-Host
+        if ($LASTEXITCODE -eq 2) { Write-Host '[ .. ] OpenViking not ready - bundled skills will be seeded on the next install.' -ForegroundColor DarkGray }
+        elseif ($LASTEXITCODE -ne 0) { Write-Host '[WARN] OpenViking skill seeding reported a failure - see output above.' -ForegroundColor Yellow }
+    } catch { Write-Host "[WARN] OpenViking skill seeding could not run: $($_.Exception.Message)" -ForegroundColor Yellow }
+} else {
+    Write-Host '[ .. ] seed-openviking-skills.ps1 not found - skipping OpenViking skill seeding.' -ForegroundColor DarkGray
+}
+
 # 7a. Prove deer-flow is on the SANITIZED lane, not the fallback. This is the
 # only check that observes the running container rather than the configuration.
 if ($provisioned) {

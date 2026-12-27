@@ -117,6 +117,7 @@ mod tests {
             jwt_secret: "test-secret-key".to_string(),
             default_tenant: "test-firm".to_string(),
             workflows_dir: None,
+            skills_dir: None,
             ocr_service_url: None,
             ner_model_dir: None,
             // `true` because this test registers users DIRECTLY through
@@ -1511,6 +1512,7 @@ mod tests {
             jwt_secret: "test-secret-key".to_string(),
             default_tenant: "test-firm".to_string(),
             workflows_dir: None,
+            skills_dir: None,
             ocr_service_url: None,
             ner_model_dir: None,
             allow_registration: true,
@@ -1728,6 +1730,7 @@ mod tests {
             jwt_secret: "test-secret-key".to_string(),
             default_tenant: "workspace-test".to_string(),
             workflows_dir: None,
+            skills_dir: None,
             ocr_service_url: None,
             ner_model_dir: None,
             allow_registration: true,

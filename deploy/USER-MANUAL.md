@@ -147,11 +147,17 @@ To see it: ask the assistant **"Show me this matter's workspace."** To retrieve 
 
 ### Research skills available
 
-The research workspace ships six seed skills: three Chinese-law playbooks, two
-common-law counterparts, and one for rendering structured cards inline:
+The research workspace ships ten seed skills: the 百宸 legal document and
+quotation formats, the IMA notes / knowledge-base connector, the deliverable
+document recipe, three Chinese-law playbooks, two common-law counterparts, and
+one for rendering structured cards inline:
 
 | Skill | What it does |
 |---|---|
+| `baichen-legal-docx` | 百宸 brand-format Chinese legal Word documents (internal review memo, external issues matrix, section-style feasibility report) using the bundled header/footer template |
+| `pacgate-legal-quotation` | 百宸 client-facing legal service quotations and proposals (DOCX + same-name HTML side preview) |
+| `ima-skill` | IMA (ima.qq.com) notes and knowledge-base operations: search/read/write notes, upload files, search/browse knowledge bases. Needs IMA credentials and internet access; nothing leaves the machine otherwise |
+| `deliverable-docx` | The measured officecli recipe for branded .docx / .xlsx / .pptx deliverables (markdown body, batch styles, header/footer, validate, proof, deliver) |
 | `cn-contract-review` | Reviews a commercial contract from a specified party's position (Chinese law), and runs the firm's workflow template when one matches the contract type |
 | `cn-nda-review` | Reviews a confidentiality agreement clause by clause (Chinese law), flags unbalanced terms, and proposes redlines |
 | `en-contract-review` | Reviews a commercial contract under common-law principles (England & Wales, US, Hong Kong, Singapore) |
@@ -191,7 +197,7 @@ Things to know:
   generic for this reason.
 - **Skills persist** across restarts and updates. They live in the deployment's
   data volume alongside your threads and settings.
-- **The six seeded skills are read-only.** The agent cannot edit them. What it
+- **The ten seeded skills are read-only.** The agent cannot edit them. What it
   *can* do is save an improved copy under the same name, and a saved copy takes
   precedence over the seed - that is the intended way to customise. Deleting the
   saved copy restores the original seed, so a bad edit is always recoverable.

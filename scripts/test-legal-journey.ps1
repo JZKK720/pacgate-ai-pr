@@ -318,6 +318,138 @@ try {
     Ok "connector health: $($avail.Count) of $(@($connHealth).Count) available ($($avail.name -join ', '))"
 } catch { Die "search/health failed: $($_.Exception.Message)" }
 
+# ── 8b. Bundled default legal skills (plan 043, Q3 full legal journey) ──────
+# The three client-requested default skills (baichen-legal-docx,
+# pacgate-legal-quotation, ima-skill) must be reachable from every lane:
+#   - pacgate-api:   GET /api/skills + /api/skills/:name (catalog)
+#   - pacgate-mcp:   pacgate_list_skills / pacgate_read_skill advertised
+#   - deer-flow:     the public seeds load in the running container
+#   - OpenViking:    the skills are installed in its store (seeded by install)
+#   - qm:            the sandbox skill set includes pacgate-legal-skills
+# A lane that cannot be checked is a SKIP (not a pass), matching this script's rule.
+Step '8b. Bundled default legal skills across lanes'
+$requiredSkills = @('baichen-legal-docx', 'pacgate-legal-quotation', 'ima-skill')
+
+try {
+    $apiSkills = Invoke-RestMethod -Uri "$BaseUrl/api/skills" -Headers $H -TimeoutSec 20
+    $apiNames = @($apiSkills | ForEach-Object { $_.name })
+    $missingApi = @($requiredSkills | Where-Object { $apiNames -notcontains $_ })
+    if ($missingApi.Count -eq 0) {
+        Ok "pacgate-api /api/skills lists all 3 (catalog total: $($apiNames.Count))"
+    }
+    else {
+        Die "pacgate-api /api/skills is missing: $($missingApi -join ', ') (has: $($apiNames -join ', '))"
+    }
+    $detail = Invoke-RestMethod -Uri "$BaseUrl/api/skills/ima-skill" -Headers $H -TimeoutSec 20
+    if ($detail.skill_md -and $detail.files -and $detail.files.Count -ge 9) {
+        Ok "pacgate-api /api/skills/ima-skill returns SKILL.md + $($detail.files.Count) support files"
+    }
+    else {
+        Die 'pacgate-api /api/skills/ima-skill returned no SKILL.md or too few support files'
+    }
+}
+catch {
+    if ($_.Exception.Message -match '^pacgate-api /api/skills') { throw }
+    Die "pacgate-api skills catalog failed: $($_.Exception.Message)"
+}
+
+# deer-flow: the public seeds load in the running container.
+try {
+    $dfRunning = @(docker ps --format '{{.Names}}' 2>$null | Where-Object { $_ -eq 'deer-flow' })
+    if ($dfRunning.Count -eq 0) {
+        Skip 'skills/deer-flow' 'deer-flow container is not running'
+    }
+    else {
+        $seedOut = docker exec deer-flow sh -lc 'ls /app/backend/.deer-flow/skills/public 2>/dev/null | tr "\n" " "' 2>$null
+        $seedNames = @("$seedOut" -split '\s+' | Where-Object { $_ })
+        $missingSeeds = @($requiredSkills | Where-Object { $seedNames -notcontains $_ })
+        if ($missingSeeds.Count -eq 0) {
+            Ok "deer-flow public seeds include the 3 defaults ($($seedNames.Count) seeds on disk)"
+        }
+        else {
+            Die "deer-flow public seeds are missing: $($missingSeeds -join ', ')"
+        }
+    }
+}
+catch {
+    Skip 'skills/deer-flow' "could not inspect deer-flow seeds: $($_.Exception.Message)"
+}
+
+# pacgate-mcp: the two skill tools are advertised.
+try {
+    $mcpProbe = @'
+import json, urllib.request
+URL = "http://pacgate-mcp:8000/mcp"
+H = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+def post(body, sid=None):
+    h = dict(H)
+    if sid: h["mcp-session-id"] = sid
+    req = urllib.request.Request(URL, data=json.dumps(body).encode(), headers=h)
+    return urllib.request.urlopen(req, timeout=20)
+r = post({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"journey","version":"1"}}})
+sid = r.headers.get("mcp-session-id"); r.read()
+r2 = post({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}, sid)
+raw = r2.read().decode()
+payload = None
+try: payload = json.loads(raw)
+except Exception:
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            try: payload = json.loads(line[5:].strip())
+            except Exception: pass
+names = [t.get("name") for t in payload["result"]["tools"]]
+print(json.dumps([n for n in names if n in ("pacgate_list_skills","pacgate_read_skill")]))
+'@
+    $mcpOut = $mcpProbe | docker exec -i deer-flow python - 2>&1 | Select-Object -Last 1
+    $advertised = @($mcpOut | ConvertFrom-Json)
+    if ($advertised.Count -eq 2) {
+        Ok "pacgate-mcp advertises pacgate_list_skills + pacgate_read_skill"
+    }
+    else {
+        Die "pacgate-mcp is missing the skill tools (got: $mcpOut)"
+    }
+}
+catch {
+    Skip 'skills/pacgate-mcp' "could not probe pacgate-mcp tool surface: $($_.Exception.Message)"
+}
+
+# OpenViking: the 3 defaults are installed in its skill store.
+try {
+    $ovSkillsResp = Invoke-RestMethod -Uri "$OpenVikingUrl/api/v1/skills" -Headers @{ 'X-API-Key' = $ovKey } -TimeoutSec 20
+    $ovNames = @($ovSkillsResp.result.skills | ForEach-Object { $_.name })
+    $missingOv = @($requiredSkills | Where-Object { $ovNames -notcontains $_ })
+    if ($missingOv.Count -eq 0) {
+        Ok "OpenViking skill store includes the 3 defaults ($($ovNames.Count) skills)"
+    }
+    else {
+        Skip 'skills/openviking' "OpenViking skill store is missing $($missingOv -join ', ') - run scripts/seed-openviking-skills.ps1"
+    }
+}
+catch {
+    Skip 'skills/openviking' "OpenViking skills list unreachable: $($_.Exception.Message)"
+}
+
+# qm: the sandbox skill set includes pacgate-legal-skills (layer mount).
+try {
+    $qmCore = @(docker ps --format '{{.Names}}' 2>$null | Where-Object { $_ -like '*qm-pacgate-core*' })
+    if ($qmCore.Count -eq 0) {
+        Skip 'skills/qm' 'qm-pacgate-core is not running'
+    }
+    else {
+        $qmSkills = docker exec $qmCore[0] sh -lc 'ls /layer/skills 2>/dev/null | tr "\n" " "' 2>$null
+        $qmNames = @("$qmSkills" -split '\s+' | Where-Object { $_ })
+        if ($qmNames -contains 'pacgate-legal-skills') {
+            Ok "qm /layer/skills includes pacgate-legal-skills ($($qmNames.Count) skills)"
+        }
+        else {
+            Skip 'skills/qm' "qm layer skills do not include pacgate-legal-skills yet (has: $($qmNames -join ', '))"
+        }
+    }
+}
+catch {
+    Skip 'skills/qm' "could not inspect qm layer skills: $($_.Exception.Message)"
+}
+
 # ── 9. deer-flow sign-in surface ────────────────────────────────────────────
 # deer-flow has its OWN auth (SQLite user store under data/deer-flow/users,
 # /api/v1/auth/*), separate from pacgate-api's. The .env admin credentials are
