@@ -1,0 +1,100 @@
+[
+  {
+    "command": "set",
+    "path": "/body/p[1]",
+    "props": {
+      "text": "事由：合同审阅专项法律服务报价（测试稿）"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[2]",
+    "props": {
+      "text": "尊敬的虚构示例客户："
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[3]",
+    "props": {
+      "text": "本函仅供测试。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[5]",
+    "props": {
+      "text": "本项目拟审阅合同，合同版本待确认。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[7]",
+    "props": {
+      "text": "服务内容为合同审阅，文件清单与轮次待确认。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[9]",
+    "props": {
+      "text": "团队人数、经办律师及工期待确认。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[11]",
+    "props": {
+      "text": "含税总额人民币壹万元整（10,000元），税率及发票安排待确认。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[13]",
+    "props": {
+      "text": "签约时支付50%（5,000元），交付时支付50%（5,000元）。各期付款期限待确认。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[15]",
+    "props": {
+      "text": "第三方费用、差旅与范围变更安排待确认。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[17]",
+    "props": {
+      "text": "法律服务不保证交易结果。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/p[19]",
+    "props": {
+      "text": "报价有效期待确认。正式服务以双方签署的委托合同为准。"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/tbl[1]/tr[1]/tc[1]/p[1]",
+    "props": {
+      "text": "致：虚构示例客户　负责人：待确认"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/tbl[1]/tr[1]/tc[2]/p[1]",
+    "props": {
+      "text": "日期：待确认　经办律师：待确认"
+    }
+  },
+  {
+    "command": "set",
+    "path": "/body/tbl[2]/tr[2]/tc[2]/p[1]",
+    "props": {
+      "text": "虚构示例客户"
+    }
+  }
+]
