@@ -13,8 +13,11 @@
 #
 # Usage:
 #   pwsh -File scripts/set-ima-credentials.ps1
-#   pwsh -File scripts/set-ima-credentials.ps1 -ClientId <id> -ApiKey <key>
 #   pwsh -File scripts/set-ima-credentials.ps1 -DataDir <path> -WhatIf
+#
+# The prompt is the supported form: the API Key is read as a secure string and
+# never echoed. -ClientId/-ApiKey parameters exist for automation only - a key
+# passed on the command line lands in shell history and the process list.
 #
 # Exit: 0 = stored (or would store); 1 = could not write.
 
@@ -27,8 +30,20 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Repo checkout (deploy/client-bundle/) or extracted client bundle (scripts/
+# beside install.ps1). Same probe as test-aipc-capacity-fit.ps1.
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $DataDir) { $DataDir = Join-Path $repoRoot 'deploy/client-bundle/data/ima' }
+$bundleRoot = Join-Path $repoRoot 'deploy/client-bundle'
+if (-not (Test-Path -LiteralPath (Join-Path $bundleRoot 'deer-flow-config.yaml'))) {
+    if (Test-Path -LiteralPath (Join-Path $repoRoot 'deer-flow-config.yaml')) { $bundleRoot = $repoRoot }
+}
+if (-not $DataDir) { $DataDir = Join-Path $bundleRoot 'data/ima' }
+
+# -WhatIf must not block on interactive prompts; report the plan and exit.
+if ($WhatIf -and (-not $ClientId -or -not $ApiKey)) {
+    Write-Host "  [whatif] would prompt for IMA Client ID + API Key, then write $DataDir\client_id and $DataDir\api_key (values not printed)" -ForegroundColor Yellow
+    exit 0
+}
 
 if (-not $ClientId) {
     $ClientId = Read-Host 'IMA Client ID (ima.qq.com/agent-interface)'

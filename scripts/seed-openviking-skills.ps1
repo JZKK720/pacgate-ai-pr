@@ -23,13 +23,25 @@ param(
     [string]$OpenVikingUrl = 'http://localhost:1933',
     [string]$EnvFile = '',
     [string]$SkillsDir = '',
-    [string[]]$Only = @()
+    [string[]]$Only = @(),
+    # OpenViking account user the 0.5.x service key is bound to (matches the
+    # installer and scripts/ov-issue-service-key.ps1: default / pacgate-service).
+    [string]$ServiceUser = 'pacgate-service'
 )
 
 $ErrorActionPreference = 'Stop'
+# Two layouts: repo checkout (scripts/ beside deploy/client-bundle/) and the
+# extracted client bundle (scripts/ beside install.ps1, compose files and
+# deer-flow-config.yaml). Same probe as test-aipc-capacity-fit.ps1.
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $EnvFile) { $EnvFile = Join-Path $repoRoot 'deploy/client-bundle/.env' }
-if (-not $SkillsDir) { $SkillsDir = Join-Path $repoRoot 'deploy/client-bundle/deer-flow-skills' }
+$bundleRoot = Join-Path $repoRoot 'deploy/client-bundle'
+if (-not (Test-Path -LiteralPath (Join-Path $bundleRoot 'deer-flow-config.yaml'))) {
+    if (Test-Path -LiteralPath (Join-Path $repoRoot 'deer-flow-config.yaml')) { $bundleRoot = $repoRoot }
+}
+if (-not $EnvFile) { $EnvFile = Join-Path $bundleRoot '.env' }
+if (-not $SkillsDir) { $SkillsDir = Join-Path $bundleRoot 'deer-flow-skills' }
+# -File passes `-Only a,b` as one string; accept the documented comma form too.
+if ($Only.Count -eq 1 -and $Only[0] -match ',') { $Only = @($Only[0] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 
 if (-not (Test-Path -LiteralPath $EnvFile)) {
     Write-Host "CANNOT CHECK: credentials file not found: $EnvFile" -ForegroundColor Yellow
@@ -46,6 +58,47 @@ foreach ($line in Get-Content -LiteralPath $EnvFile) {
 }
 $svcKey = $envVars['OPENVIKING_SERVICE_KEY']
 if (-not $svcKey) { $svcKey = $envVars['OPENVIKING_USER_API_KEY'] }
+$mintedServiceKey = $false
+if (-not $svcKey) {
+    # A FRESH install reaches here before the installer's step 4b could issue the
+    # account-scoped service key (openviking is not running yet at 4b), and
+    # OpenViking 0.5.x refuses the ROOT key on the tenant-scoped skill API (403).
+    # Mint the service key now through the admin API inside the container - the
+    # root key may still administer - exactly as scripts/ov-issue-service-key.ps1
+    # does, then persist it into .env so the next install renders the deer-flow
+    # extensions config with it.
+    $rootKey = $envVars['OPENVIKING_ROOT_API_KEY']
+    if ($rootKey -and $rootKey -notmatch '^change-me' -and $rootKey -match '^[A-Za-z0-9._-]+$') {
+        $issued = $null
+        try {
+            $createBody = '{"user_id":"' + $ServiceUser + '","role":"admin"}'
+            $raw = & docker exec openviking sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/default/users -H 'Content-Type: application/json' -H 'X-API-Key: $rootKey' -d '$createBody'" 2>$null
+            if ($raw) {
+                try { $o = ($raw | Out-String) | ConvertFrom-Json; if ($o.result.user_key) { $issued = $o.result.user_key } } catch { }
+            }
+            if (-not $issued) {
+                $raw2 = & docker exec openviking sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/default/users/$ServiceUser/key -H 'Content-Type: application/json' -H 'X-API-Key: $rootKey'" 2>$null
+                if ($raw2) {
+                    try { $o2 = ($raw2 | Out-String) | ConvertFrom-Json; if ($o2.result.user_key) { $issued = $o2.result.user_key } } catch { }
+                }
+            }
+        }
+        catch { $issued = $null }
+        if ($issued -and $issued -match '^[A-Za-z0-9._-]+$') {
+            $svcKey = $issued
+            $envText = Get-Content -LiteralPath $EnvFile -Raw
+            $line = "OPENVIKING_SERVICE_KEY=$issued"
+            if ($envText -match '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=') {
+                $envText = [regex]::Replace($envText, '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=.*$', $line.Replace('$', '$$$$'))
+            } else {
+                $envText = $envText.TrimEnd() + "`r`n" + $line + "`r`n"
+            }
+            [System.IO.File]::WriteAllText($EnvFile, $envText, (New-Object System.Text.UTF8Encoding($false)))
+            $mintedServiceKey = $true
+            Write-Host "  [OK] Issued the OpenViking service key and wrote it to .env (0.5.x refuses the root key on skill APIs)" -ForegroundColor Green
+        }
+    }
+}
 if (-not $svcKey) {
     Write-Host "CANNOT CHECK: OPENVIKING_SERVICE_KEY / OPENVIKING_USER_API_KEY not in $EnvFile" -ForegroundColor Yellow
     exit 2

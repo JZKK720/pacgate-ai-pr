@@ -62,7 +62,7 @@ Unified IMA OpenAPI skill. Currently supports: **notes**, **knowledge-base**.
 
 ### ⚠️ 跨模块任务 — 必须读取两个子模块
 
-某些意图跨越 notes 和 knowledge-base 两个模块。**不要只读取一个子模块就开始执行**，必须先读取两个模块的 SKILL.md 再按顺序操作。
+某些意图跨越 notes 和 knowledge-base 两个模块。**不要只读取一个子模块就开始执行**，必须先读取两个模块的 GUIDE.md（`notes/GUIDE.md` 与 `knowledge-base/GUIDE.md`）再按顺序操作。
 
 | 用户说的                             | 实际流程                                      | 读取顺序                                               |
 | ------------------------------------ | --------------------------------------------- | ------------------------------------------------------ |

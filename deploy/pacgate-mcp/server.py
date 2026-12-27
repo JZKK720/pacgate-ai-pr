@@ -84,6 +84,7 @@ import json
 import logging
 import os
 import threading
+import urllib.parse
 from typing import Any, Sequence
 
 import httpx
@@ -1404,7 +1405,9 @@ def pacgate_read_skill(name: str) -> str:
     text, and the relative paths of its supporting files.
     """
     client = get_client()
-    resp = client.get(f"/api/skills/{name}")
+    # quote(safe='') so a name like "../auth/me" or "x?y=1" cannot be
+    # normalized into a different GET endpoint (httpx collapses dot segments).
+    resp = client.get(f"/api/skills/{urllib.parse.quote(name, safe='')}")
     _handle_error(resp)
     results = resp.json()
     return json.dumps(results, ensure_ascii=False, indent=2)

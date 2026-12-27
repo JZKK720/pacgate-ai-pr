@@ -1391,6 +1391,10 @@ $gates += 'scripts/test-skill-evolution.ps1'
 # pins EVERY file sha256 so a Windows CRLF checkout, a partial copy or a stray
 # edit cannot ship bytes that differ from the reviewed release.
 $gates += 'scripts/test-bundled-legal-skills.ps1'
+# The live SkillScan over the same seeds with the reviewed waiver list
+# (deer-flow-skills/skillscan-waivers.json). Exit 2 when deer-flow is not
+# running (the scanner lives in the image).
+$gates += 'scripts/test-bundled-skill-scan.ps1'
 
 # LAYA DECISION ENGINE, registered 2026-11-29.
 #

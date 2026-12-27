@@ -401,7 +401,10 @@ names = [t.get("name") for t in payload["result"]["tools"]]
 print(json.dumps([n for n in names if n in ("pacgate_list_skills","pacgate_read_skill")]))
 '@
     $mcpOut = $mcpProbe | docker exec -i deer-flow python - 2>&1 | Select-Object -Last 1
-    $advertised = @($mcpOut | ConvertFrom-Json)
+    # PS 5.1 does not unroll a JSON array through the pipeline: ConvertFrom-Json
+    # returns one Object[] element. ForEach-Object { $_ } unrolls it (the same
+    # trap test-mcp-tool-surface.ps1 documents).
+    $advertised = @($mcpOut | ConvertFrom-Json | ForEach-Object { $_ })
     if ($advertised.Count -eq 2) {
         Ok "pacgate-mcp advertises pacgate_list_skills + pacgate_read_skill"
     }

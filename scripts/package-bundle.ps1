@@ -180,6 +180,10 @@ $RepoFileAssets = @(
         Source = 'scripts/set-ima-credentials.ps1'
         Destination = 'scripts/set-ima-credentials.ps1'
     }
+    @{
+        Source = 'scripts/test-bundled-legal-skills.ps1'
+        Destination = 'scripts/test-bundled-legal-skills.ps1'
+    }
 )
 
 # A commit SHA (or release tag) only identifies the package when every copied
@@ -446,6 +450,43 @@ if ($bytes -gt 500MB) {
     Write-Host ('REFUSING TO PACKAGE: staging is {0:N1} MB - that is data, not config.' -f ($bytes / 1MB)) -ForegroundColor Red
     Cleanup
     exit 1
+}
+
+# ── Static skill scan of the bundled seeds (plan 043; decision record
+#    docs/superpowers/plans/2026-10-31-third-party-skill-adoption.md) ────────
+# The seeds are mounted read-only and never pass through the upload-time
+# SkillScan, so the scanner has no hook on the load path. This is the
+# install-time gate the decision record requires before third-party skills
+# ship: every live finding must be on the reviewed waiver list
+# (deer-flow-skills/skillscan-waivers.json), and a non-waived CRITICAL refuses
+# to pack. Exit 2 = cannot check (deer-flow not running) is reported, not fatal,
+# so an offline packaging run still works - the gate itself is also registered
+# in run-all-checks.
+$scanGate = Join-Path $repoRoot 'scripts/test-bundled-skill-scan.ps1'
+if (Test-Path -LiteralPath $scanGate) {
+    $scanLog = Join-Path ([System.IO.Path]::GetTempPath()) ("bundle-skillscan-{0}.log" -f [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        & $scanGate *> $scanLog
+        $scanCode = $LASTEXITCODE
+        $scanText = if (Test-Path -LiteralPath $scanLog) { Get-Content -LiteralPath $scanLog -Raw } else { '' }
+        $unwaivedCritical = ($scanText -match 'UNWAIVED finding: .*\[CRITICAL\]')
+        if ($unwaivedCritical) {
+            Write-Host 'REFUSING TO PACKAGE: a bundled seed carries an UNWAIVED CRITICAL skill-scan finding:' -ForegroundColor Red
+            $scanText -split "`r?`n" | Where-Object { $_ -match 'UNWAIVED finding' } | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            Cleanup
+            exit 1
+        }
+        if ($scanCode -eq 0) {
+            Write-Host '  seed skill scan: every finding on the reviewed waiver list' -ForegroundColor Green
+        }
+        elseif ($scanCode -eq 2) {
+            Write-Host '  seed skill scan: CANNOT CHECK (deer-flow not running) - the live scanner ships inside the image; run scripts/test-bundled-skill-scan.ps1 on a running stack' -ForegroundColor Yellow
+        }
+        else {
+            Write-Host '  seed skill scan: non-CRITICAL findings differ from the waiver list - see scripts/test-bundled-skill-scan.ps1' -ForegroundColor Yellow
+        }
+    }
+    finally { Remove-Item -LiteralPath $scanLog -Force -ErrorAction SilentlyContinue }
 }
 
 $fileCount = (Get-ChildItem $staging -Recurse -File -Force).Count

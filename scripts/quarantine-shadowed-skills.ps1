@@ -28,8 +28,17 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Repo checkout (deploy/client-bundle/) or extracted client bundle (scripts/
+# beside install.ps1). Same probe as test-aipc-capacity-fit.ps1.
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $DataDir) { $DataDir = Join-Path $repoRoot 'deploy/client-bundle/data/deer-flow' }
+$bundleRoot = Join-Path $repoRoot 'deploy/client-bundle'
+if (-not (Test-Path -LiteralPath (Join-Path $bundleRoot 'deer-flow-config.yaml'))) {
+    if (Test-Path -LiteralPath (Join-Path $repoRoot 'deer-flow-config.yaml')) { $bundleRoot = $repoRoot }
+}
+if (-not $DataDir) { $DataDir = Join-Path $bundleRoot 'data/deer-flow' }
+# $rel below is a substring of the RESOLVED path; a relative -DataDir would
+# otherwise slice inside the full path and move the skill to a mangled name.
+$DataDir = [System.IO.Path]::GetFullPath($DataDir)
 
 Write-Host '=== quarantine shadowed custom skill copies ==='
 if (-not (Test-Path -LiteralPath $DataDir)) {

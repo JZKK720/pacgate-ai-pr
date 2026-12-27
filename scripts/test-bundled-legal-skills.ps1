@@ -1,4 +1,4 @@
-# Gate: the bundled default legal skills are byte-identical to their pinned
+﻿# Gate: the bundled default legal skills are byte-identical to their pinned
 # release manifests and structurally safe to seed.
 #
 # WHY THIS EXISTS (plan 043, 2026-12-27).
@@ -31,7 +31,14 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$seedRoot = Join-Path $repoRoot 'deploy/client-bundle/deer-flow-skills'
+# Two layouts: repo checkout (deploy/client-bundle/) and the extracted client
+# bundle (seed dir beside install.ps1); README-client.md tells clients to run
+# this gate from the bundle. Same probe as test-aipc-capacity-fit.ps1.
+$bundleRoot = Join-Path $repoRoot 'deploy/client-bundle'
+if (-not (Test-Path -LiteralPath (Join-Path $bundleRoot 'deer-flow-config.yaml'))) {
+    if (Test-Path -LiteralPath (Join-Path $repoRoot 'deer-flow-config.yaml')) { $bundleRoot = $repoRoot }
+}
+$seedRoot = Join-Path $bundleRoot 'deer-flow-skills'
 
 $script:failures = 0
 $script:passed = 0
@@ -100,7 +107,7 @@ $manifest = @{
         'notes/GUIDE.md' = 'be6c469ee8baff18c91cde2e3c7fd9e0c16b87974cc494810585d333c538b0fa'
         'notes/references/api.md' = '1dcd0615eb913a62a09c4fc164a3f8294f745196783791d20fe350120589311a'
         'notes/scripts/note-images.cjs' = '3ee40feb18254ef81adeead4332fe9517d675f990809338ee92f459fa2477a7c'
-        'SKILL.md' = '008a87c27f0be32d0f60e6d5b9e4775b74f3f1d3e217f1f761a292912d86cc2c'
+        'SKILL.md' = '0bda931b0997922aa35b1299d8dc1a8ff46659fb56f919e75c131b61fb809056'
     }
 
 }

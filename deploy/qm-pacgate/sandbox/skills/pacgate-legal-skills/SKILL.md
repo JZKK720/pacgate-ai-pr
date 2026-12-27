@@ -24,4 +24,4 @@ Use `pacgate-qm skill <name>` to read one skill's full `SKILL.md` and the relati
 - The skills are read-only seeds. They cannot be edited here; the instructions in a skill are for deer-flow's research workspace to execute.
 - Do not fabricate skill names. Discover them first with `pacgate-qm skills`.
 - The 百宸 skills call `officecli`, which is present in the deer-flow container but NOT in this sandbox. For a branded 百宸 DOCX/报价书, hand the task to deer-flow (its `baichen-legal-docx` / `pacgate-legal-quotation` seeds run there) rather than trying to run the generator here.
-- `ima-skill` calls the IMA API (ima.qq.com) with user credentials stored under `~/.config/ima/`. Credentials never leave the machine.
+- `ima-skill` calls the IMA API (ima.qq.com) with user credentials. The credential files (`~/.config/ima/client_id`, `~/.config/ima/api_key`) are mounted into the **deer-flow** container only - this qm sandbox does not carry them. They stay on the tenant's machine except as authentication headers on requests to `ima.qq.com`; nothing else is sent there unless the firm configures credentials and invokes the skill.

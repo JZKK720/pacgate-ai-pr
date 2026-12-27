@@ -57,3 +57,11 @@ deploy/frontend-patches/** text eol=lf
 deploy/client-bundle/deer-flow-skills/** text eol=lf
 # Same LF pin for the qm sandbox skills that mirror the bundled defaults.
 deploy/qm-pacgate/sandbox/skills/** text eol=lf
+
+# Binary seeds MUST be re-declared AFTER the `text eol=lf` rule above: git
+# attributes are last-match-wins, and `text` overrides `binary`. Without this
+# the docx/png seeds were committed with CR bytes stripped (logo 7232 B instead
+# of 7233 B, both DOCX corrupt) even though sha256-gated locally. Verified: a
+# fresh clone failed test-bundled-legal-skills.ps1 with 3 changed files.
+deploy/client-bundle/deer-flow-skills/**/*.docx binary
+deploy/client-bundle/deer-flow-skills/**/*.png binary
