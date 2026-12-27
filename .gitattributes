@@ -48,3 +48,10 @@ deploy/client-bundle/memory-prompts/** text eol=lf
 # checkout with CRLF would ship CRLF sources into the image and break byte parity
 # with the clone. Same rule as the deer-flow patches above.
 deploy/frontend-patches/** text eol=lf
+
+# Default legal skills (plan 043): vendored seeds must be byte-stable across
+# Windows/macOS/Linux checkouts. Text files get LF; docs and JSON are text.
+# Binary assets (docx/png) are already covered by the rules above.
+# A fresh clone must hash-match the pinned manifests in
+# scripts/test-bundled-legal-skills.ps1 - CRLF checkout would break that.
+deploy/client-bundle/deer-flow-skills/** text eol=lf

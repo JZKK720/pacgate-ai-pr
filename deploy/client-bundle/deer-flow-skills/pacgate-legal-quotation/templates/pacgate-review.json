@@ -1,0 +1,17 @@
+{
+  "build": "67bc7208e50533c3",
+  "checks": {
+    "事项权限": "",
+    "交付检查": "",
+    "反证限制": "",
+    "律师复核状态": "",
+    "证据版本": ""
+  },
+  "dispute": null,
+  "gaps": [],
+  "mode": "",
+  "phase": "",
+  "project": "",
+  "reason": "",
+  "transaction": null
+}

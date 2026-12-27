@@ -1,0 +1,4 @@
+interface:
+  display_name: "百宸法律服务报价书"
+  short_description: "制作、校对和修订百宸律师事务所各类专项法律服务报价书"
+  default_prompt: "请根据客户材料制作或修订百宸法律服务报价书，并完成主体、项目、服务范围、报价、付款、责任边界、Logo和版式校验。"

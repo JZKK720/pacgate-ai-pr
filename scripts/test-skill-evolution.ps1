@@ -425,6 +425,41 @@ print("MISSING=" + "|".join(r for r in required if r not in names))
     }
 }
 
+# ---------------------------------------------------------------------------
+# E7. Frontmatter keys stay inside DeerFlow's ALLOWED_FRONTMATTER_PROPERTIES.
+#
+# The load-time parser ignores unknown keys, so a skill carrying `homepage:` (the
+# upstream IMA 1.1.10 SKILL.md did) loads fine from the read-only seed but is
+# REJECTED by the install-time validator (`validate_skill_frontmatter_text` ->
+# "Unexpected key(s) in SKILL.md frontmatter: homepage") and by skill_manage.
+# A bundled seed with a surplus key ships a skill the UI cannot copy or edit.
+# The list mirrors deerflow/skills/frontmatter.py at v2.2.0.
+# ---------------------------------------------------------------------------
+Write-Host ''
+Write-Host 'E7  seed frontmatter keys are within the allowed property set' -ForegroundColor Cyan
+$allowedKeys = @('name', 'description', 'license', 'allowed-tools', 'argument-hint',
+    'required-secrets', 'secrets-autonomous', 'metadata', 'compatibility', 'version', 'author')
+if (Test-Path -LiteralPath $seedDir) {
+    $surplus = 0
+    foreach ($s in @(Get-ChildItem -LiteralPath $seedDir -Directory)) {
+        $md = Join-Path $s.FullName 'SKILL.md'
+        if (-not (Test-Path -LiteralPath $md)) { continue }
+        $text = [System.IO.File]::ReadAllText($md)
+        $fmMatch = [regex]::Match($text, '(?s)^\s*---\s*\r?\n(?<fm>.+?)\r?\n---')
+        if (-not $fmMatch.Success) { continue }
+        $fm = $fmMatch.Groups['fm'].Value
+        $keys = @([regex]::Matches($fm, '(?m)^([A-Za-z0-9_-]+):') | ForEach-Object { $_.Groups[1].Value })
+        $bad = @($keys | Where-Object { $_ -notin $allowedKeys })
+        if ($bad.Count -gt 0) {
+            Write-Fail "seed '$($s.Name)' declares frontmatter key(s) outside ALLOWED_FRONTMATTER_PROPERTIES: $($bad -join ', ') - install-time validation rejects the skill"
+            $surplus++
+        }
+    }
+    if ($surplus -eq 0) {
+        Write-Pass "all seeded skills keep frontmatter inside the allowed property set ($($allowedKeys.Count) keys allowed)"
+    }
+}
+
 Write-Host ''
 if ($script:failures -gt 0) {
     Write-Host ("RESULT: {0} passed, {1} failed - skill evolution is NOT correctly configured." -f $script:passed, $script:failures) -ForegroundColor Red

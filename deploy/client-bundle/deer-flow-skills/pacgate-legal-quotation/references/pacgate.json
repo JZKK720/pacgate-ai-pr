@@ -1,0 +1,20 @@
+{
+  "base": "1.1.0",
+  "build": "67bc7208e50533c3",
+  "core": "必读",
+  "dr": "按需",
+  "focus": "报价须逐项核对商务授权、税费和分期金额，未决项阻断正式稿。不得推定核准或发出报价。实际 DOCX 与同版 HTML 一并交律师复核。",
+  "name": "pacgate-legal-quotation",
+  "ndr": "按需",
+  "release": "1.0.0",
+  "rules": {
+    "core.md": "58d92f90485b6bbe706372ac1277b29038c28133d6da2819f3d55b6efdb8e649",
+    "dr.md": "5ad59c0cd726b511af1948e3d23f7a79891c2a701ad85a393c129646c0872b16",
+    "ndr.md": "723634b43acb2e1ca3631b60317db46a8e6ef9cc00c63611e2388d807f5030d5",
+    "tasks-dr.md": "ef23b9746771be1da4ec9b037ccd10e909a6b6f9d264f48bd443c9f5ebcd9161",
+    "tasks-ndr.md": "2b8de61749cc414e88d0ae29a80aac2f60b5f856feeedcab0a8a500442203d73",
+    "topics-dr.md": "fd52a2a1b354a2693a5d4c8420d931c2ec98425febbe95c58c8eac3ee81ac86b",
+    "topics-ndr.md": "1b4363c555ac83f835613c4c453a36a1389661ac1948489fa045fbcde006125e"
+  },
+  "source_sha256": "24afa63b84d1dea1b0e5607a90dc64a44062d3fe9cc9e6fafe8a7bc8761bac35"
+}

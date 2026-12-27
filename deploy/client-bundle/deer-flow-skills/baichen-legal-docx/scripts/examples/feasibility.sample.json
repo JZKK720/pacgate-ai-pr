@@ -1,0 +1,62 @@
+{
+  "title": "法律可行性分析报告",
+  "subtitle": "关于示例项目的可行性",
+  "subtitle_en": "Sample Feasibility Report",
+  "date": "示例日期",
+  "info_rows": [
+    ["委托方", "虚构示例机构"],
+    ["事项", "示例项目法律可行性分析"],
+    ["报告性质", "内部决策参考"],
+    ["资料基础", "虚构示例材料"]
+  ],
+  "important_notes": [
+    "本报告基于虚构示例材料出具，仅用于展示文档格式，不含任何真实项目信息。"
+  ],
+  "chapters": [
+    {
+      "heading": "一、项目概况与审查范围",
+      "blocks": [
+        {"type": "section", "text": "1.1 交易背景"},
+        {"type": "body", "text": "本示例用于展示章节式报告的排版结构，正文段落自动采用首行缩进两字符。"},
+        {"type": "section", "text": "1.2 审查范围"},
+        {"type": "subsection", "text": "（一）已获取的资料"},
+        {"type": "bullet", "text": "示例材料清单。"},
+        {"type": "subsection", "text": "（二）未能获取的资料"},
+        {"type": "bullet", "text": "示例待补材料。"}
+      ]
+    },
+    {
+      "heading": "二、法律框架与适用规则",
+      "blocks": [
+        {"type": "section", "text": "2.1 适用规范"},
+        {"type": "body", "text": "示例段落，用于演示三列表格与表头重复。"},
+        {"type": "table", "headers": ["规范依据", "核心要求", "对本次安排的约束"], "rows": [
+          ["示例规范一", "示例要求一", "示例约束一"],
+          ["示例规范二", "示例要求二", "示例约束二"]
+        ], "widths": [2600, 2600, 4000], "profile": "detail"}
+      ]
+    },
+    {
+      "heading": "三、可行性逐项分析",
+      "blocks": [
+        {"type": "section", "text": "3.1 第一项分析"},
+        {"type": "body", "text": "示例分析段落，用于演示结论框。"},
+        {"type": "callout", "text": "【结论】示例结论，可加粗突出。"},
+        {"type": "section", "text": "3.2 第二项分析"},
+        {"type": "callout", "text": "【结论】示例结论二。"}
+      ]
+    },
+    {
+      "heading": "四、结论与建议路径",
+      "blocks": [
+        {"type": "section", "text": "4.1 总体结论"},
+        {"type": "callout", "text": "【总体结论】示例总体结论。"},
+        {"type": "section", "text": "4.2 建议路径"},
+        {"type": "bullet", "text": "第一步：示例步骤一。"},
+        {"type": "bullet", "text": "第二步：示例步骤二。"}
+      ]
+    }
+  ],
+  "disclaimer": "虚构测试稿，不含法律结论，不构成法律意见。",
+  "signature": ["北京市百宸律师事务所", "示例日期"]
+}

@@ -291,8 +291,24 @@ else {
             $badSeed++
             continue
         }
-        if ($fm -notmatch '(?m)^description:\s*\S.{39,}') {
-            Write-Fail "deer-flow skill '$($s.Name)' description is missing or too thin to match against"
+        # Block scalars (`description: |` / `>`) are valid YAML and the loader
+        # resolves them to the joined text; test-skill-evolution.ps1 E4 already
+        # accepts them. Matching only the first physical line rejects a perfectly
+        # loadable skill (ima-skill ships a block scalar) - false failure.
+        $descLine = [regex]::Match($fm, '(?m)^description:[ \t]*(.*)$')
+        $descText = if ($descLine.Success) { $descLine.Groups[1].Value.Trim() } else { '' }
+        if ($descText -match '^[>|][+-]?$') {
+            $after = $fm.Substring($descLine.Index + $descLine.Length)
+            $blockLines = @()
+            foreach ($line in ($after -split '\r?\n')) {
+                if ($line -match '^\s+\S') { $blockLines += $line.Trim() }
+                elseif ($line.Trim() -eq '') { }
+                else { break }
+            }
+            $descText = ($blockLines -join ' ').Trim()
+        }
+        if ($descText.Length -lt 40) {
+            Write-Fail "deer-flow skill '$($s.Name)' description is missing or too thin to match against (resolved $($descText.Length) chars, need 40)"
             $badSeed++
             continue
         }
