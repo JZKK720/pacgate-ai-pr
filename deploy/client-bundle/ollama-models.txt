@@ -52,18 +52,21 @@ nemotron-3.5-bolt:e4b-q8_0
 nomic-embed-text:latest
 
 # --- deer-flow active models + qm harness model ---
-# Pacgate 2026-12-03: cloud roster rotated. The TWO FLASH entries
-# (deepseek-v4.1-flash:cloud, glm-5.3-flash:cloud) were RETIRED and replaced by
-# the three entries below. Cloud entries are picker OPTIONS only - the deer-flow
-# default is nemotron-3.5-bolt:e4b-q8_0 (local, 9.8 GB; also the OpenViking VLM)
-# and auto-escalation stays local. It was nemotron-3.5-lightning until
-# 2026-10-19, when that 25 GB entry was withdrawn because it cannot fit a
-# 16 GB AIPC card. Cloud tags have no weight layers on disk (size "-"); they
-# appear in `ollama list` but never in `ollama ps`; inference routes via
-# ollama.com and requires `ollama signin` on the AIPC before install.ps1 runs.
+# Pacgate 2026-12-27: cloud roster rotated. deepseek-v4.1-flash:1017-cloud was
+# RETIRED and replaced by deepseek-v4.1-flash:1214-cloud; glm-5.4:cloud was
+# ADDED as a second specialist. The four entries below are the roster: inkling
+# (master), minimax (utility), deepseek 1214 and glm-5.4. Cloud entries are
+# picker OPTIONS only - the deer-flow default is nemotron-3.5-bolt:e4b-q8_0
+# (local, 9.8 GB; also the OpenViking VLM) and auto-escalation stays local. It
+# was nemotron-3.5-lightning until 2026-10-19, when that 25 GB entry was
+# withdrawn because it cannot fit a 16 GB AIPC card. Cloud tags have no weight
+# layers on disk (size "-"); they appear in `ollama list` but never in
+# `ollama ps`; inference routes via ollama.com and requires `ollama signin` on
+# the AIPC before install.ps1 runs.
 inkling-2-small:cloud
 minimax-m3.1-flash:cloud
-deepseek-v4.1-flash:1017-cloud
+deepseek-v4.1-flash:1214-cloud
+glm-5.4:cloud
 # qm MODEL_NAME stays unset (checked-in docker target default).
 
 # --- Alternative local models (do NOT enable for Main tier) ---

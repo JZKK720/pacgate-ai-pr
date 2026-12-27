@@ -324,7 +324,8 @@ Aipc32 配置把 Qwen4 设为本地主模型、Inkling Mini 设为本地副模�
 |---|---|
 | 云端主模型 | `inkling-2-small:cloud` |
 | 云端辅助模型 | `minimax-m3.1-flash:cloud` |
-| 云端专家回退模型 | `deepseek-v4.1-flash:1017-cloud` |
+| 云端专家回退模型 | `deepseek-v4.1-flash:1214-cloud` |
+| 云端专家模型（第二） | `glm-5.4:cloud` |
 | AIPC 本地主模型 | `qwen4:35b-a3b` |
 | AIPC 本地副模型 | `inkling-2-mini:26b-a5b` |
 | 紧凑/快速回退与 pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |

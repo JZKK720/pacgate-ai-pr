@@ -145,13 +145,16 @@ $KnownSizesGB = @{
     'nemotron-3.5-bolt:e4b-q8_0'      = 9.8
     'nemotron-3.5-bolt:e4b-bf16'      = 16.8
     # Cloud: no local weights.
-    'deepseek-v4.1-flash:1017-cloud' = 0
+    'deepseek-v4.1-flash:1214-cloud' = 0
     'inkling-2-small:cloud'           = 0
     'minimax-m3.1-flash:cloud'        = 0
+    'glm-5.4:cloud'                   = 0
     'qwen4:35b-a3b'                   = 36.0
     'inkling-2-mini:26b-a5b'          = 19.0
     'deepseek-v4-pro:0813-cloud'      = 0
     'glm-5.3:cloud'                   = 0
+    # Retired 2026-12-27 (kept so an older machine's roster still resolves).
+    'deepseek-v4.1-flash:1017-cloud' = 0
 }
 
 $script:failures = 0

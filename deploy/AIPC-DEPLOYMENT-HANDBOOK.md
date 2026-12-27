@@ -349,7 +349,8 @@ Models already present in `ollama list` are not downloaded again.
 |---|---|
 | Cloud master | `inkling-2-small:cloud` |
 | Cloud utility | `minimax-m3.1-flash:cloud` |
-| Cloud specialist | `deepseek-v4.1-flash:1017-cloud` |
+| Cloud specialist | `deepseek-v4.1-flash:1214-cloud` |
+| Cloud specialist (second) | `glm-5.4:cloud` |
 | Local master | `qwen4:35b-a3b` |
 | Local sub | `inkling-2-mini:26b-a5b` |
 | Compact / quick fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |

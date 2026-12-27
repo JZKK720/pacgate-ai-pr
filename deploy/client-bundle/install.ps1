@@ -1626,14 +1626,29 @@ if (Test-Path $envPath) {
         Write-Host "     Preserved custom model-role overrides for $EffectiveModelProfile" -ForegroundColor DarkGray
     }
 
-    if ($Update -and (Update-KnownLegacyModelPin `
-        -Path $envPath `
-        -Name 'PACGATE_MODEL_MAIN' `
-        -LegacyValues @('deepseek-v4.1-flash:cloud', 'deepseek-v4.1-flash:1017-cloud') `
-        -TargetValue 'inkling-2-small:cloud')) {
-        $envVars['PACGATE_MODEL_MAIN'] = 'inkling-2-small:cloud'
-        $env:PACGATE_MODEL_MAIN = 'inkling-2-small:cloud'
-        Write-Host '[OK] Migrated legacy PACGATE_MODEL_MAIN to inkling-2-small:cloud' -ForegroundColor Green
+    if ($Update) {
+        # 2026-12-27: the 1017 build is superseded by the 1214 build of the SAME
+        # model - migrate a machine that pinned it to the replacement rather than
+        # changing which model family it runs. The 2026-12-03 ':cloud' tag is
+        # retired for good and still migrates to the Inkling master.
+        if (Update-KnownLegacyModelPin `
+            -Path $envPath `
+            -Name 'PACGATE_MODEL_MAIN' `
+            -LegacyValues @('deepseek-v4.1-flash:1017-cloud') `
+            -TargetValue 'deepseek-v4.1-flash:1214-cloud') {
+            $envVars['PACGATE_MODEL_MAIN'] = 'deepseek-v4.1-flash:1214-cloud'
+            $env:PACGATE_MODEL_MAIN = 'deepseek-v4.1-flash:1214-cloud'
+            Write-Host '[OK] Migrated legacy PACGATE_MODEL_MAIN to deepseek-v4.1-flash:1214-cloud' -ForegroundColor Green
+        }
+        elseif (Update-KnownLegacyModelPin `
+            -Path $envPath `
+            -Name 'PACGATE_MODEL_MAIN' `
+            -LegacyValues @('deepseek-v4.1-flash:cloud') `
+            -TargetValue 'inkling-2-small:cloud') {
+            $envVars['PACGATE_MODEL_MAIN'] = 'inkling-2-small:cloud'
+            $env:PACGATE_MODEL_MAIN = 'inkling-2-small:cloud'
+            Write-Host '[OK] Migrated legacy PACGATE_MODEL_MAIN to inkling-2-small:cloud' -ForegroundColor Green
+        }
     }
 }
 
@@ -2848,7 +2863,10 @@ Write-Host "[OK] Stack running" -ForegroundColor Green
 # mask the new read-only seeds forever after an update. MOVES (never deletes)
 # each shadow copy into data/deer-flow/_quarantine_skills_<stamp>/.
 $Quarantine = if (Test-Path '.\scripts\quarantine-shadowed-skills.ps1') { '.\scripts\quarantine-shadowed-skills.ps1' }
-              else { Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\quarantine-shadowed-skills.ps1' }
+              else {
+                  $qRepo = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
+                  if ($qRepo) { Join-Path $qRepo 'scripts\quarantine-shadowed-skills.ps1' } else { $null }
+              }
 if (Test-Path -LiteralPath $Quarantine) {
     try {
         & $Quarantine -DataDir (Join-Path (Get-Location) 'data\deer-flow') | Out-Host
@@ -2862,7 +2880,10 @@ if (Test-Path -LiteralPath $Quarantine) {
 # ov-search lane (qm + deer-flow memory) can recall them. Best-effort: a
 # down OpenViking must not fail an otherwise healthy install.
 $OvSeed = '.\scripts\seed-openviking-skills.ps1'
-if (-not (Test-Path -LiteralPath $OvSeed)) { $OvSeed = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\seed-openviking-skills.ps1' }
+if (-not (Test-Path -LiteralPath $OvSeed)) {
+    $ovRepo = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
+    $OvSeed = if ($ovRepo) { Join-Path $ovRepo 'scripts\seed-openviking-skills.ps1' } else { $null }
+}
 if (Test-Path -LiteralPath $OvSeed) {
     try {
         & $OvSeed -EnvFile (Join-Path (Get-Location) '.env') -SkillsDir (Join-Path (Get-Location) 'deer-flow-skills') | Out-Host
@@ -3356,8 +3377,8 @@ if ($Update) {
         #
         # Runs AFTER the re-stage above, so it reads the version just written
         # rather than the one that was there before.
-        $keeper = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/ensure-qm-sandbox.ps1'
-        if (Test-Path -LiteralPath $keeper) {
+        $keeper = if ($repoRoot) { Join-Path $repoRoot 'scripts/ensure-qm-sandbox.ps1' } else { $null }
+        if ($keeper -and (Test-Path -LiteralPath $keeper)) {
             Write-Host '  Ensuring the qm sandbox image matches this release...' -ForegroundColor DarkGray
             & $keeper -StagedDir $qmRuntime
             if ($LASTEXITCODE -ne 0) {
@@ -3373,12 +3394,20 @@ if ($Update) {
         if (Test-Path (Join-Path $qmRuntime '.env')) {
             $qmEnvPath = Join-Path $qmRuntime '.env'
             $qmModelPinsChanged = @()
+            # 2026-12-27: 1017 is superseded by the 1214 build of the same model -
+            # keep the model family a machine pinned, only move it to the replacement.
             if (Update-KnownLegacyModelPin `
+                -Path $qmEnvPath `
+                -Name 'PI_MODEL' `
+                -LegacyValues @('deepseek-v4.1-flash:1017-cloud') `
+                -TargetValue 'deepseek-v4.1-flash:1214-cloud') {
+                $qmModelPinsChanged += 'PI_MODEL -> deepseek-v4.1-flash:1214-cloud'
+            }
+            elseif (Update-KnownLegacyModelPin `
                 -Path $qmEnvPath `
                 -Name 'PI_MODEL' `
                 -LegacyValues @(
                     'deepseek-v4.1-flash:cloud',
-                    'deepseek-v4.1-flash:1017-cloud',
                     'glm-5.3-flash:cloud',
                     'minimax-m3.1-flash:cloud'
                 ) `
@@ -3763,7 +3792,7 @@ if (-not $Update) {
 # changing PI_MODEL in .env does not migrate that runtime state, so a legacy AIPC
 # can keep MiniMax as its sole effective picker choice after every -Update even
 # though the tracked defaults now name Inkling as the master and register all
-# three cloud models. The same mismatch also affects a first install if setup-qm
+# four cloud models. The same mismatch also affects a first install if setup-qm
 # starts core without performing this live reconciliation.
 #
 # This is idempotent and does not restart qm. The registration script only updates
@@ -3781,7 +3810,7 @@ if ($qmCoreRunning -and (Test-Path -LiteralPath $qmProviderScript)) {
         -Model 'inkling-2-small:cloud'
     $qmProviderExit = $LASTEXITCODE
     if ($qmProviderExit -eq 0) {
-        Write-Host '[OK] qm Ollama provider reconciled: Inkling master plus all three cloud models' -ForegroundColor Green
+        Write-Host '[OK] qm Ollama provider reconciled: Inkling master plus all four cloud models' -ForegroundColor Green
     }
     elseif ($qmProviderExit -eq 2) {
         Write-Host '[WARN] qm provider reconciliation could not be checked; live picker state may still be stale.' -ForegroundColor Yellow
