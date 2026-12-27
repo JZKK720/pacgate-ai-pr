@@ -32,7 +32,7 @@
 - **AIPC 2026-12 模型配置，支持原位升级。** 已部署、具备 32 GB 内存与
   16 GB 独显的客户端只需执行一次
   `.\install.ps1 -Update -ModelProfile Aipc32`；后续升级会保留所选配置。Aipc32 使用
-  Inkling Small 作为云端主模型、MiniMax 作为云端辅助、DeepSeek 作为专家回退、
+  Inkling Small 作为云端主模型、MiniMax 作为云端辅助、DeepSeek 1214 与 GLM 5.4 作为云端专家模型、
   Qwen4 作为本地主模型、Inkling Mini 作为本地副模型、Nemotron E4B 作为紧凑回退。
   OpenViking 与 DeerFlow 共用 Qwen4 做抽取，并继续使用 Nomic 生成 768 维嵌入；
   分块仍是算法处理，不需要再增加生成模型。
@@ -91,13 +91,14 @@
 - 知识图谱：935 节点、2220 条边、49 个社区
 - 面向员工的用户手册（中英双语）位于 `docs/PACGATE-LAW-STAFF-HANDBOOK*.md`，附 PDF 导出
 
-### 模型策略（2026 年 12 月 6 日更新）
+### 模型策略（2026 年 12 月 27 日更新）
 
 | 角色 | 模型 |
 |---|---|
 | 云端主模型 | `inkling-2-small:cloud` |
 | 云端辅助模型 | `minimax-m3.1-flash:cloud` |
-| 云端专家回退模型 | `deepseek-v4.1-flash:1017-cloud` |
+| 云端专家回退模型 | `deepseek-v4.1-flash:1214-cloud` |
+| 云端专家模型（第二） | `glm-5.4:cloud` |
 | AIPC 本地主模型 | `qwen4:35b-a3b` |
 | AIPC 本地副模型 | `inkling-2-mini:26b-a5b` |
 | 小型/快速回退与 pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |

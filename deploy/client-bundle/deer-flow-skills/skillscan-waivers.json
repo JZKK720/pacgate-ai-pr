@@ -1,0 +1,69 @@
+{
+  "why": "Plan 043 / decision record docs/superpowers/plans/2026-10-31-third-party-skill-adoption.md: bundle seeds are mounted read-only and never pass through the upload-time SkillScan. This manifest is the reviewed waiver list for the three client-requested default legal skills. scripts/test-bundled-skill-scan.ps1 runs the live scanner (deer-flow container, scan_skill_dir) over the seeds and fails on ANY finding not listed here, and package-bundle.ps1 refuses to pack on a non-waived CRITICAL. Adding or changing a seed file requires re-review of its scan findings and a manifest update.",
+  "reviewed": "2026-12-27",
+  "waivers": [
+    {
+      "skill": "deliverable-docx",
+      "rule_id": "secret-env-assignment",
+      "severity": "HIGH",
+      "file": "references/officecli-help.txt",
+      "reason": "Pre-existing seed: a line of officecli --help documentation (chart data-label position tokens) that happens to match the secret-assignment pattern. No credential. HIGH and non-blocking; recorded so the gate stays honest about every live finding."
+    },
+    {
+      "skill": "baichen-legal-docx",
+      "rule_id": "python-shell-exec",
+      "severity": "CRITICAL",
+      "file": "scripts/office_pair.py",
+      "reason": "The scanner fails closed on subprocess.run(..., **kwargs) because it cannot prove shell=False statically. office_pair.py calls officecli with a fixed argv list and no shell; it is the client's vendor code shipped byte-identical to the v1.1.0 release (plan 043 Q1 Option A). The supported client path is the read-only seed, never UI upload."
+    },
+    {
+      "skill": "baichen-legal-docx",
+      "rule_id": "package-nested-archive",
+      "severity": "HIGH",
+      "file": "assets/baichen-templates/header-footer-template.docx",
+      "reason": "The bundled brand header/footer DOCX template. A .docx is a zip; the rule is HIGH (non-blocking) and the template is the reviewed 百宸 v1.1.0 asset (sha256 d79e92fd...)."
+    },
+    {
+      "skill": "pacgate-legal-quotation",
+      "rule_id": "python-shell-exec",
+      "severity": "CRITICAL",
+      "file": "scripts/office_pair.py",
+      "reason": "Same vendor office_pair.py as baichen-legal-docx (identical sha256 99306704...); fixed argv list, no shell. Byte-identical to the v1.1.0 release."
+    },
+    {
+      "skill": "pacgate-legal-quotation",
+      "rule_id": "package-nested-archive",
+      "severity": "HIGH",
+      "file": "assets/pacgate-letterhead-base.docx",
+      "reason": "The bundled 百宸 letterhead DOCX template. A .docx is a zip; HIGH only and it is the reviewed v1.1.0 asset (sha256 69647bb0...)."
+    },
+    {
+      "skill": "ima-skill",
+      "rule_id": "secret-env-assignment",
+      "severity": "HIGH",
+      "file": "SKILL.md",
+      "reason": "Documentation placeholder example (IMA_OPENAPI_* variable names), not a credential."
+    },
+    {
+      "skill": "ima-skill",
+      "rule_id": "secret-env-assignment",
+      "severity": "HIGH",
+      "file": "ima_api.cjs",
+      "reason": "The upstream client reads credential env var names; the shipped credential route is the file pair ~/.config/ima/{client_id,api_key} because DeerFlow's env scrubber strips *KEY* variables. No value is embedded."
+    },
+    {
+      "skill": "ima-skill",
+      "rule_id": "secret-env-assignment",
+      "severity": "HIGH",
+      "file": "knowledge-base/scripts/cos-upload.cjs",
+      "reason": "Upstream script reads env var names for COS upload; no credential value embedded."
+    },
+    {
+      "skill": "ima-skill",
+      "rule_id": "secret-env-assignment",
+      "severity": "HIGH",
+      "file": "notes/references/api.md",
+      "reason": "Upstream API reference shows a placeholder example header; no credential value embedded."
+    }
+  ]
+}

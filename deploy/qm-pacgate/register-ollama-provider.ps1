@@ -30,9 +30,9 @@
 #   2. /var/run/docker.sock must be mounted with group_add ["0"], or sandbox turns fail.
 #
 # USAGE
-#   .\register-ollama-provider.ps1                        # registers all three cloud tags; base model = inkling-2-small:cloud
-#   .\register-ollama-provider.ps1 -Model deepseek-v4.1-flash:1017-cloud
-#   .\register-ollama-provider.ps1 -Models inkling-2-small:cloud,minimax-m3.1-flash:cloud,deepseek-v4.1-flash:1017-cloud
+#   .\register-ollama-provider.ps1                        # registers all four cloud tags; base model = inkling-2-small:cloud
+#   .\register-ollama-provider.ps1 -Model deepseek-v4.1-flash:1214-cloud
+#   .\register-ollama-provider.ps1 -Models inkling-2-small:cloud,minimax-m3.1-flash:cloud,deepseek-v4.1-flash:1214-cloud,glm-5.4:cloud
 #   .\register-ollama-provider.ps1 -WhatIf
 
 #
@@ -43,7 +43,7 @@ param(
     # Bare Ollama model id (colons allowed, no `custom/` prefix). This is the model
     # the org base model is pointed at; it must be one of -Models.
     [string]$Model = 'inkling-2-small:cloud',
-    # Every model to register on the provider. Defaults to the three cloud tags.
+    # Every model to register on the provider. Defaults to the four cloud tags.
     [string[]]$Models = @(),
     [string]$Provider = 'ollama',
     [string]$OllamaBaseUrl = 'http://host.docker.internal:11434/v1',
@@ -62,7 +62,7 @@ $ErrorActionPreference = 'Stop'
 # `ollama` custom provider so each is selectable in /settings; `-Model` only
 # picks which one becomes the org base model.
 if ($Models.Count -eq 0) {
-    $Models = @('inkling-2-small:cloud', 'minimax-m3.1-flash:cloud', 'deepseek-v4.1-flash:1017-cloud')
+    $Models = @('inkling-2-small:cloud', 'minimax-m3.1-flash:cloud', 'deepseek-v4.1-flash:1214-cloud', 'glm-5.4:cloud')
 }
 # This script lives IN the deployment directory, so qm.config.jsonc and .env are beside it.
 $deployDir = $PSScriptRoot

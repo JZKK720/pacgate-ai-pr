@@ -1085,6 +1085,7 @@ async fn run_plane_fixture() -> RunPlaneFixture {
         jwt_secret,
         default_tenant: format!("run-plane-lifecycle-{tenant_id}"),
         workflows_dir: None,
+        skills_dir: None,
         ocr_service_url: None,
         ner_model_dir: None,
         allow_registration: false,

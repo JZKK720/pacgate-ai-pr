@@ -1383,6 +1383,19 @@ $gates += 'scripts/test-skills-and-templates.ps1'
 # E6 live: the running stack loads the seeds and the playbooks' tools are bound
 $gates += 'scripts/test-skill-evolution.ps1'
 
+# BUNDLED DEFAULT LEGAL SKILLS, registered 2026-12-27 (plan 043).
+#
+# The 百宸 dual-skill v1.1.0 archives and the repacked IMA 1.1.10 seed are now
+# vendored read-only under deploy/client-bundle/deer-flow-skills/. A client
+# previously installed a partial text-only copy (4-byte test logo). This gate
+# pins EVERY file sha256 so a Windows CRLF checkout, a partial copy or a stray
+# edit cannot ship bytes that differ from the reviewed release.
+$gates += 'scripts/test-bundled-legal-skills.ps1'
+# The live SkillScan over the same seeds with the reviewed waiver list
+# (deer-flow-skills/skillscan-waivers.json). Exit 2 when deer-flow is not
+# running (the scanner lives in the image).
+$gates += 'scripts/test-bundled-skill-scan.ps1'
+
 # LAYA DECISION ENGINE, registered 2026-11-29.
 #
 # This gate existed and worked - 43 assertions covering the baked weights, the

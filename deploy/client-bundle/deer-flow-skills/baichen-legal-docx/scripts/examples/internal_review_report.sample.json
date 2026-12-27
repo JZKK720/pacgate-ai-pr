@@ -1,0 +1,49 @@
+{
+  "matter_name": "示例客户授权协议",
+  "counterparty_or_owner": "示例客户 / 委托方",
+  "document_scope": "授权协议正文审查",
+  "review_context": "甲方个人视角内部审查备忘",
+  "review_date": "示例日期（正式使用时填写）",
+  "confidence_level": "中等，未见附件和历史背景材料",
+  "overall_recommendation": "补齐信息后复核；本文件为虚构格式示例",
+  "overall_risk_rating": "高",
+  "key_blockers": "范围、期限和费用",
+  "business_timeline": "待甲方内部确认后进入谈判",
+  "key_findings": [
+    {"finding": "授权范围未列明，未限定使用地域、渠道与可否转授权。", "risk": "高"},
+    {"finding": "授权期限未明确，无起算日与续展机制。", "risk": "中"},
+    {"finding": "授权费用及结算安排未明确。", "risk": "中"}
+  ],
+  "clause_or_control_review": [
+    {
+      "topic": "授权范围",
+      "risk": "YELLOW",
+      "current_position": "范围待确认",
+      "suggested_action": "以附件清单明确范围",
+      "notes": "本条仅为虚构格式示例"
+    }
+  ],
+  "privacy_notes": {
+    "pi_status": "不适用",
+    "spi_status": "不适用",
+    "china_issues": "本协议主要为版权授权，不以隐私合规为核心",
+    "outbound_transfer_view": "无",
+    "dpa_status": "不适用"
+  },
+  "escalation_analysis": {
+    "escalation_required": "待确认",
+    "escalation_owner": "经办律师",
+    "escalation_reason": "信息待补充",
+    "missing_facts": "附件及费用信息"
+  },
+  "recommended_next_steps": [
+    "确认服务范围及附件",
+    "确认费用与期限"
+  ],
+  "drafting_notes": {
+    "fallback_positions": "待确认",
+    "concessions": "待确认",
+    "hold_points": "范围和费用"
+  },
+  "internal_warning": "本文件仅供内部评估和与律师沟通使用，不得直接外发。"
+}

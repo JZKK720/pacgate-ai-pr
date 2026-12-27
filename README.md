@@ -143,13 +143,14 @@ heading rather than repeated as release-note bullets.
 - Knowledge graph: 935 nodes, 2220 edges, 49 communities
 - Staff-facing user handbooks (EN/ZH) at `docs/PACGATE-LAW-STAFF-HANDBOOK*.md` with PDF exports
 
-### Model policy (updated 2026-12-06)
+### Model policy (updated 2026-12-27)
 
 | Role | Model |
 |---|---|
 | Cloud master | `inkling-2-small:cloud` |
 | Cloud utility | `minimax-m3.1-flash:cloud` |
-| Cloud specialist fallback | `deepseek-v4.1-flash:1017-cloud` |
+| Cloud specialist fallback | `deepseek-v4.1-flash:1214-cloud` |
+| Cloud specialist (second) | `glm-5.4:cloud` |
 | AIPC local master | `qwen4:35b-a3b` |
 | AIPC local sub | `inkling-2-mini:26b-a5b` |
 | Compact / quick local fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |

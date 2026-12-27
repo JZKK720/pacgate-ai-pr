@@ -365,13 +365,14 @@ models:
     stream_chunk_timeout: 300
 
   # ── Cloud-routed models (via ollama.com / `ollama signin`) ────────────────
-  # Pacgate 2026-12-03: cloud roster rotated. RETIRED: deepseek-v4.1-flash:cloud
-  # and glm-5.3-flash:cloud (removed from this file, ollama-models.txt, the baked
-  # image config and the test profile). ADDED: inkling-2-small:cloud,
-  # minimax-m3.1-flash:cloud and deepseek-v4.1-flash:1017-cloud - all three are
-  # published on ollama.com and advertise tools + thinking + vision. The ollama.com
-  # WEEKLY usage limit applies to all of them account-wide; local stays the
-  # default, escalation stays local, and picking cloud is a deliberate act.
+  # Pacgate 2026-12-27: cloud roster rotated. deepseek-v4.1-flash:1017-cloud is
+  # RETIRED (replaced by deepseek-v4.1-flash:1214-cloud) and glm-5.4:cloud is
+  # ADDED as a second specialist. Roster: inkling-2-small:cloud,
+  # minimax-m3.1-flash:cloud, deepseek-v4.1-flash:1214-cloud and glm-5.4:cloud -
+  # all are published on ollama.com and advertise tools + thinking + vision
+  # (verified with `ollama show`). The ollama.com WEEKLY usage limit applies to all
+  # of them account-wide; local stays the default, escalation stays local, and
+  # picking cloud is a deliberate act.
   - name: inkling-2-small-cloud
     display_name: Inkling 2 Small (Cloud)
     description: Highest-capacity cloud option (594B, NVFP4, 1M context, vision + tools). Requires ollama signin; subject to ollama.com weekly limits.
@@ -406,11 +407,11 @@ models:
       reasoning_effort: none
     stream_chunk_timeout: 120
 
-  - name: deepseek-v4.1-flash-1017-cloud
-    display_name: DeepSeek V4.1 Flash 1017 (Cloud)
-    description: DeepSeek V4.1 Flash 1017 build (763B FP8, 1M context, vision + tools). Requires ollama signin; subject to ollama.com weekly limits.
+  - name: deepseek-v4.1-flash-1214-cloud
+    display_name: DeepSeek V4.1 Flash 1214 (Cloud)
+    description: DeepSeek V4.1 Flash 1214 build (763B FP8, 1M context, vision + tools). Requires ollama signin; subject to ollama.com weekly limits.
     use: langchain_openai:ChatOpenAI
-    model: deepseek-v4.1-flash:1017-cloud
+    model: deepseek-v4.1-flash:1214-cloud
     api_key: ollama
     base_url: http://host.docker.internal:11434/v1
     max_tokens: 8192
@@ -423,6 +424,26 @@ models:
       reasoning_effort: none
     stream_chunk_timeout: 120
 
+  - name: glm-5.4-cloud
+    display_name: GLM 5.4 (Cloud)
+    description: GLM 5.4 (744B FP8, 1M context, vision + tools). Requires ollama signin; subject to ollama.com weekly limits.
+    use: langchain_openai:ChatOpenAI
+    model: glm-5.4:cloud
+    api_key: ollama
+    base_url: http://host.docker.internal:11434/v1
+    max_tokens: 8192
+    temperature: 0.1
+    top_p: 0.9
+    supports_thinking: true
+    supports_vision: true
+    supports_reasoning_effort: true
+    when_thinking_disabled:
+      reasoning_effort: none
+    stream_chunk_timeout: 120
+
+  # RETIRED 2026-12-27: `deepseek-v4.1-flash:1017-cloud` (superseded by the 1214
+  # build above; an existing machine keeps working until it is re-rendered, and
+  # install.ps1 migrates a legacy PACGATE_MODEL_MAIN / PI_MODEL pin to the 1214 build).
   # RETIRED 2026-12-03: `deepseek-v4.1-flash:cloud` and `glm-5.3-flash:cloud`.
   # Both tags still exist on ollama.com; they are simply no longer offered. Every
   # entry above carries `when_thinking_disabled: reasoning_effort: none` for the

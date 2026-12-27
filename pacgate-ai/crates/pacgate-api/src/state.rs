@@ -218,6 +218,10 @@ pub struct AppConfig {
     /// Directory containing YAML workflow templates (optional).
     /// When set, the API merges built-in + YAML workflows.
     pub workflows_dir: Option<std::path::PathBuf>,
+    /// Directory containing the bundled read-only skill seeds (optional).
+    /// `deploy/client-bundle/deer-flow-skills`, mounted at
+    /// `PACGATE_SKILLS_DIR`; served by `GET /api/skills` (plan 043).
+    pub skills_dir: Option<std::path::PathBuf>,
     /// Base URL of ocr-service, e.g. http://ocr-service:8100. None disables
     /// extraction (fail closed: extract_document errors rather than guessing).
     pub ocr_service_url: Option<String>,
@@ -270,6 +274,7 @@ impl Default for AppConfig {
             jwt_secret: "change-me-in-production".to_string(),
             default_tenant: "default-firm".to_string(),
             workflows_dir: None,
+            skills_dir: None,
             ocr_service_url: None,
             ner_model_dir: None,
             allow_registration: true,

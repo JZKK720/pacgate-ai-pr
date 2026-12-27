@@ -312,6 +312,27 @@ def get_workflow(
     return requestor(config, "GET", f"/api/workflows/{workflow_id}", token, None)
 
 
+def list_skills(
+    config: RuntimeConfig,
+    *,
+    requestor: JsonRequestor = request_json,
+) -> Any:
+    """List the bundled default legal skills (GET /api/skills)."""
+    token = resolve_token(config, requestor)
+    return requestor(config, "GET", "/api/skills", token, None)
+
+
+def get_skill(
+    config: RuntimeConfig,
+    name: str,
+    *,
+    requestor: JsonRequestor = request_json,
+) -> Any:
+    """Read one bundled legal skill's SKILL.md and support-file list."""
+    token = resolve_token(config, requestor)
+    return requestor(config, "GET", f"/api/skills/{urllib_parse.quote(name, safe='')}", token, None)
+
+
 def get_matter_memory(
     config: RuntimeConfig,
     matter_id: str,
@@ -627,6 +648,11 @@ def build_parser() -> argparse.ArgumentParser:
     ov_read = subparsers.add_parser("ov-read")
     ov_read.add_argument("--uri", required=True)
 
+    subparsers.add_parser("skills")
+
+    skill = subparsers.add_parser("skill")
+    skill.add_argument("name")
+
     return parser
 
 
@@ -698,6 +724,10 @@ def dispatch(args: argparse.Namespace, config: RuntimeConfig) -> Any:
         return ov_search(config, args.query, limit=args.limit)
     if args.command == "ov-read":
         return ov_read(config, args.uri)
+    if args.command == "skills":
+        return list_skills(config)
+    if args.command == "skill":
+        return get_skill(config, args.name)
     raise PacgateToolError(f"Unknown command: {args.command}")
 
 

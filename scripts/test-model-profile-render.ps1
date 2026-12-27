@@ -106,8 +106,8 @@ try {
         ($modelsBlock -notmatch '(?m)^\s+ollama pull ')
 
     $cloud = @($rows | Where-Object { $_.Tag -match '(:|-)cloud$' } | ForEach-Object { $_.Tag })
-    Check 'cloud roster retains Inkling, MiniMax, DeepSeek order' `
-        (($cloud -join '|') -eq 'inkling-2-small:cloud|minimax-m3.1-flash:cloud|deepseek-v4.1-flash:1017-cloud') `
+    Check 'cloud roster retains Inkling, MiniMax, DeepSeek 1214, GLM 5.4 order' `
+        (($cloud -join '|') -eq 'inkling-2-small:cloud|minimax-m3.1-flash:cloud|deepseek-v4.1-flash:1214-cloud|glm-5.4:cloud') `
         "cloud order: $($cloud -join ', ')"
 
     $routing = Get-TopLevelBlock $text 'model_routing'

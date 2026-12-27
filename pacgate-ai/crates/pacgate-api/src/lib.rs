@@ -17,6 +17,7 @@ pub mod run_worker;
 mod runs;
 mod sanitize;
 mod search;
+mod skills;
 mod state;
 mod text_extract;
 mod workflows;
@@ -223,6 +224,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tabular", post(documents::start_tabular_review))
         .route("/api/tabular/:id", get(documents::get_tabular_results))
         // Legal search — query external databases via SearchRouter
+        // Bundled default legal skills (plan 043): read-only seed catalog.
+        // Protected like every other route, so only authenticated callers see it.
+        .route("/api/skills", get(skills::list_skills))
+        .route("/api/skills/:name", get(skills::get_skill))
         .route("/api/search", get(search::search))
         .route("/api/search/connectors", get(search::list_connectors))
         .route("/api/search/health", get(search::search_health))
@@ -381,6 +386,25 @@ mod router_placement_tests {
         assert!(
             protected_router_routes().contains("/api/documents/lineage"),
             "document lineage writes must stay behind auth"
+        );
+    }
+
+    #[test]
+    fn the_skills_catalog_routes_are_registered_once_on_the_protected_router() {
+        let router = router_fn();
+        assert_eq!(
+            router.matches("\"/api/skills\"").count(),
+            1,
+            "the bundled skills catalog must be registered exactly once"
+        );
+        assert_eq!(
+            router.matches("\"/api/skills/:name\"").count(),
+            1,
+            "the single-skill read route must be registered exactly once"
+        );
+        assert!(
+            protected_router_routes().contains("/api/skills"),
+            "the skills catalog must stay behind auth — it names the deployment's legal skills"
         );
     }
 

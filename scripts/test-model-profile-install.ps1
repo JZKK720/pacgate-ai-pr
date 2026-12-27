@@ -194,7 +194,7 @@ if ($preflightFunction.Success) {
             } `
             -CapacityCheck {}
         Check 'Aipc32 accepts pull progress plus exit code zero' `
-            ($pulled -eq 7)
+            ($pulled -eq 8)
     } catch {
         Check 'Aipc32 accepts pull progress plus exit code zero' $false `
             $_.Exception.Message
@@ -260,6 +260,16 @@ if ($legacyMigrator.Success -and $envSetter.Success) {
              $migrated -contains 'PI_MODEL=inkling-2-small:cloud' -and
              $migrated -contains 'PI_TITLE_MODEL=minimax-m3.1-flash:cloud' -and
              $migrated -contains 'CUSTOM_MODEL=custom:tag')
+
+        # 2026-12-27 roster rotation: the installer's REAL call sites move a 1017
+        # pin to the 1214 build of the same model (the ':cloud' tag still goes to
+        # Inkling). The helper is only half the contract - assert the call sites.
+        Check 'installer migrates a 1017 Main pin to the 1214 build' `
+            ($install -match "(?s)-Name 'PACGATE_MODEL_MAIN'(?:(?!-Name ').)*?-LegacyValues @\('deepseek-v4\.1-flash:1017-cloud'\)\s*``\s*\r?\n\s*-TargetValue 'deepseek-v4\.1-flash:1214-cloud'")
+        Check 'installer migrates a 1017 PI_MODEL pin to the 1214 build' `
+            ($install -match "(?s)-Name 'PI_MODEL'(?:(?!-Name ').)*?-LegacyValues @\('deepseek-v4\.1-flash:1017-cloud'\)\s*``\s*\r?\n\s*-TargetValue 'deepseek-v4\.1-flash:1214-cloud'")
+        Check '1017 is no longer migrated straight to Inkling' `
+            ($install -notmatch "(?s)-Name 'PACGATE_MODEL_MAIN'\s*``\s*\r?\n\s*-LegacyValues @\([^)]*1017[^)]*\)\s*``\s*\r?\n\s*-TargetValue 'inkling-2-small:cloud'")
     }
     finally {
         Remove-Item $legacyEnv -Force -ErrorAction SilentlyContinue

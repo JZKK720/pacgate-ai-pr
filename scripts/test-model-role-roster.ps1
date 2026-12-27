@@ -45,7 +45,7 @@ foreach ($key in @('PI_DETECT_MODEL', 'PI_TITLE_MODEL', 'PI_JUDGE_MODEL')) {
 Check 'QM provider default/base model is Inkling Small' `
     ($provider -match '\[string\]\$Model\s*=\s*''inkling-2-small:cloud''')
 
-$registered = @('inkling-2-small:cloud', 'minimax-m3.1-flash:cloud', 'deepseek-v4.1-flash:1017-cloud')
+$registered = @('inkling-2-small:cloud', 'minimax-m3.1-flash:cloud', 'deepseek-v4.1-flash:1214-cloud', 'glm-5.4:cloud')
 foreach ($tag in $registered) {
     Check "QM provider keeps $tag registered" `
         ($provider -match [regex]::Escape($tag))

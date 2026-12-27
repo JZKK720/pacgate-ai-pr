@@ -48,3 +48,20 @@ deploy/client-bundle/memory-prompts/** text eol=lf
 # checkout with CRLF would ship CRLF sources into the image and break byte parity
 # with the clone. Same rule as the deer-flow patches above.
 deploy/frontend-patches/** text eol=lf
+
+# Default legal skills (plan 043): vendored seeds must be byte-stable across
+# Windows/macOS/Linux checkouts. Text files get LF; docs and JSON are text.
+# Binary assets (docx/png) are already covered by the rules above.
+# A fresh clone must hash-match the pinned manifests in
+# scripts/test-bundled-legal-skills.ps1 - CRLF checkout would break that.
+deploy/client-bundle/deer-flow-skills/** text eol=lf
+# Same LF pin for the qm sandbox skills that mirror the bundled defaults.
+deploy/qm-pacgate/sandbox/skills/** text eol=lf
+
+# Binary seeds MUST be re-declared AFTER the `text eol=lf` rule above: git
+# attributes are last-match-wins, and `text` overrides `binary`. Without this
+# the docx/png seeds were committed with CR bytes stripped (logo 7232 B instead
+# of 7233 B, both DOCX corrupt) even though sha256-gated locally. Verified: a
+# fresh clone failed test-bundled-legal-skills.ps1 with 3 changed files.
+deploy/client-bundle/deer-flow-skills/**/*.docx binary
+deploy/client-bundle/deer-flow-skills/**/*.png binary

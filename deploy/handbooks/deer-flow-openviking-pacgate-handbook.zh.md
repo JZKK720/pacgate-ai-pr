@@ -95,7 +95,8 @@ cd backend && uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port
 | `nemotron-3.5-bolt:e4b-q8_0` | 紧凑快速回退，9.8 GB | Compact 配置与 pacgate Mid/Low |
 | `inkling-2-small:cloud` | 云端主模型 | 长程研究与生成 |
 | `minimax-m3.1-flash:cloud` | 云端辅助模型 | 标题、检测、判断等短任务 |
-| `deepseek-v4.1-flash:1017-cloud` | 云端专家回退 | 工具密集或代码密集任务 |
+| `deepseek-v4.1-flash:1214-cloud` | 云端专家回退 | 工具密集或代码密集任务 |
+| `glm-5.4:cloud` | 云端专家（第二） | 深度分析与长程推理任务 |
 
 Qwen4 与 Inkling Mini 不是完全驻留在 16 GB 独显；Aipc32 使用系统内存加
 独显的混合驻留，并保留 8 GB 主机内存预留。

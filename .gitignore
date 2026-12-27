@@ -45,6 +45,10 @@ docker-*-arm64
 
 # Temp files
 test-*.json
+# ...but the bundled quotation skill's shipped example fixture is NOT a temp
+# file: pacgate-legal-quotation/SKILL.md documents it and the byte-pin gate
+# requires it (plan 043; without this negation a fresh clone ships 20/21 files).
+!deploy/client-bundle/deer-flow-skills/pacgate-legal-quotation/scripts/examples/test-quotation.json
 warmup*.json
 graphify-ollama.log
 
