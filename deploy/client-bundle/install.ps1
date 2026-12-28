@@ -3000,6 +3000,53 @@ if ($Update) {
         }
     }
 
+    # 7b-vi. OpenViking 0.5.x SERVICE key, on a FRESH install.
+    #
+    # Step 4b can only issue the account-scoped key through the RUNNING openviking
+    # container, and on a fresh install openviking is not up yet at 4b. There the
+    # installer used to render the deer-flow OpenViking connector with the ROOT key
+    # and leave it that way: /mcp refuses root keys with -32001, so memory recall
+    # stayed silently disabled until someone ran scripts/ov-issue-service-key.ps1.
+    # The skill seeder (7a-1) minted the key for ITS OWN call, but nothing
+    # re-rendered the connector after that.
+    #
+    # Now that the stack is up and openviking is running, mint the key (idempotent;
+    # reuses one that still authenticates) and patch ONLY the X-API-Key the deer-flow
+    # connector carries. The rest of the rendered file - including any operator-added
+    # connector - is left byte-for-byte alone. Best-effort: an install that cannot
+    # reach openviking yet keeps what it had, exactly as before.
+    $ovSvcRepo = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
+    $ovSvcScript = if ($ovSvcRepo) { Join-Path $ovSvcRepo 'scripts\ov-issue-service-key.ps1' }
+                   else { '.\scripts\ov-issue-service-key.ps1' }
+    if (Test-Path -LiteralPath $ovSvcScript) {
+        try {
+            & $ovSvcScript -EnvFile (Join-Path (Get-Location) '.env') | Out-Host
+        } catch { Write-Host "[WARN] OpenViking service-key issuance could not run: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
+    $dfConn = ".\deer-flow-extensions-config.json"
+    if (Test-Path -LiteralPath $dfConn) {
+        try {
+            $envNow = @{}
+            foreach ($ln in Get-Content -LiteralPath (Join-Path (Get-Location) '.env')) {
+                if ($ln -match '^\s*([A-Z0-9_]+)\s*=\s*(.*)$') { $envNow[$Matches[1]] = $Matches[2].Trim() }
+            }
+            $svcNow = $envNow['OPENVIKING_SERVICE_KEY']
+            if ($svcNow -and $svcNow -notmatch '^change-me' -and $svcNow -match '^[A-Za-z0-9._-]+$') {
+                $connRaw = [System.IO.File]::ReadAllText((Join-Path (Get-Location) $dfConn))
+                $connObj = $connRaw | ConvertFrom-Json
+                $ovEntry = $connObj.mcpServers.openviking
+                if ($ovEntry -and $ovEntry.headers -and ($ovEntry.headers.'X-API-Key' -ne $svcNow)) {
+                    $ovEntry.headers.'X-API-Key' = $svcNow
+                    $patched = $connObj | ConvertTo-Json -Depth 50
+                    [System.IO.File]::WriteAllText((Join-Path (Get-Location) $dfConn), $patched, (New-Object System.Text.UTF8Encoding($false)))
+                    $dfRunningNow = docker compose -f compose.prod.yaml ps -q deer-flow
+                    if ($dfRunningNow) { docker compose -f compose.prod.yaml restart deer-flow | Out-Host }
+                    Write-Host "[OK] deer-flow OpenViking connector now carries the service key (deer-flow restarted)" -ForegroundColor Green
+                }
+            }
+        } catch { Write-Host "[WARN] Could not patch the deer-flow OpenViking connector key: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
+
     # 7c-bis. PROVE the restarted deer-flow actually loaded the bind-mounted code.
     #
     # Step 7c restarts deer-flow so mounted code takes effect, but a restart
