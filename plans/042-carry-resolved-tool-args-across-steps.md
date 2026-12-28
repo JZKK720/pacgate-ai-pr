@@ -1,6 +1,6 @@
 # Plan 042: carry resolved tool arguments across workflow steps
 
-**Status:** TODO
+**Status:** IMPLEMENTED - live-measured on a dev-local pacgate-api image built from the branch (2026-12-28): `find_in_document` x27 -> x7, `no step looped on a single tool 20+ times` PASS, multistep contract 11 passed; doc-generation e2e 19 passed.
 **Written against:** `main` @ `b2a10e3`
 **Effort:** M (one crate, ~150 lines + tests)
 **Risk of the fix:** LOW-MEDIUM — touches the step message builder that plans 038-041 already modified, so it will conflict textually with any rebase of those.

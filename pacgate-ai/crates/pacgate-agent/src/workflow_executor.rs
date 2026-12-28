@@ -16,6 +16,7 @@ use pacgate_core::{DdAgentConfig, MatterId};
 use pacgate_llm::LlmRouter;
 use pacgate_workflow::{Workflow, WorkflowStep};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tracing::{info, instrument};
 
@@ -42,12 +43,15 @@ pub struct StepResult {
     /// partial result with the failure named is strictly more useful to a caller.
     #[serde(default)]
     pub error: Option<String>,
-    /// True when the step declared a tool and the turn did not call it.
+    /// True when the step declared a tool and the turn did not call it - even
+    /// after the one bounded corrective retry.
     ///
     /// A step that declares `generate_docx` and answers in prose is a SILENT
-    /// EMPTY SUCCESS: the route returns 200 and no artifact exists. Recording it
-    /// makes that state visible to a caller without changing the status code,
-    /// because some workflows legitimately answer in prose for some steps.
+    /// EMPTY SUCCESS: the route returns 200 and no artifact exists. The executor
+    /// now retries once with the offered tool set restricted to the declared
+    /// tool; only a step that STILL missed it is flagged. Such a step is recorded
+    /// as a FAILED step (`error` set, `content: None`) so the workflow stops
+    /// instead of handing the caller prose that looks like a result.
     ///
     /// `#[serde(default)]` is REQUIRED, not stylistic: `StepResult` derives
     /// `Deserialize`, and a checkpoint or fixture written before this field
@@ -147,10 +151,78 @@ fn extract_system_prompt(parameters: &serde_json::Value) -> Option<String> {
 /// - The step name and description
 /// - Any accumulated context from prior steps
 /// - A request to execute the step's tool with its parameters
+/// Keys whose VALUES are identifiers a later step needs verbatim, never bodies.
+const IDENTIFIER_KEYS: [&str; 6] = [
+    "document_id",
+    "matter_id",
+    "thread_id",
+    "parent_id",
+    "workflow_id",
+    "template_id",
+];
+
+fn is_identifier_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => uuid::Uuid::parse_str(s.trim()).is_ok(),
+        _ => false,
+    }
+}
+
+fn render_scalar(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn collect_identifier_values(
+    value: &serde_json::Value,
+    source_tool: &str,
+    out: &mut BTreeMap<String, (String, String)>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_identifier_values(v, source_tool, out);
+            }
+            for key in IDENTIFIER_KEYS {
+                if let Some(v) = map.get(key) {
+                    if is_identifier_value(&v) {
+                        if let Some(s) = render_scalar(&v) {
+                            out.entry(key.to_string())
+                                .or_insert((s, source_tool.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items.iter().take(16) {
+                collect_identifier_values(v, source_tool, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `build_step_message`, plus the values earlier steps' tools actually RESOLVED.
+///
+/// Plan 042. A step used to receive only the previous steps' PROSE. An identifier a
+/// tool had resolved (`document_id`, say) therefore never reached the step that
+/// needed it, and the model re-resolved it over and over: measured 2026-12-14 on
+/// `贷款与银团协议审阅`, `find_in_document` was called 27 times in one step. Each
+/// probe used a different query, so the identical-call detector never fired.
+///
+/// Only values that LOOK like identifiers are rendered - a value under an
+/// id-like key that is uuid-shaped, or any uuid-shaped argument value. Whole
+/// document bodies are never pasted into the prompt.
 fn build_step_message(
     step: &WorkflowStep,
     prior_context: &[String],
     matter_id: Option<&MatterId>,
+    resolved: &BTreeMap<String, (String, String)>,
 ) -> String {
     let mut msg = format!("## Task: {}\n\n{}\n\n", step.name, step.description);
 
@@ -164,7 +236,9 @@ fn build_step_message(
     if !step.tool.trim().is_empty() {
         msg.push_str(&format!(
             "## Required tool\n\nCall `{}` to complete this step. Do not substitute a \
-             different tool, and do not stop after gathering context.\n\n",
+             different tool, and do not stop after gathering context. If a search returns \
+             no matches, that IS the result - report it and finish. Do not re-run the same \
+             tool with reworded queries.\n\n",
             step.tool
         ));
     }
@@ -175,6 +249,14 @@ fn build_step_message(
             "- matter_id: {}\n- Use this matter_id for all matter-scoped tool calls in this workflow unless the user explicitly switches matters.\n\n",
             matter_id.as_str()
         ));
+    }
+
+    if !resolved.is_empty() {
+        msg.push_str("## Values already resolved by earlier steps\n\n");
+        for (key, (value, source_tool)) in resolved {
+            msg.push_str(&format!("- {key}: {value}   (from a previous step via {source_tool})\n"));
+        }
+        msg.push('\n');
     }
 
     if !prior_context.is_empty() {
@@ -243,6 +325,9 @@ impl<'a> WorkflowExecutor<'a> {
 
         let mut results = Vec::with_capacity(workflow.steps.len());
         let mut prior_context: Vec<String> = Vec::new();
+        // Plan 042: identifiers earlier steps' tools resolved. First writer wins, so
+        // the document a step 1 read is not overwritten by a later guess.
+        let mut resolved_values: BTreeMap<String, (String, String)> = BTreeMap::new();
 
         for (i, step) in workflow.steps.iter().enumerate() {
             info!(step = i, name = %step.name, tool = %step.tool, "executing workflow step");
@@ -256,7 +341,8 @@ impl<'a> WorkflowExecutor<'a> {
             );
 
             // Build the user message for this step
-            let user_message = build_step_message(step, &prior_context, matter_id);
+            let user_message =
+                build_step_message(step, &prior_context, matter_id, &resolved_values);
 
             // Run the agent loop for this step.
             //
@@ -269,7 +355,8 @@ impl<'a> WorkflowExecutor<'a> {
             // loop, so a workflow step is not bounded by chat's limit and raising one
             // cannot raise the other. See `DEFAULT_WORKFLOW_MAX_TOOL_ROUNDS`.
             let step_max_rounds = crate::workflow_max_rounds_from_env();
-            let turn_result = self
+            let declared_tool = step.tool.trim();
+            let first_attempt = self
                 .agent
                 .run_with_router_and_max_rounds(
                     router,
@@ -281,54 +368,173 @@ impl<'a> WorkflowExecutor<'a> {
                 )
                 .await;
 
+            // ONE RETRY WHEN THE DECLARED TOOL DID NOT RUN.
+            //
+            // The model sometimes answers in prose without calling `step.tool` -
+            // measured 3 of 6 runs on 项目概况表编制 - and the loop treats a text-only
+            // reply as a successful final answer. Without this retry the step is
+            // recorded as complete, the route returns 200, and no document exists:
+            // a silent empty success.
+            //
+            // FIRST ATTEMPT: full tool set. The model legitimately gathers context
+            // first (list_documents, kb_search) before writing; restricting the
+            // first turn to only the declared tool removed that context and made
+            // things WORSE (0 of 8 runs produced a document).
+            //
+            // RETRY: restricted to the declared tool, WITH the text the first turn
+            // gathered carried forward. A retry that started a fresh conversation
+            // lost every tool result and the model refused to call `generate_docx`
+            // at all. The retry is bounded to ONE extra turn - a model that ignores
+            // the instruction twice will not be argued into it.
+            let turn_result = match first_attempt {
+                Ok(first)
+                    if !declared_tool.is_empty()
+                        && declared_tool_was_missing(declared_tool, &first.tool_calls_made) =>
+                {
+                    tracing::warn!(
+                        step = i,
+                        name = %step.name,
+                        tool = %declared_tool,
+                        tools_used = ?first.tool_calls_made,
+                        "step did not call its declared tool; retrying once with the tool set restricted to it"
+                    );
+                    let gathered = first
+                        .content
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or("<no text was produced>");
+                    let correction = format!(
+                        "## Correction\n\nYou did not call `{declared_tool}`. Answering in \
+                         prose does not complete this step. Call `{declared_tool}` now, \
+                         using the context above."
+                    );
+                    let retry_message = if gathered == "<no text was produced>" {
+                        format!("{user_message}\n\n{correction}")
+                    } else {
+                        format!(
+                            "{user_message}\n## Context you already gathered\n\n{gathered}\n\n{correction}"
+                        )
+                    };
+                    self.agent
+                        .run_with_router_and_max_rounds_restricted(
+                            router,
+                            vec![],
+                            &retry_message,
+                            combined_prompt.as_deref(),
+                            matter_id,
+                            step_max_rounds,
+                            Some(declared_tool),
+                        )
+                        .await
+                        .map(|retry| {
+                            // Keep the retry's tool calls AND the first turn's, so
+                            // the recorded `tools_used` reflects everything that ran.
+                            let mut merged = first.tool_calls_made.clone();
+                            merged.extend(retry.tool_calls_made.iter().cloned());
+                            let mut merged_failed = first.tool_calls_failed.clone();
+                            merged_failed.extend(retry.tool_calls_failed.iter().cloned());
+                            // Plan 042: the first turn's context calls resolved
+                            // identifiers too; carry them alongside the retry's.
+                            let mut merged_resolved = first.tool_calls_resolved.clone();
+                            merged_resolved.extend(retry.tool_calls_resolved.iter().cloned());
+                            crate::AgentTurnResult {
+                                tool_calls_made: merged,
+                                tool_calls_failed: merged_failed,
+                                tool_calls_resolved: merged_resolved,
+                                ..retry
+                            }
+                        })
+                }
+                other => other,
+            };
+
+            // Captured before the match below moves `turn_result`.
+            let turn_resolved: Vec<(String, serde_json::Value)> = match &turn_result {
+                Ok(turn) => turn.tool_calls_resolved.clone(),
+                Err(_) => Vec::new(),
+            };
+
             let (step_result, failed) = match turn_result {
                 Ok(turn_result) => {
-                    // A step declares the tool it exists to run. Nothing used to check
-                    // that the turn actually called it, so a model that answered in
-                    // prose produced a recorded success with no artifact.
+                    // A step declares the tool it exists to run, and this check runs
+                    // AFTER the retry. A step that still has not called its declared
+                    // tool is a FAILED step, not a completed one: reporting it as
+                    // complete is what let the route return 200 with no document -
+                    // the caller had no way to tell "generated" from "talked about
+                    // generating". Returning Err is recorded as a step error, which
+                    // stops the workflow instead of handing the caller prose that
+                    // looks like a result.
                     let declared_tool_missing =
-                        declared_tool_was_missing(&step.tool, &turn_result.tool_calls_made);
+                        declared_tool_was_missing(declared_tool, &turn_result.tool_calls_made);
                     if declared_tool_missing {
-                        tracing::warn!(
+                        tracing::error!(
                             step = i,
                             name = %step.name,
-                            declared = %step.tool,
-                            used = ?turn_result.tool_calls_made,
-                            "step declared a tool and never called it; the answer is prose, not an artifact"
+                            tool = %declared_tool,
+                            tools_used = ?turn_result.tool_calls_made,
+                            "step did not call its declared tool even after a corrective retry"
                         );
-                    }
+                        let tools_used = if turn_result.tool_calls_made.is_empty() {
+                            "none".to_string()
+                        } else {
+                            turn_result.tool_calls_made.join(", ")
+                        };
+                        // The text is built here from the step and the call log only,
+                        // so it cannot leak the provider URL the way an `LlmError`
+                        // description would. `tools_used` is kept so the caller can
+                        // see what the model did instead of the declared tool.
+                        (
+                            StepResult {
+                                step_name: step.name.clone(),
+                                tool: step.tool.clone(),
+                                content: None,
+                                citations: Vec::new(),
+                                tools_used: turn_result.tool_calls_made.clone(),
+                                tools_failed: turn_result.tool_calls_failed.clone(),
+                                max_rounds_reached: turn_result.max_rounds_reached,
+                                error: Some(format!(
+                                    "the step declares tool '{}' but never called it \
+                                     (tools used: {})",
+                                    declared_tool, tools_used
+                                )),
+                                declared_tool_missing: true,
+                            },
+                            true,
+                        )
+                    } else {
+                        // Record the result
+                        let step_result = StepResult {
+                            step_name: step.name.clone(),
+                            tool: step.tool.clone(),
+                            content: turn_result.content.clone(),
+                            citations: turn_result.citations.clone(),
+                            tools_used: turn_result.tool_calls_made.clone(),
+                            tools_failed: turn_result.tool_calls_failed.clone(),
+                            max_rounds_reached: turn_result.max_rounds_reached,
+                            error: None,
+                            declared_tool_missing: false,
+                        };
+                        if turn_result.max_rounds_reached {
+                            // Make it visible at the step that hit it. Without this the run
+                            // looks like an ordinary success, and the missing narration is
+                            // mistaken for a model that "sometimes doesn't write anything".
+                            tracing::warn!(
+                                step = i,
+                                name = %step.name,
+                                tool = %step.tool,
+                                tools_used = turn_result.tool_calls_made.len(),
+                                "step reached its tool-round cap; its tools ran, the closing summary did not"
+                            );
+                        }
 
-                    // Record the result
-                    let step_result = StepResult {
-                        step_name: step.name.clone(),
-                        tool: step.tool.clone(),
-                        content: turn_result.content.clone(),
-                        citations: turn_result.citations.clone(),
-                        tools_used: turn_result.tool_calls_made.clone(),
-                        tools_failed: turn_result.tool_calls_failed.clone(),
-                        max_rounds_reached: turn_result.max_rounds_reached,
-                        error: None,
-                        declared_tool_missing,
-                    };
-                    if turn_result.max_rounds_reached {
-                        // Make it visible at the step that hit it. Without this the run
-                        // looks like an ordinary success, and the missing narration is
-                        // mistaken for a model that "sometimes doesn't write anything".
-                        tracing::warn!(
-                            step = i,
-                            name = %step.name,
-                            tool = %step.tool,
-                            tools_used = turn_result.tool_calls_made.len(),
-                            "step reached its tool-round cap; its tools ran, the closing summary did not"
-                        );
-                    }
+                        // Accumulate context for the next step
+                        if let Some(ref content) = turn_result.content {
+                            prior_context.push(content.clone());
+                        }
 
-                    // Accumulate context for the next step
-                    if let Some(ref content) = turn_result.content {
-                        prior_context.push(content.clone());
+                        (step_result, false)
                     }
-
-                    (step_result, false)
                 }
                 // A user's stop request is not a step failure. Recording it as one
                 // would swallow the cancellation and let the workflow carry on.
@@ -362,6 +568,11 @@ impl<'a> WorkflowExecutor<'a> {
                     )
                 }
             };
+
+            // Plan 042: hand the identifiers this step resolved to the next step.
+            for (tool_name, arguments) in &turn_resolved {
+                collect_identifier_values(arguments, tool_name, &mut resolved_values);
+            }
 
             results.push(step_result);
 
@@ -415,7 +626,8 @@ fn declared_tool_was_missing(declared: &str, tools_used: &[String]) -> bool {
 /// A step that skipped its declared tool is skipped for the same reason: its prose
 /// is precisely the thing that was mistaken for a result. If every step is prose
 /// this returns `None`, which is the honest answer and what `has_output = false`
-/// reports.
+/// reports. (The executor now records such a step as failed with `content: None`,
+/// so the field is belt-and-braces for hand-built results and old checkpoints.)
 fn final_content_of(steps: &[StepResult]) -> Option<String> {
     steps
         .iter()
@@ -537,7 +749,7 @@ mod tests {
             parameters: serde_json::json!({}),
         };
 
-        let message = build_step_message(&step, &[], None);
+        let message = build_step_message(&step, &[], None, &BTreeMap::new());
 
         assert!(
             message.contains("generate_docx"),
@@ -555,7 +767,7 @@ mod tests {
         };
         let matter_id = MatterId(uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap());
 
-        let message = build_step_message(&step, &[], Some(&matter_id));
+        let message = build_step_message(&step, &[], Some(&matter_id), &BTreeMap::new());
 
         assert!(message.contains("Matter context"));
         assert!(message.contains(&matter_id.as_str()));
@@ -934,5 +1146,362 @@ mod tests {
         .unwrap_or_default();
         assert!(described.contains("invalid matter_id: bad uuid"));
         assert!(!described.contains("url="));
+    }
+
+    // ── Plan 042: resolved identifiers reach the next step ───────────────────
+
+    #[test]
+    fn a_resolved_document_id_renders_for_the_next_step() {
+        let step = step_fixture("Find key clauses", "find_in_document");
+        let mut resolved = BTreeMap::new();
+        collect_identifier_values(
+            &serde_json::json!({
+                "documents": [{ "document_id": "7ba76aa8-2f0e-4b1a-9c3d-1e2f3a4b5c6d", "name": "贷款协议" }],
+                "matter_id": "22222222-2222-2222-2222-222222222222"
+            }),
+            "read_document",
+            &mut resolved,
+        );
+
+        let message = build_step_message(&step, &[], None, &resolved);
+
+        assert!(
+            message.contains("## Values already resolved by earlier steps"),
+            "the block must be rendered: {message}"
+        );
+        assert!(
+            message.contains("7ba76aa8-2f0e-4b1a-9c3d-1e2f3a4b5c6d"),
+            "the resolved document_id must reach the next step: {message}"
+        );
+        assert!(
+            message.contains("from a previous step via read_document"),
+            "the source tool must be named: {message}"
+        );
+    }
+
+    #[test]
+    fn a_prose_only_context_does_not_render_a_resolved_block() {
+        // Before plan 042 a step received only prose. That path must be unchanged:
+        // no identifier was resolved, so no block is added.
+        let step = step_fixture("Find key clauses", "find_in_document");
+        let message = build_step_message(&step, &["I have listed the documents.".to_string()], None, &BTreeMap::new());
+
+        assert!(
+            !message.contains("## Values already resolved by earlier steps"),
+            "prose alone must not invent a resolved block: {message}"
+        );
+        assert!(message.contains("I have listed the documents."));
+    }
+
+    #[test]
+    fn document_bodies_and_non_uuid_values_are_not_rendered() {
+        // Rendering arbitrary arguments would paste whole document bodies into the
+        // prompt. Only uuid-shaped identifier values are eligible.
+        let mut resolved = BTreeMap::new();
+        collect_identifier_values(
+            &serde_json::json!({
+                "document_id": "not-a-uuid",
+                "body": "a very long contract clause that must never be pasted into the prompt",
+                "content": "another body",
+                "name": "贷款协议"
+            }),
+            "read_document",
+            &mut resolved,
+        );
+        assert!(
+            resolved.is_empty(),
+            "nothing here is an identifier; got {resolved:?}"
+        );
+
+        let step = step_fixture("Draft", "generate_docx");
+        let message = build_step_message(&step, &[], None, &resolved);
+        assert!(!message.contains("a very long contract clause"));
+        assert!(!message.contains("not-a-uuid"));
+    }
+
+    #[test]
+    fn the_search_returns_nothing_instruction_is_in_the_required_tool_block() {
+        // Plan 042 step 4: the cheap half of the fix. A search with no matches IS
+        // the result; the model must report it instead of re-running with reworded
+        // queries.
+        let step = step_fixture("Find key clauses", "find_in_document");
+        let message = build_step_message(&step, &[], None, &BTreeMap::new());
+        assert!(
+            message.contains("If a search returns no matches, that IS the result"),
+            "the bounded-search instruction must be present: {message}"
+        );
+    }
+
+    // ── Step tool compliance: retry, then fail ──────────────────────────────
+    //
+    // Ported from fork PR #11. Origin detects `declared_tool_missing` after the
+    // fact; these pin the recovery: one bounded retry restricted to the declared
+    // tool, and a FAILED step (not a recorded prose success) when it still misses.
+
+    fn workflow_with_steps(steps: Vec<WorkflowStep>) -> Workflow {
+        Workflow {
+            id: pacgate_core::WorkflowId(
+                uuid::Uuid::parse_str("00000000-0000-0000-0000-000000001002").unwrap(),
+            ),
+            name: "项目概况表编制".to_string(),
+            description: "Generate the project overview table".to_string(),
+            category: "archive_collection".to_string(),
+            steps,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prose_only_first_turn_is_retried_and_then_completes() {
+        use crate::tests::{spawn_prose_then_tool_server, succeeding_dispatcher, test_router};
+
+        let (base, hits) = spawn_prose_then_tool_server("generate_docx");
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: pacgate_core::LlmTier::Main,
+            max_rounds: 4,
+        };
+        let executor = WorkflowExecutor::new(&agent);
+        let workflow = workflow_with_steps(vec![step_fixture("Generate project overview", "generate_docx")]);
+
+        let result = executor
+            .execute_with_router(&router, &workflow, None, None, None)
+            .await
+            .expect("the retry must recover the step, not fail it");
+
+        assert_eq!(result.steps.len(), 1);
+        assert!(
+            !result.steps[0].declared_tool_missing,
+            "the retry must satisfy the declared-tool requirement"
+        );
+        assert_eq!(result.steps[0].error, None);
+        assert!(
+            result.steps[0].tools_used.iter().any(|t| t == "generate_docx"),
+            "the declared tool must appear in tools_used after the retry; got {:?}",
+            result.steps[0].tools_used
+        );
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "the executor must have asked the model a second time; hits={}",
+            hits.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_retry_offers_only_the_declared_tool() {
+        use crate::tests::{spawn_capturing_server, succeeding_dispatcher, test_router};
+
+        // The mock answers prose forever, so the first turn misses and the retry
+        // is the LAST request the server saw.
+        let (base, seen) = spawn_capturing_server();
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: pacgate_core::LlmTier::Main,
+            max_rounds: 2,
+        };
+        let executor = WorkflowExecutor::new(&agent);
+        let workflow = workflow_with_steps(vec![step_fixture("Generate project overview", "generate_docx")]);
+
+        let result = executor
+            .execute_with_router(&router, &workflow, None, None, None)
+            .await
+            .expect("a missed declared tool is recorded as a failed step, not an Err");
+
+        let body = seen.lock().unwrap().clone();
+        assert!(
+            body.contains("generate_docx"),
+            "the retry must offer the declared tool; body was: {body}"
+        );
+        assert!(
+            !body.contains("\"list_documents\""),
+            "the retry must NOT offer substitute tools; body was: {body}"
+        );
+        assert!(
+            result.steps[0].tools_used.is_empty(),
+            "no offered tool was called; got {:?}",
+            result.steps[0].tools_used
+        );
+    }
+
+    /// Scripted OpenAI-compatible server: answers with `bodies` in order, records
+    /// every request body, then keeps answering with the last body.
+    fn spawn_scripted_server(
+        bodies: Vec<String>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_inner = seen.clone();
+        std::thread::spawn(move || {
+            let mut served = 0usize;
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = vec![0u8; 131072];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(idx) = req.find("\r\n\r\n") {
+                    seen_inner.lock().unwrap().push(req[idx + 4..].to_string());
+                }
+                let body = bodies
+                    .get(served)
+                    .or_else(|| bodies.last())
+                    .cloned()
+                    .expect("at least one scripted body");
+                served += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    fn prose_body(text: &str) -> String {
+        serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": text } }]
+        })
+        .to_string()
+    }
+
+    fn tool_call_body(tool: &str, arguments: serde_json::Value) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": { "name": tool, "arguments": arguments.to_string() }
+                    }]
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_first_turn_identifier_survives_the_retry_and_reaches_the_next_step() {
+        use crate::tests::{succeeding_dispatcher, test_router};
+
+        // Step 1 declares generate_docx. Turn 1 gathers context with a SUCCESSFUL
+        // list_documents (resolving the matter), then answers in prose; the retry
+        // is restricted to generate_docx and succeeds. Step 2 must see the
+        // identifier the FIRST turn resolved, not only what the retry returned.
+        let (base, seen) = spawn_scripted_server(vec![
+            tool_call_body(
+                "list_documents",
+                serde_json::json!({ "matter_id": "bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa" }),
+            ),
+            prose_body("I have listed the documents; here is the overview."),
+            tool_call_body(
+                "generate_docx",
+                serde_json::json!({
+                    "matter_id": "bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa",
+                    "filename": "项目概况表.docx",
+                    "structure": {}
+                }),
+            ),
+            // Step 2 turn (restricted to find_in_document is NOT expected; it
+            // declares kb_search) - a plain prose close is enough to observe the
+            // message it was sent.
+            prose_body("done"),
+            prose_body("done"),
+        ]);
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: pacgate_core::LlmTier::Main,
+            max_rounds: 3,
+        };
+        let executor = WorkflowExecutor::new(&agent);
+        let workflow = workflow_with_steps(vec![
+            step_fixture("Generate project overview", "generate_docx"),
+            step_fixture("Find key clauses", "kb_search"),
+        ]);
+
+        // The second step will miss kb_search (the script answers prose), but the
+        // assertion is on the message it received.
+        let _ = executor
+            .execute_with_router(&router, &workflow, None, None, None)
+            .await
+            .expect("a missed declared tool is recorded on the step, not returned as Err");
+
+        let bodies = seen.lock().unwrap().clone();
+        // The last request belongs to step 2's retry; the one before belongs to
+        // step 2's first turn. Both carry the resolved block.
+        let step2 = bodies
+            .iter()
+            .find(|b| b.contains("## Task: Find key clauses"))
+            .expect("step 2 must have been sent a message");
+        assert!(
+            step2.contains("## Values already resolved by earlier steps"),
+            "step 2 must see identifiers resolved by step 1, including its first turn: {step2}"
+        );
+        assert!(
+            step2.contains("bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa"),
+            "the matter_id resolved by step 1's list_documents must reach step 2: {step2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_step_that_still_misses_its_declared_tool_is_a_failed_step() {
+        use crate::tests::{spawn_capturing_server, succeeding_dispatcher, test_router};
+
+        let (base, _seen) = spawn_capturing_server();
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: pacgate_core::LlmTier::Main,
+            max_rounds: 2,
+        };
+        let executor = WorkflowExecutor::new(&agent);
+        let workflow = workflow_with_steps(vec![
+            step_fixture("Generate project overview", "generate_docx"),
+            step_fixture("Summarize", "generate_docx"),
+        ]);
+
+        let result = executor
+            .execute_with_router(&router, &workflow, None, None, None)
+            .await
+            .expect("a missed declared tool is recorded on the step, not returned as Err");
+
+        assert_eq!(
+            result.steps.len(),
+            1,
+            "the workflow must stop at the failed step; later steps never ran"
+        );
+        let step = &result.steps[0];
+        assert!(
+            step.declared_tool_missing,
+            "the step never called the tool it exists to run"
+        );
+        assert!(
+            step.error.as_deref().unwrap_or_default().contains("generate_docx"),
+            "the step error must name the declared tool; got {:?}",
+            step.error
+        );
+        assert!(step.content.is_none(), "prose is not a result for this step");
+        assert!(
+            !result.any_step_delivered(),
+            "a step that never called its declared tool delivered nothing"
+        );
+        assert!(final_content_of(&result.steps).is_none());
     }
 }
