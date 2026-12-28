@@ -1,6 +1,6 @@
 # officecli help reference - captured from the released binary
-# officecli version: 1.0.165
-# captured: 2026-12-17 (read-only; officecli help <topic> output verbatim)
+# officecli version: 1.0.167
+# captured: 2026-12-28 (read-only; officecli help <topic> output verbatim)
 
 # ── global: officecli help ─────────────────────────────────────────────
 
