@@ -17,7 +17,8 @@
 #     a BUILD INPUT resolves. A doc may freely say an image does not exist - refs
 #     within +/-2 lines of such a disclaimer are skipped.
 #
-# Exit codes: 0 = consistent and resolvable;  1 = stale/missing reference
+# Exit codes: 0 = consistent and resolvable;  1 = stale/missing reference;
+#             2 = CANNOT CHECK (no stale reference, but a tag probe could not reach ghcr.io)
 #
 # Usage:
 #   pwsh -File scripts/audit-doc-freshness.ps1
@@ -55,8 +56,39 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
 $script:failures = 0
+$script:unresolved = 0
 function Fail($m) { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:failures++ }
 function Pass($m) { Write-Host "  [ok]   $m" -ForegroundColor Green }
+
+# ── remote tag resolution: retry, and never report a transport failure as 404 ──
+#
+# `docker buildx imagetools inspect` makes ONE network call. Measured 2026-12-27:
+# the same tag that resolved on 6 of 8 attempts returned
+#   ERROR: failed to do request: Head "https://ghcr.io/v2/...": dial tcp: lookup ghcr.io: no such host
+# on the others. The old loops treated any output without 'digest' as
+# "does not resolve (404/missing)", so one dropped packet made a current doc look
+# stale (35 false failures on a release whose images were all public). A genuinely
+# missing tag prints `not found`. Classify from that:
+#   resolves     - digest present
+#   missing      - the registry said not found / 404 / manifest unknown
+#   unreachable  - anything else after the retries (DNS, timeout, TLS, docker error)
+# 'unreachable' is CANNOT CHECK, not a doc defect: the run exits 2 (the repo-wide
+# convention for CANNOT CHECK) when no real failure was found but a probe never got
+# an answer.
+function Resolve-ImageTag([string]$Ref, [int]$Attempts = 4) {
+    $last = ''
+    for ($a = 1; $a -le $Attempts; $a++) {
+        $o = & docker buildx imagetools inspect $Ref --format '{{json .Manifest}}' 2>&1 | Out-String
+        if ($o -match 'digest') { return 'resolves' }
+        $last = ($o -replace '\s+', ' ').Trim()
+        if ($last -match '(?i)\bnot found\b|\b404\b|manifest unknown|name_unknown') { return 'missing' }
+        if ($a -lt $Attempts) { Start-Sleep -Seconds 3 }
+    }
+    $script:unresolved++
+    $shown = if ($last.Length -gt 160) { $last.Substring(0, 160) } else { $last }
+    Write-Host "  [skip] $Ref - registry unreachable after $Attempts attempt(s): $shown" -ForegroundColor Yellow
+    return 'unreachable'
+}
 
 Write-Host '=== 1. pin surfaces agree ===' -ForegroundColor Cyan
 $cargo = Get-Content 'pacgate-ai/Cargo.toml' -Raw
@@ -117,9 +149,11 @@ if ($SkipRemote) {
     $optionalImages = @('laya-serve')
     foreach ($img in $pinnedImages) {
         $ref = "$img`:$authoritative"
-        $o = & docker buildx imagetools inspect $ref --format '{{json .Manifest}}' 2>&1 | Out-String
-        if ($o -match 'digest') {
+        $r = Resolve-ImageTag $ref
+        if ($r -eq 'resolves') {
             Pass $ref
+        } elseif ($r -eq 'unreachable') {
+            continue   # already reported as [skip]; counted as CANNOT CHECK, not a doc defect
         } elseif ($optionalImages -contains $img) {
             Write-Host "  [note] $ref is not published (opt-in image) - not a doc defect" -ForegroundColor DarkGray
         } else {
@@ -153,8 +187,9 @@ if ($SkipRemote) {
             foreach ($mm in [regex]::Matches($lines[$i], 'ghcr\.io/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+:[A-Za-z0-9._-]+')) {
                 $ref = $mm.Value
                 $checked++
-                $o = & docker buildx imagetools inspect $ref --format '{{json .Manifest}}' 2>&1 | Out-String
-                if ($o -match 'digest') { Pass $ref }
+                $r = Resolve-ImageTag $ref
+                if ($r -eq 'resolves') { Pass $ref }
+                elseif ($r -eq 'unreachable') { continue }   # [skip] already printed; CANNOT CHECK
                 elseif ($optionalImages -contains (($ref -split '/')[-1] -split ':')[0]) {
                     # Same opt-in distinction as the pin loop above. Docs legitimately
                     # name laya-serve's pin; a release that skipped its optional weight
@@ -317,6 +352,10 @@ Write-Host ''
 if ($script:failures -gt 0) {
     Write-Host "RESULT: $($script:failures) stale/missing reference(s)." -ForegroundColor Red
     exit 1
+}
+if ($script:unresolved -gt 0) {
+    Write-Host "RESULT: CANNOT CHECK - no stale reference found, but $($script:unresolved) tag probe(s) could not reach the registry. Re-run when ghcr.io is reachable." -ForegroundColor Yellow
+    exit 2
 }
 Write-Host 'RESULT: pin surfaces agree, docs are current, every referenced tag resolves, and both AIPC docs agree on the install shape.' -ForegroundColor Green
 exit 0
