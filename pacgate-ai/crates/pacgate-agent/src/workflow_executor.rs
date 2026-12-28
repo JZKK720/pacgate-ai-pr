@@ -151,14 +151,6 @@ fn extract_system_prompt(parameters: &serde_json::Value) -> Option<String> {
 /// - The step name and description
 /// - Any accumulated context from prior steps
 /// - A request to execute the step's tool with its parameters
-fn build_step_message(
-    step: &WorkflowStep,
-    prior_context: &[String],
-    matter_id: Option<&MatterId>,
-) -> String {
-    build_step_message_with_resolved(step, prior_context, matter_id, &BTreeMap::new())
-}
-
 /// Keys whose VALUES are identifiers a later step needs verbatim, never bodies.
 const IDENTIFIER_KEYS: [&str; 6] = [
     "document_id",
@@ -168,22 +160,6 @@ const IDENTIFIER_KEYS: [&str; 6] = [
     "workflow_id",
     "template_id",
 ];
-
-/// The value under `key`, walked case-insensitively through nested objects.
-fn find_key(value: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                if k.eq_ignore_ascii_case(key) {
-                    return Some(v.clone());
-                }
-            }
-            map.values().find_map(|v| find_key(v, key))
-        }
-        serde_json::Value::Array(items) => items.iter().find_map(|v| find_key(v, key)),
-        _ => None,
-    }
-}
 
 fn is_identifier_value(value: &serde_json::Value) -> bool {
     match value {
@@ -208,7 +184,7 @@ fn collect_identifier_values(
 ) {
     match value {
         serde_json::Value::Object(map) => {
-            for (k, v) in map {
+            for v in map.values() {
                 collect_identifier_values(v, source_tool, out);
             }
             for key in IDENTIFIER_KEYS {
@@ -242,7 +218,7 @@ fn collect_identifier_values(
 /// Only values that LOOK like identifiers are rendered - a value under an
 /// id-like key that is uuid-shaped, or any uuid-shaped argument value. Whole
 /// document bodies are never pasted into the prompt.
-fn build_step_message_with_resolved(
+fn build_step_message(
     step: &WorkflowStep,
     prior_context: &[String],
     matter_id: Option<&MatterId>,
@@ -366,7 +342,7 @@ impl<'a> WorkflowExecutor<'a> {
 
             // Build the user message for this step
             let user_message =
-                build_step_message_with_resolved(step, &prior_context, matter_id, &resolved_values);
+                build_step_message(step, &prior_context, matter_id, &resolved_values);
 
             // Run the agent loop for this step.
             //
@@ -768,7 +744,7 @@ mod tests {
             parameters: serde_json::json!({}),
         };
 
-        let message = build_step_message(&step, &[], None);
+        let message = build_step_message(&step, &[], None, &BTreeMap::new());
 
         assert!(
             message.contains("generate_docx"),
@@ -786,7 +762,7 @@ mod tests {
         };
         let matter_id = MatterId(uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap());
 
-        let message = build_step_message(&step, &[], Some(&matter_id));
+        let message = build_step_message(&step, &[], Some(&matter_id), &BTreeMap::new());
 
         assert!(message.contains("Matter context"));
         assert!(message.contains(&matter_id.as_str()));
@@ -1182,7 +1158,7 @@ mod tests {
             &mut resolved,
         );
 
-        let message = build_step_message_with_resolved(&step, &[], None, &resolved);
+        let message = build_step_message(&step, &[], None, &resolved);
 
         assert!(
             message.contains("## Values already resolved by earlier steps"),
@@ -1203,7 +1179,7 @@ mod tests {
         // Before plan 042 a step received only prose. That path must be unchanged:
         // no identifier was resolved, so no block is added.
         let step = step_fixture("Find key clauses", "find_in_document");
-        let message = build_step_message(&step, &["I have listed the documents.".to_string()], None);
+        let message = build_step_message(&step, &["I have listed the documents.".to_string()], None, &BTreeMap::new());
 
         assert!(
             !message.contains("## Values already resolved by earlier steps"),
@@ -1233,7 +1209,7 @@ mod tests {
         );
 
         let step = step_fixture("Draft", "generate_docx");
-        let message = build_step_message_with_resolved(&step, &[], None, &resolved);
+        let message = build_step_message(&step, &[], None, &resolved);
         assert!(!message.contains("a very long contract clause"));
         assert!(!message.contains("not-a-uuid"));
     }
@@ -1244,7 +1220,7 @@ mod tests {
         // the result; the model must report it instead of re-running with reworded
         // queries.
         let step = step_fixture("Find key clauses", "find_in_document");
-        let message = build_step_message(&step, &[], None);
+        let message = build_step_message(&step, &[], None, &BTreeMap::new());
         assert!(
             message.contains("If a search returns no matches, that IS the result"),
             "the bounded-search instruction must be present: {message}"

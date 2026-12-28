@@ -1627,7 +1627,6 @@ impl AgentLoop {
                     // Recorded only when the call is actually dispatched, so a
                     // refused call cannot masquerade as a used one.
                     tool_calls_made.push(tc.tool_name.clone());
-                    tool_calls_resolved.push((tc.tool_name.clone(), tc.arguments.clone()));
                 }
                 let result = if !offered_here {
                     round_had_error = true;
@@ -1709,6 +1708,12 @@ impl AgentLoop {
                 if is_error {
                     round_had_error = true;
                     tool_calls_failed.push(tc.tool_name.clone());
+                }
+                // Plan 042: only a call that SUCCEEDED resolved its arguments. A
+                // failed call's arguments are a guess, and carrying a guessed
+                // document_id into the next step would be worse than none.
+                if offered_here && !is_error {
+                    tool_calls_resolved.push((tc.tool_name.clone(), tc.arguments.clone()));
                 }
                 if let Some(emit) = progress {
                     emit(AgentEvent::ToolEnd {
@@ -3518,7 +3523,7 @@ mod tests {
     async fn a_tool_that_was_not_offered_is_refused_not_dispatched() {
         // The mock answers with `list_documents`, which is NOT offered when the
         // turn is restricted to `generate_docx`.
-        let (base, _hits) = spawn_prose_then_tool_server("list_documents");
+        let (base, _hits) = spawn_tool_calling_server();
         let router = Arc::new(test_router(&base));
         let agent = AgentLoop {
             router: router.clone(),
@@ -3544,6 +3549,55 @@ mod tests {
             !result.tool_calls_made.iter().any(|t| t == "list_documents"),
             "an unoffered tool must not be recorded as used; got {:?}",
             result.tool_calls_made
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_calls_carry_their_arguments_and_failed_calls_do_not() {
+        // Plan 042: the workflow executor needs the resolved ARGUMENTS, and only a
+        // call that succeeded actually resolved anything. `spawn_tool_calling_server`
+        // always asks for `list_documents`, which SUCCEEDS against
+        // `succeeding_dispatcher` and FAILS against the all-error `dispatcher`, so
+        // the two dispatchers give both arms of the rule.
+        let (base, _hits) = spawn_tool_calling_server();
+        let router = Arc::new(test_router(&base));
+        let ok_agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: LlmTier::Main,
+            max_rounds: 2,
+        };
+        let turn = ok_agent
+            .run_with_router(&router, vec![], "list the documents", None, None)
+            .await
+            .expect("turn completes");
+        let resolved = turn
+            .tool_calls_resolved
+            .iter()
+            .find(|(name, _)| name == "list_documents")
+            .map(|(_, args)| args.clone())
+            .expect("the successful list_documents call must carry its arguments");
+        assert_eq!(
+            resolved.get("matter_id").and_then(|v| v.as_str()),
+            Some("bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa")
+        );
+
+        // The same turn against a dispatcher that FAILS every tool: nothing was
+        // resolved, so nothing may be carried to the next step.
+        let bad_agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: dispatcher(),
+            tier: LlmTier::Main,
+            max_rounds: 2,
+        };
+        let failed_turn = bad_agent
+            .run_with_router(&router, vec![], "list the documents", None, None)
+            .await
+            .expect("a failed tool is still a completed turn");
+        assert!(
+            failed_turn.tool_calls_resolved.is_empty(),
+            "a failed call must not report resolved arguments; got {:?}",
+            failed_turn.tool_calls_resolved
         );
     }
 
