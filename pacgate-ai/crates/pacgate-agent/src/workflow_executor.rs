@@ -434,9 +434,14 @@ impl<'a> WorkflowExecutor<'a> {
                             merged.extend(retry.tool_calls_made.iter().cloned());
                             let mut merged_failed = first.tool_calls_failed.clone();
                             merged_failed.extend(retry.tool_calls_failed.iter().cloned());
+                            // Plan 042: the first turn's context calls resolved
+                            // identifiers too; carry them alongside the retry's.
+                            let mut merged_resolved = first.tool_calls_resolved.clone();
+                            merged_resolved.extend(retry.tool_calls_resolved.iter().cloned());
                             crate::AgentTurnResult {
                                 tool_calls_made: merged,
                                 tool_calls_failed: merged_failed,
+                                tool_calls_resolved: merged_resolved,
                                 ..retry
                             }
                         })
@@ -1318,6 +1323,139 @@ mod tests {
             result.steps[0].tools_used.is_empty(),
             "no offered tool was called; got {:?}",
             result.steps[0].tools_used
+        );
+    }
+
+    /// Scripted OpenAI-compatible server: answers with `bodies` in order, records
+    /// every request body, then keeps answering with the last body.
+    fn spawn_scripted_server(
+        bodies: Vec<String>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_inner = seen.clone();
+        std::thread::spawn(move || {
+            let mut served = 0usize;
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = vec![0u8; 131072];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(idx) = req.find("\r\n\r\n") {
+                    seen_inner.lock().unwrap().push(req[idx + 4..].to_string());
+                }
+                let body = bodies
+                    .get(served)
+                    .or_else(|| bodies.last())
+                    .cloned()
+                    .expect("at least one scripted body");
+                served += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    fn prose_body(text: &str) -> String {
+        serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": text } }]
+        })
+        .to_string()
+    }
+
+    fn tool_call_body(tool: &str, arguments: serde_json::Value) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": { "name": tool, "arguments": arguments.to_string() }
+                    }]
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_first_turn_identifier_survives_the_retry_and_reaches_the_next_step() {
+        use crate::tests::{succeeding_dispatcher, test_router};
+
+        // Step 1 declares generate_docx. Turn 1 gathers context with a SUCCESSFUL
+        // list_documents (resolving the matter), then answers in prose; the retry
+        // is restricted to generate_docx and succeeds. Step 2 must see the
+        // identifier the FIRST turn resolved, not only what the retry returned.
+        let (base, seen) = spawn_scripted_server(vec![
+            tool_call_body(
+                "list_documents",
+                serde_json::json!({ "matter_id": "bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa" }),
+            ),
+            prose_body("I have listed the documents; here is the overview."),
+            tool_call_body(
+                "generate_docx",
+                serde_json::json!({
+                    "matter_id": "bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa",
+                    "filename": "项目概况表.docx",
+                    "structure": {}
+                }),
+            ),
+            // Step 2 turn (restricted to find_in_document is NOT expected; it
+            // declares kb_search) - a plain prose close is enough to observe the
+            // message it was sent.
+            prose_body("done"),
+            prose_body("done"),
+        ]);
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: pacgate_core::LlmTier::Main,
+            max_rounds: 3,
+        };
+        let executor = WorkflowExecutor::new(&agent);
+        let workflow = workflow_with_steps(vec![
+            step_fixture("Generate project overview", "generate_docx"),
+            step_fixture("Find key clauses", "kb_search"),
+        ]);
+
+        // The second step will miss kb_search (the script answers prose), but the
+        // assertion is on the message it received.
+        let _ = executor
+            .execute_with_router(&router, &workflow, None, None, None)
+            .await
+            .expect("a missed declared tool is recorded on the step, not returned as Err");
+
+        let bodies = seen.lock().unwrap().clone();
+        // The last request belongs to step 2's retry; the one before belongs to
+        // step 2's first turn. Both carry the resolved block.
+        let step2 = bodies
+            .iter()
+            .find(|b| b.contains("## Task: Find key clauses"))
+            .expect("step 2 must have been sent a message");
+        assert!(
+            step2.contains("## Values already resolved by earlier steps"),
+            "step 2 must see identifiers resolved by step 1, including its first turn: {step2}"
+        );
+        assert!(
+            step2.contains("bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa"),
+            "the matter_id resolved by step 1's list_documents must reach step 2: {step2}"
         );
     }
 
