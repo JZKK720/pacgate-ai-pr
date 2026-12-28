@@ -42,12 +42,15 @@ pub struct StepResult {
     /// partial result with the failure named is strictly more useful to a caller.
     #[serde(default)]
     pub error: Option<String>,
-    /// True when the step declared a tool and the turn did not call it.
+    /// True when the step declared a tool and the turn did not call it - even
+    /// after the one bounded corrective retry.
     ///
     /// A step that declares `generate_docx` and answers in prose is a SILENT
-    /// EMPTY SUCCESS: the route returns 200 and no artifact exists. Recording it
-    /// makes that state visible to a caller without changing the status code,
-    /// because some workflows legitimately answer in prose for some steps.
+    /// EMPTY SUCCESS: the route returns 200 and no artifact exists. The executor
+    /// now retries once with the offered tool set restricted to the declared
+    /// tool; only a step that STILL missed it is flagged. Such a step is recorded
+    /// as a FAILED step (`error` set, `content: None`) so the workflow stops
+    /// instead of handing the caller prose that looks like a result.
     ///
     /// `#[serde(default)]` is REQUIRED, not stylistic: `StepResult` derives
     /// `Deserialize`, and a checkpoint or fixture written before this field
@@ -269,7 +272,8 @@ impl<'a> WorkflowExecutor<'a> {
             // loop, so a workflow step is not bounded by chat's limit and raising one
             // cannot raise the other. See `DEFAULT_WORKFLOW_MAX_TOOL_ROUNDS`.
             let step_max_rounds = crate::workflow_max_rounds_from_env();
-            let turn_result = self
+            let declared_tool = step.tool.trim();
+            let first_attempt = self
                 .agent
                 .run_with_router_and_max_rounds(
                     router,
@@ -281,54 +285,162 @@ impl<'a> WorkflowExecutor<'a> {
                 )
                 .await;
 
+            // ONE RETRY WHEN THE DECLARED TOOL DID NOT RUN.
+            //
+            // The model sometimes answers in prose without calling `step.tool` -
+            // measured 3 of 6 runs on 项目概况表编制 - and the loop treats a text-only
+            // reply as a successful final answer. Without this retry the step is
+            // recorded as complete, the route returns 200, and no document exists:
+            // a silent empty success.
+            //
+            // FIRST ATTEMPT: full tool set. The model legitimately gathers context
+            // first (list_documents, kb_search) before writing; restricting the
+            // first turn to only the declared tool removed that context and made
+            // things WORSE (0 of 8 runs produced a document).
+            //
+            // RETRY: restricted to the declared tool, WITH the text the first turn
+            // gathered carried forward. A retry that started a fresh conversation
+            // lost every tool result and the model refused to call `generate_docx`
+            // at all. The retry is bounded to ONE extra turn - a model that ignores
+            // the instruction twice will not be argued into it.
+            let turn_result = match first_attempt {
+                Ok(first)
+                    if !declared_tool.is_empty()
+                        && declared_tool_was_missing(declared_tool, &first.tool_calls_made) =>
+                {
+                    tracing::warn!(
+                        step = i,
+                        name = %step.name,
+                        tool = %declared_tool,
+                        tools_used = ?first.tool_calls_made,
+                        "step did not call its declared tool; retrying once with the tool set restricted to it"
+                    );
+                    let gathered = first
+                        .content
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or("<no text was produced>");
+                    let correction = format!(
+                        "## Correction\n\nYou did not call `{declared_tool}`. Answering in \
+                         prose does not complete this step. Call `{declared_tool}` now, \
+                         using the context above."
+                    );
+                    let retry_message = if gathered == "<no text was produced>" {
+                        format!("{user_message}\n\n{correction}")
+                    } else {
+                        format!(
+                            "{user_message}\n## Context you already gathered\n\n{gathered}\n\n{correction}"
+                        )
+                    };
+                    self.agent
+                        .run_with_router_and_max_rounds_restricted(
+                            router,
+                            vec![],
+                            &retry_message,
+                            combined_prompt.as_deref(),
+                            matter_id,
+                            step_max_rounds,
+                            Some(declared_tool),
+                        )
+                        .await
+                        .map(|retry| {
+                            // Keep the retry's tool calls AND the first turn's, so
+                            // the recorded `tools_used` reflects everything that ran.
+                            let mut merged = first.tool_calls_made.clone();
+                            merged.extend(retry.tool_calls_made.iter().cloned());
+                            let mut merged_failed = first.tool_calls_failed.clone();
+                            merged_failed.extend(retry.tool_calls_failed.iter().cloned());
+                            crate::AgentTurnResult {
+                                tool_calls_made: merged,
+                                tool_calls_failed: merged_failed,
+                                ..retry
+                            }
+                        })
+                }
+                other => other,
+            };
+
             let (step_result, failed) = match turn_result {
                 Ok(turn_result) => {
-                    // A step declares the tool it exists to run. Nothing used to check
-                    // that the turn actually called it, so a model that answered in
-                    // prose produced a recorded success with no artifact.
+                    // A step declares the tool it exists to run, and this check runs
+                    // AFTER the retry. A step that still has not called its declared
+                    // tool is a FAILED step, not a completed one: reporting it as
+                    // complete is what let the route return 200 with no document -
+                    // the caller had no way to tell "generated" from "talked about
+                    // generating". Returning Err is recorded as a step error, which
+                    // stops the workflow instead of handing the caller prose that
+                    // looks like a result.
                     let declared_tool_missing =
-                        declared_tool_was_missing(&step.tool, &turn_result.tool_calls_made);
+                        declared_tool_was_missing(declared_tool, &turn_result.tool_calls_made);
                     if declared_tool_missing {
-                        tracing::warn!(
+                        tracing::error!(
                             step = i,
                             name = %step.name,
-                            declared = %step.tool,
-                            used = ?turn_result.tool_calls_made,
-                            "step declared a tool and never called it; the answer is prose, not an artifact"
+                            tool = %declared_tool,
+                            tools_used = ?turn_result.tool_calls_made,
+                            "step did not call its declared tool even after a corrective retry"
                         );
-                    }
+                        let tools_used = if turn_result.tool_calls_made.is_empty() {
+                            "none".to_string()
+                        } else {
+                            turn_result.tool_calls_made.join(", ")
+                        };
+                        // The text is built here from the step and the call log only,
+                        // so it cannot leak the provider URL the way an `LlmError`
+                        // description would. `tools_used` is kept so the caller can
+                        // see what the model did instead of the declared tool.
+                        (
+                            StepResult {
+                                step_name: step.name.clone(),
+                                tool: step.tool.clone(),
+                                content: None,
+                                citations: Vec::new(),
+                                tools_used: turn_result.tool_calls_made.clone(),
+                                tools_failed: turn_result.tool_calls_failed.clone(),
+                                max_rounds_reached: turn_result.max_rounds_reached,
+                                error: Some(format!(
+                                    "the step declares tool '{}' but never called it \
+                                     (tools used: {})",
+                                    declared_tool, tools_used
+                                )),
+                                declared_tool_missing: true,
+                            },
+                            true,
+                        )
+                    } else {
+                        // Record the result
+                        let step_result = StepResult {
+                            step_name: step.name.clone(),
+                            tool: step.tool.clone(),
+                            content: turn_result.content.clone(),
+                            citations: turn_result.citations.clone(),
+                            tools_used: turn_result.tool_calls_made.clone(),
+                            tools_failed: turn_result.tool_calls_failed.clone(),
+                            max_rounds_reached: turn_result.max_rounds_reached,
+                            error: None,
+                            declared_tool_missing: false,
+                        };
+                        if turn_result.max_rounds_reached {
+                            // Make it visible at the step that hit it. Without this the run
+                            // looks like an ordinary success, and the missing narration is
+                            // mistaken for a model that "sometimes doesn't write anything".
+                            tracing::warn!(
+                                step = i,
+                                name = %step.name,
+                                tool = %step.tool,
+                                tools_used = turn_result.tool_calls_made.len(),
+                                "step reached its tool-round cap; its tools ran, the closing summary did not"
+                            );
+                        }
 
-                    // Record the result
-                    let step_result = StepResult {
-                        step_name: step.name.clone(),
-                        tool: step.tool.clone(),
-                        content: turn_result.content.clone(),
-                        citations: turn_result.citations.clone(),
-                        tools_used: turn_result.tool_calls_made.clone(),
-                        tools_failed: turn_result.tool_calls_failed.clone(),
-                        max_rounds_reached: turn_result.max_rounds_reached,
-                        error: None,
-                        declared_tool_missing,
-                    };
-                    if turn_result.max_rounds_reached {
-                        // Make it visible at the step that hit it. Without this the run
-                        // looks like an ordinary success, and the missing narration is
-                        // mistaken for a model that "sometimes doesn't write anything".
-                        tracing::warn!(
-                            step = i,
-                            name = %step.name,
-                            tool = %step.tool,
-                            tools_used = turn_result.tool_calls_made.len(),
-                            "step reached its tool-round cap; its tools ran, the closing summary did not"
-                        );
-                    }
+                        // Accumulate context for the next step
+                        if let Some(ref content) = turn_result.content {
+                            prior_context.push(content.clone());
+                        }
 
-                    // Accumulate context for the next step
-                    if let Some(ref content) = turn_result.content {
-                        prior_context.push(content.clone());
+                        (step_result, false)
                     }
-
-                    (step_result, false)
                 }
                 // A user's stop request is not a step failure. Recording it as one
                 // would swallow the cancellation and let the workflow carry on.
@@ -415,7 +527,8 @@ fn declared_tool_was_missing(declared: &str, tools_used: &[String]) -> bool {
 /// A step that skipped its declared tool is skipped for the same reason: its prose
 /// is precisely the thing that was mistaken for a result. If every step is prose
 /// this returns `None`, which is the honest answer and what `has_output = false`
-/// reports.
+/// reports. (The executor now records such a step as failed with `content: None`,
+/// so the field is belt-and-braces for hand-built results and old checkpoints.)
 fn final_content_of(steps: &[StepResult]) -> Option<String> {
     steps
         .iter()
@@ -934,5 +1047,145 @@ mod tests {
         .unwrap_or_default();
         assert!(described.contains("invalid matter_id: bad uuid"));
         assert!(!described.contains("url="));
+    }
+
+    // ── Step tool compliance: retry, then fail ──────────────────────────────
+    //
+    // Ported from fork PR #11. Origin detects `declared_tool_missing` after the
+    // fact; these pin the recovery: one bounded retry restricted to the declared
+    // tool, and a FAILED step (not a recorded prose success) when it still misses.
+
+    fn workflow_with_steps(steps: Vec<WorkflowStep>) -> Workflow {
+        Workflow {
+            id: pacgate_core::WorkflowId(
+                uuid::Uuid::parse_str("00000000-0000-0000-0000-000000001002").unwrap(),
+            ),
+            name: "项目概况表编制".to_string(),
+            description: "Generate the project overview table".to_string(),
+            category: "archive_collection".to_string(),
+            steps,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prose_only_first_turn_is_retried_and_then_completes() {
+        use crate::tests::{spawn_prose_then_tool_server, succeeding_dispatcher, test_router};
+
+        let (base, hits) = spawn_prose_then_tool_server("generate_docx");
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: pacgate_core::LlmTier::Main,
+            max_rounds: 4,
+        };
+        let executor = WorkflowExecutor::new(&agent);
+        let workflow = workflow_with_steps(vec![step_fixture("Generate project overview", "generate_docx")]);
+
+        let result = executor
+            .execute_with_router(&router, &workflow, None, None, None)
+            .await
+            .expect("the retry must recover the step, not fail it");
+
+        assert_eq!(result.steps.len(), 1);
+        assert!(
+            !result.steps[0].declared_tool_missing,
+            "the retry must satisfy the declared-tool requirement"
+        );
+        assert_eq!(result.steps[0].error, None);
+        assert!(
+            result.steps[0].tools_used.iter().any(|t| t == "generate_docx"),
+            "the declared tool must appear in tools_used after the retry; got {:?}",
+            result.steps[0].tools_used
+        );
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "the executor must have asked the model a second time; hits={}",
+            hits.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_retry_offers_only_the_declared_tool() {
+        use crate::tests::{spawn_capturing_server, succeeding_dispatcher, test_router};
+
+        // The mock answers prose forever, so the first turn misses and the retry
+        // is the LAST request the server saw.
+        let (base, seen) = spawn_capturing_server();
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: pacgate_core::LlmTier::Main,
+            max_rounds: 2,
+        };
+        let executor = WorkflowExecutor::new(&agent);
+        let workflow = workflow_with_steps(vec![step_fixture("Generate project overview", "generate_docx")]);
+
+        let result = executor
+            .execute_with_router(&router, &workflow, None, None, None)
+            .await
+            .expect("a missed declared tool is recorded as a failed step, not an Err");
+
+        let body = seen.lock().unwrap().clone();
+        assert!(
+            body.contains("generate_docx"),
+            "the retry must offer the declared tool; body was: {body}"
+        );
+        assert!(
+            !body.contains("\"list_documents\""),
+            "the retry must NOT offer substitute tools; body was: {body}"
+        );
+        assert!(
+            result.steps[0].tools_used.is_empty(),
+            "no offered tool was called; got {:?}",
+            result.steps[0].tools_used
+        );
+    }
+
+    #[tokio::test]
+    async fn a_step_that_still_misses_its_declared_tool_is_a_failed_step() {
+        use crate::tests::{spawn_capturing_server, succeeding_dispatcher, test_router};
+
+        let (base, _seen) = spawn_capturing_server();
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: pacgate_core::LlmTier::Main,
+            max_rounds: 2,
+        };
+        let executor = WorkflowExecutor::new(&agent);
+        let workflow = workflow_with_steps(vec![
+            step_fixture("Generate project overview", "generate_docx"),
+            step_fixture("Summarize", "generate_docx"),
+        ]);
+
+        let result = executor
+            .execute_with_router(&router, &workflow, None, None, None)
+            .await
+            .expect("a missed declared tool is recorded on the step, not returned as Err");
+
+        assert_eq!(
+            result.steps.len(),
+            1,
+            "the workflow must stop at the failed step; later steps never ran"
+        );
+        let step = &result.steps[0];
+        assert!(
+            step.declared_tool_missing,
+            "the step never called the tool it exists to run"
+        );
+        assert!(
+            step.error.as_deref().unwrap_or_default().contains("generate_docx"),
+            "the step error must name the declared tool; got {:?}",
+            step.error
+        );
+        assert!(step.content.is_none(), "prose is not a result for this step");
+        assert!(
+            !result.any_step_delivered(),
+            "a step that never called its declared tool delivered nothing"
+        );
+        assert!(final_content_of(&result.steps).is_none());
     }
 }

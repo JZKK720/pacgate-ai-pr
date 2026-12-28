@@ -1193,6 +1193,49 @@ impl AgentLoop {
             None,
             None,
             Some(max_rounds.max(1)),
+            None,
+        )
+        .await
+    }
+
+    /// Run one turn with a per-call round ceiling AND the offered tool set
+    /// RESTRICTED to one tool.
+    ///
+    /// WHY THIS EXISTS. A workflow step declares the tool it exists to run, but the
+    /// declaration was enforced only by a sentence in the user message. Measured
+    /// 2026-12-08 on 项目概况表编制: the model called `list_documents, kb_search` and
+    /// answered in prose instead of calling `generate_docx`, on 3 of 6 runs. A
+    /// corrective retry recovered some but not all of them, because the substitute
+    /// tools were still on the menu - the model kept choosing them.
+    ///
+    /// Offering exactly the declared tool makes "call something else" unavailable
+    /// instead of merely discouraged. `None` keeps the full tool set, which is what
+    /// every non-workflow caller (chat, AG-UI) wants.
+    ///
+    /// A declared name that is not in the tool catalogue is a workflow authoring
+    /// error, not a model problem, so it fails loudly rather than offering an empty
+    /// menu that would make the model answer in prose.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_router_and_max_rounds_restricted(
+        &self,
+        router: &Arc<LlmRouter>,
+        history: Vec<AgentMessage>,
+        user_message: &str,
+        persona_prompt: Option<&str>,
+        matter_id: Option<&MatterId>,
+        max_rounds: u32,
+        required_tool: Option<&str>,
+    ) -> Result<AgentTurnResult> {
+        self.run_with_router_inner(
+            router,
+            history,
+            user_message,
+            persona_prompt,
+            matter_id,
+            None,
+            None,
+            Some(max_rounds.max(1)),
+            required_tool,
         )
         .await
     }
@@ -1218,6 +1261,7 @@ impl AgentLoop {
             persona_prompt,
             matter_id,
             progress,
+            None,
             None,
             None,
         )
@@ -1252,10 +1296,12 @@ impl AgentLoop {
             None,
             Some(&control),
             None,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_with_router_inner(
         &self,
         router: &Arc<LlmRouter>,
@@ -1266,9 +1312,33 @@ impl AgentLoop {
         progress: Option<&(dyn Fn(AgentEvent) + Sync)>,
         control: Option<&DurableRunControl<'_>>,
         max_rounds_override: Option<u32>,
+        required_tool: Option<&str>,
     ) -> Result<AgentTurnResult> {
         let llm = router.get(self.tier)?;
-        let tools = tool_definitions();
+        let tools = match required_tool.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(name) => {
+                let kept: Vec<OaiTool> = tool_definitions()
+                    .into_iter()
+                    .filter(|t| t.function.name == name)
+                    .collect();
+                if kept.is_empty() {
+                    return Err(pacgate_core::PacgateError::ValidationError(format!(
+                        "workflow step requires tool '{name}', which is not in the agent's \
+                         tool catalogue; the step cannot run"
+                    )));
+                }
+                kept
+            }
+            None => tool_definitions(),
+        };
+        // Log what is actually offered. Without this, "the model called a tool that
+        // was not on the menu" is indistinguishable from "the restriction never
+        // applied", and those need opposite fixes.
+        info!(
+            offered = tools.len(),
+            restricted_to = required_tool.unwrap_or("<all>"),
+            "offering tools to the model"
+        );
         // A per-call ceiling wins over the loop's shared field, so a workflow step can
         // be bounded independently of chat. See
         // `DEFAULT_WORKFLOW_MAX_TOOL_ROUNDS`.
@@ -1485,7 +1555,10 @@ impl AgentLoop {
             }
 
             info!(round, n_tools = tool_calls.len(), "executing tool calls");
-            tool_calls_made.extend(tool_calls.iter().map(|tc| tc.tool_name.clone()));
+            // NOTE: `tool_calls_made` is recorded per call INSIDE the loop below,
+            // and only for calls that were actually offered. Recording the whole
+            // batch here made a REFUSED call look like a used one, which defeated
+            // the step-compliance check that reads this list.
 
             // Push assistant message with tool calls
             messages.push(ChatMessage {
@@ -1517,7 +1590,43 @@ impl AgentLoop {
                         name: tc.tool_name.clone(),
                     });
                 }
-                let result = if let Some(control) = control {
+                // REFUSE A TOOL THAT WAS NOT OFFERED.
+                //
+                // The model can name a tool that is not in the request's `tools`
+                // array, and nothing checked. Measured 2026-12-08 on 项目概况表编制
+                // with the offered set restricted to exactly one tool: the log showed
+                // `offered=1 restricted_to="generate_docx"` and the model still
+                // returned `list_documents`, which the dispatcher then RAN. So
+                // restricting the menu was not enough - the model hallucinated its
+                // way around it.
+                //
+                // A call outside the offered set is a malformed response, not a
+                // request to run that tool: reporting it as an error tells the model
+                // what went wrong and keeps the side effect from happening.
+                let offered_here = tools.iter().any(|t| t.function.name == tc.tool_name);
+                if offered_here {
+                    // Recorded only when the call is actually dispatched, so a
+                    // refused call cannot masquerade as a used one.
+                    tool_calls_made.push(tc.tool_name.clone());
+                }
+                let result = if !offered_here {
+                    round_had_error = true;
+                    ToolResult {
+                        tool_call_id: tc.id.clone(),
+                        is_error: true,
+                        content: serde_json::json!({
+                            "error": format!(
+                                "tool '{}' was not offered in this request. Available: {}",
+                                tc.tool_name,
+                                tools
+                                    .iter()
+                                    .map(|t| t.function.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }),
+                    }
+                } else if let Some(control) = control {
                     let dispatch_context = ToolDispatchContext {
                         run_id: control.context.run_id,
                         matter_id: control.context.matter_id.clone(),
@@ -2489,7 +2598,7 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), hits)
     }
 
-    fn test_router(base_url: &str) -> LlmRouter {
+    pub(crate) fn test_router(base_url: &str) -> LlmRouter {
         use pacgate_core::{LlmProvider, LlmTier, ModelConfig};
         let cfg = |tier| ModelConfig {
             tier,
@@ -2592,7 +2701,7 @@ mod tests {
         );
     }
 
-    fn dispatcher() -> Arc<ToolDispatcher> {
+    pub(crate) fn dispatcher() -> Arc<ToolDispatcher> {
         // The loop must actually dispatch, because the whole point is that the
         // tools RAN. A dispatcher that refused would test a different path.
         //
@@ -2698,7 +2807,7 @@ mod tests {
     /// to fail by design ("unreachable double"), but tool errors are now meaningful
     /// to the loop - three failing rounds legitimately end the turn - so a failing
     /// double would test the error path instead of the signature detector.
-    fn succeeding_dispatcher() -> Arc<ToolDispatcher> {
+    pub(crate) fn succeeding_dispatcher() -> Arc<ToolDispatcher> {
         struct EmptyStore;
         #[async_trait::async_trait]
         impl pacgate_core::DocumentStore for EmptyStore {
@@ -3261,5 +3370,195 @@ mod tests {
         let _guard = EnvGuard::set(Some("80"));
 
         assert_eq!(max_rounds_from_env(), 80);
+    }
+
+    // ── Restricted tool offering and unoffered-tool refusal ─────────────────
+    //
+    // Ported from fork PR #11. `step.tool` was enforced only by a sentence in the
+    // user message; measured 2026-12-08, the model called the substitute tools and
+    // answered in prose on 3 of 6 runs. Offering exactly the declared tool makes
+    // "call something else" unavailable, and a call outside the offered set is
+    // refused without being recorded as used.
+
+    /// Answer every request with prose and record the request body.
+    pub(crate) fn spawn_capturing_server() -> (String, Arc<std::sync::Mutex<String>>) {
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_inner = seen.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = vec![0u8; 131072];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(idx) = req.find("\r\n\r\n") {
+                    *seen_inner.lock().unwrap() = req[idx + 4..].to_string();
+                }
+
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    /// Answer the first request with prose and no tool call, then answer with a
+    /// tool call named `tool`. Returns (base_url, request_counter).
+    pub(crate) fn spawn_prose_then_tool_server(tool: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let counter_inner = hits.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = vec![0u8; 65536];
+                let _ = stream.read(&mut buf);
+
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let body = if n == 0 {
+                    r#"{"choices":[{"message":{"role":"assistant","content":"Here is the project overview table you asked for."}}]}"#.to_string()
+                } else {
+                    format!(
+                        r#"{{"choices":[{{"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_{n}","type":"function","function":{{"name":"{tool}","arguments":"{{\"matter_id\":\"bfb3f4fd-7ee6-4c7e-9ea2-11a4b0c1d1aa\",\"filename\":\"项目概况表\",\"structure\":{{}},\"nonce\":{n}}}"}}}}]}}}}]}}"#
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), counter_inner)
+    }
+
+    #[tokio::test]
+    async fn the_offered_tool_list_is_restricted_to_the_declared_tool() {
+        let (base, seen) = spawn_capturing_server();
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: LlmTier::Main,
+            max_rounds: 2,
+        };
+
+        let _ = agent
+            .run_with_router_and_max_rounds_restricted(
+                &router,
+                vec![],
+                "generate the overview",
+                None,
+                None,
+                2,
+                Some("generate_docx"),
+            )
+            .await;
+
+        let body = seen.lock().unwrap().clone();
+        assert!(
+            body.contains("generate_docx"),
+            "the declared tool must be offered; body was: {body}"
+        );
+        assert!(
+            !body.contains("\"list_documents\""),
+            "a substitute tool must NOT be offered when a step declares one; body was: {body}"
+        );
+        assert!(
+            !body.contains("\"kb_search\""),
+            "a substitute tool must NOT be offered when a step declares one; body was: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_was_not_offered_is_refused_not_dispatched() {
+        // The mock answers with `list_documents`, which is NOT offered when the
+        // turn is restricted to `generate_docx`.
+        let (base, _hits) = spawn_prose_then_tool_server("list_documents");
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: LlmTier::Main,
+            max_rounds: 2,
+        };
+
+        let result = agent
+            .run_with_router_and_max_rounds_restricted(
+                &router,
+                vec![],
+                "generate the overview",
+                None,
+                None,
+                2,
+                Some("generate_docx"),
+            )
+            .await
+            .expect("the turn itself must not fail; the tool call is refused, not fatal");
+
+        assert!(
+            !result.tool_calls_made.iter().any(|t| t == "list_documents"),
+            "an unoffered tool must not be recorded as used; got {:?}",
+            result.tool_calls_made
+        );
+    }
+
+    #[tokio::test]
+    async fn a_required_tool_that_is_not_in_the_catalogue_fails_loudly() {
+        // A declared tool that does not exist is a workflow authoring error. Offering
+        // an empty menu would make the model answer in prose and look like the old
+        // silent-success defect all over again.
+        let (base, seen) = spawn_capturing_server();
+        let router = Arc::new(test_router(&base));
+        let agent = AgentLoop {
+            router: router.clone(),
+            dispatcher: succeeding_dispatcher(),
+            tier: LlmTier::Main,
+            max_rounds: 2,
+        };
+
+        let err = agent
+            .run_with_router_and_max_rounds_restricted(
+                &router,
+                vec![],
+                "do the thing",
+                None,
+                None,
+                2,
+                Some("not_a_real_tool"),
+            )
+            .await
+            .expect_err("a tool outside the catalogue must be a validation error, not a prose turn");
+        assert!(
+            err.to_string().contains("not_a_real_tool"),
+            "the error must name the tool; got: {err}"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no request may be sent when the declared tool does not exist"
+        );
     }
 }

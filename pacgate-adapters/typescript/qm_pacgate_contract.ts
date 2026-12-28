@@ -139,11 +139,12 @@ export interface ExecuteStepResult {
    */
   error?: string | null;
   /**
-   * The step declared a tool and the turn never called it.
+   * The step declared a tool and the turn never called it, even after the one
+   * bounded retry with the offered tools restricted to that tool.
    *
-   * A step that declares `generate_docx` and answers in prose returns content, so the
-   * status stays 200 while no document exists. Treat this as a failure for document
-   * steps; do not render its `content` as a result.
+   * A step that declares `generate_docx` and answers in prose has `content: null`
+   * and `error` set, and the workflow stops at it, so the status stays 200 while
+   * `delivered` is false. Treat this as a failure for document steps.
    */
   declared_tool_missing: boolean;
 }
