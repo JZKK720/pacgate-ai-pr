@@ -768,6 +768,7 @@ mod event_sink_tests {
                     citations: Vec::new(),
                     tool_calls_made: vec!["edit_document".to_string()],
                     tool_calls_failed: Vec::new(),
+                    tool_calls_resolved: Vec::new(),
                     max_rounds_reached: false,
                 },
             },

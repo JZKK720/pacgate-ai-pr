@@ -1,6 +1,6 @@
 # Plan 042: carry resolved tool arguments across workflow steps
 
-**Status:** TODO
+**Status:** IMPLEMENTED (unit tests green; live-stack done-criterion test-multistep-workflow.ps1 awaits an image cut)
 **Written against:** `main` @ `b2a10e3`
 **Effort:** M (one crate, ~150 lines + tests)
 **Risk of the fix:** LOW-MEDIUM — touches the step message builder that plans 038-041 already modified, so it will conflict textually with any rebase of those.

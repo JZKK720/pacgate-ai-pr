@@ -765,6 +765,20 @@ pub struct AgentTurnResult {
     /// records the failures here rather than changing `tool_calls_made` semantics.
     #[serde(default)]
     pub tool_calls_failed: Vec<String>,
+    /// The `(tool name, arguments)` of every call that was actually OFFERED and
+    /// dispatched this turn, in call order.
+    ///
+    /// Plan 042. The workflow executor used to pass only the step's PROSE to the
+    /// next step, so an identifier a tool had resolved (`document_id`, say) never
+    /// reached the step that needed it and the model re-resolved it in a loop
+    /// (measured 2026-12-14: `find_in_document` 27 times in one step). The
+    /// arguments live on the `ToolCall`s, so they are recorded here beside the
+    /// name-only `tool_calls_made`.
+    ///
+    /// `#[serde(default)]` so a durable event or checkpoint written before this
+    /// field existed still deserializes.
+    #[serde(default)]
+    pub tool_calls_resolved: Vec<(String, serde_json::Value)>,
     /// True when the tool-call round cap stopped the loop before the model
     /// produced a closing message.
     ///
@@ -1372,6 +1386,9 @@ impl AgentLoop {
         // `tool_calls_made`, which is appended BEFORE dispatch and therefore cannot
         // report outcomes. See `AgentTurnResult::tool_calls_failed`.
         let mut tool_calls_failed: Vec<String> = Vec::new();
+        // Plan 042: the OFFERED call's name AND arguments, so the workflow executor
+        // can hand a resolved identifier to the next step.
+        let mut tool_calls_resolved: Vec<(String, serde_json::Value)> = Vec::new();
         // Signature of the previous round's calls, to detect a runaway regeneration
         // loop. See the `identical_rounds` handling below.
         let mut last_round_sig: Option<String> = None;
@@ -1440,6 +1457,7 @@ impl AgentLoop {
                             citations,
                             tool_calls_made,
                             tool_calls_failed,
+                            tool_calls_resolved,
                             max_rounds_reached: false,
                         };
                         Self::append_round_event(
@@ -1484,6 +1502,7 @@ impl AgentLoop {
                     citations,
                     tool_calls_made,
                     tool_calls_failed,
+                    tool_calls_resolved,
                     max_rounds_reached: false,
                 };
                 Self::append_round_event(
@@ -1608,6 +1627,7 @@ impl AgentLoop {
                     // Recorded only when the call is actually dispatched, so a
                     // refused call cannot masquerade as a used one.
                     tool_calls_made.push(tc.tool_name.clone());
+                    tool_calls_resolved.push((tc.tool_name.clone(), tc.arguments.clone()));
                 }
                 let result = if !offered_here {
                     round_had_error = true;
@@ -1837,6 +1857,7 @@ impl AgentLoop {
             citations: Vec::new(),
             tool_calls_made,
             tool_calls_failed,
+            tool_calls_resolved,
             max_rounds_reached: true,
         };
         Self::append_round_event(

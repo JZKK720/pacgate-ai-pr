@@ -16,6 +16,7 @@ use pacgate_core::{DdAgentConfig, MatterId};
 use pacgate_llm::LlmRouter;
 use pacgate_workflow::{Workflow, WorkflowStep};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tracing::{info, instrument};
 
@@ -155,6 +156,98 @@ fn build_step_message(
     prior_context: &[String],
     matter_id: Option<&MatterId>,
 ) -> String {
+    build_step_message_with_resolved(step, prior_context, matter_id, &BTreeMap::new())
+}
+
+/// Keys whose VALUES are identifiers a later step needs verbatim, never bodies.
+const IDENTIFIER_KEYS: [&str; 6] = [
+    "document_id",
+    "matter_id",
+    "thread_id",
+    "parent_id",
+    "workflow_id",
+    "template_id",
+];
+
+/// The value under `key`, walked case-insensitively through nested objects.
+fn find_key(value: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case(key) {
+                    return Some(v.clone());
+                }
+            }
+            map.values().find_map(|v| find_key(v, key))
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(|v| find_key(v, key)),
+        _ => None,
+    }
+}
+
+fn is_identifier_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => uuid::Uuid::parse_str(s.trim()).is_ok(),
+        _ => false,
+    }
+}
+
+fn render_scalar(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn collect_identifier_values(
+    value: &serde_json::Value,
+    source_tool: &str,
+    out: &mut BTreeMap<String, (String, String)>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                collect_identifier_values(v, source_tool, out);
+            }
+            for key in IDENTIFIER_KEYS {
+                if let Some(v) = map.get(key) {
+                    if is_identifier_value(&v) {
+                        if let Some(s) = render_scalar(&v) {
+                            out.entry(key.to_string())
+                                .or_insert((s, source_tool.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items.iter().take(16) {
+                collect_identifier_values(v, source_tool, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `build_step_message`, plus the values earlier steps' tools actually RESOLVED.
+///
+/// Plan 042. A step used to receive only the previous steps' PROSE. An identifier a
+/// tool had resolved (`document_id`, say) therefore never reached the step that
+/// needed it, and the model re-resolved it over and over: measured 2026-12-14 on
+/// `贷款与银团协议审阅`, `find_in_document` was called 27 times in one step. Each
+/// probe used a different query, so the identical-call detector never fired.
+///
+/// Only values that LOOK like identifiers are rendered - a value under an
+/// id-like key that is uuid-shaped, or any uuid-shaped argument value. Whole
+/// document bodies are never pasted into the prompt.
+fn build_step_message_with_resolved(
+    step: &WorkflowStep,
+    prior_context: &[String],
+    matter_id: Option<&MatterId>,
+    resolved: &BTreeMap<String, (String, String)>,
+) -> String {
     let mut msg = format!("## Task: {}\n\n{}\n\n", step.name, step.description);
 
     // Name the tool the step exists to run. Without this the model has to infer
@@ -167,7 +260,9 @@ fn build_step_message(
     if !step.tool.trim().is_empty() {
         msg.push_str(&format!(
             "## Required tool\n\nCall `{}` to complete this step. Do not substitute a \
-             different tool, and do not stop after gathering context.\n\n",
+             different tool, and do not stop after gathering context. If a search returns \
+             no matches, that IS the result - report it and finish. Do not re-run the same \
+             tool with reworded queries.\n\n",
             step.tool
         ));
     }
@@ -178,6 +273,14 @@ fn build_step_message(
             "- matter_id: {}\n- Use this matter_id for all matter-scoped tool calls in this workflow unless the user explicitly switches matters.\n\n",
             matter_id.as_str()
         ));
+    }
+
+    if !resolved.is_empty() {
+        msg.push_str("## Values already resolved by earlier steps\n\n");
+        for (key, (value, source_tool)) in resolved {
+            msg.push_str(&format!("- {key}: {value}   (from a previous step via {source_tool})\n"));
+        }
+        msg.push('\n');
     }
 
     if !prior_context.is_empty() {
@@ -246,6 +349,9 @@ impl<'a> WorkflowExecutor<'a> {
 
         let mut results = Vec::with_capacity(workflow.steps.len());
         let mut prior_context: Vec<String> = Vec::new();
+        // Plan 042: identifiers earlier steps' tools resolved. First writer wins, so
+        // the document a step 1 read is not overwritten by a later guess.
+        let mut resolved_values: BTreeMap<String, (String, String)> = BTreeMap::new();
 
         for (i, step) in workflow.steps.iter().enumerate() {
             info!(step = i, name = %step.name, tool = %step.tool, "executing workflow step");
@@ -259,7 +365,8 @@ impl<'a> WorkflowExecutor<'a> {
             );
 
             // Build the user message for this step
-            let user_message = build_step_message(step, &prior_context, matter_id);
+            let user_message =
+                build_step_message_with_resolved(step, &prior_context, matter_id, &resolved_values);
 
             // Run the agent loop for this step.
             //
@@ -359,6 +466,12 @@ impl<'a> WorkflowExecutor<'a> {
                         })
                 }
                 other => other,
+            };
+
+            // Captured before the match below moves `turn_result`.
+            let turn_resolved: Vec<(String, serde_json::Value)> = match &turn_result {
+                Ok(turn) => turn.tool_calls_resolved.clone(),
+                Err(_) => Vec::new(),
             };
 
             let (step_result, failed) = match turn_result {
@@ -474,6 +587,11 @@ impl<'a> WorkflowExecutor<'a> {
                     )
                 }
             };
+
+            // Plan 042: hand the identifiers this step resolved to the next step.
+            for (tool_name, arguments) in &turn_resolved {
+                collect_identifier_values(arguments, tool_name, &mut resolved_values);
+            }
 
             results.push(step_result);
 
@@ -1047,6 +1165,90 @@ mod tests {
         .unwrap_or_default();
         assert!(described.contains("invalid matter_id: bad uuid"));
         assert!(!described.contains("url="));
+    }
+
+    // ── Plan 042: resolved identifiers reach the next step ───────────────────
+
+    #[test]
+    fn a_resolved_document_id_renders_for_the_next_step() {
+        let step = step_fixture("Find key clauses", "find_in_document");
+        let mut resolved = BTreeMap::new();
+        collect_identifier_values(
+            &serde_json::json!({
+                "documents": [{ "document_id": "7ba76aa8-2f0e-4b1a-9c3d-1e2f3a4b5c6d", "name": "贷款协议" }],
+                "matter_id": "22222222-2222-2222-2222-222222222222"
+            }),
+            "read_document",
+            &mut resolved,
+        );
+
+        let message = build_step_message_with_resolved(&step, &[], None, &resolved);
+
+        assert!(
+            message.contains("## Values already resolved by earlier steps"),
+            "the block must be rendered: {message}"
+        );
+        assert!(
+            message.contains("7ba76aa8-2f0e-4b1a-9c3d-1e2f3a4b5c6d"),
+            "the resolved document_id must reach the next step: {message}"
+        );
+        assert!(
+            message.contains("from a previous step via read_document"),
+            "the source tool must be named: {message}"
+        );
+    }
+
+    #[test]
+    fn a_prose_only_context_does_not_render_a_resolved_block() {
+        // Before plan 042 a step received only prose. That path must be unchanged:
+        // no identifier was resolved, so no block is added.
+        let step = step_fixture("Find key clauses", "find_in_document");
+        let message = build_step_message(&step, &["I have listed the documents.".to_string()], None);
+
+        assert!(
+            !message.contains("## Values already resolved by earlier steps"),
+            "prose alone must not invent a resolved block: {message}"
+        );
+        assert!(message.contains("I have listed the documents."));
+    }
+
+    #[test]
+    fn document_bodies_and_non_uuid_values_are_not_rendered() {
+        // Rendering arbitrary arguments would paste whole document bodies into the
+        // prompt. Only uuid-shaped identifier values are eligible.
+        let mut resolved = BTreeMap::new();
+        collect_identifier_values(
+            &serde_json::json!({
+                "document_id": "not-a-uuid",
+                "body": "a very long contract clause that must never be pasted into the prompt",
+                "content": "another body",
+                "name": "贷款协议"
+            }),
+            "read_document",
+            &mut resolved,
+        );
+        assert!(
+            resolved.is_empty(),
+            "nothing here is an identifier; got {resolved:?}"
+        );
+
+        let step = step_fixture("Draft", "generate_docx");
+        let message = build_step_message_with_resolved(&step, &[], None, &resolved);
+        assert!(!message.contains("a very long contract clause"));
+        assert!(!message.contains("not-a-uuid"));
+    }
+
+    #[test]
+    fn the_search_returns_nothing_instruction_is_in_the_required_tool_block() {
+        // Plan 042 step 4: the cheap half of the fix. A search with no matches IS
+        // the result; the model must report it instead of re-running with reworded
+        // queries.
+        let step = step_fixture("Find key clauses", "find_in_document");
+        let message = build_step_message(&step, &[], None);
+        assert!(
+            message.contains("If a search returns no matches, that IS the result"),
+            "the bounded-search instruction must be present: {message}"
+        );
     }
 
     // ── Step tool compliance: retry, then fail ──────────────────────────────
