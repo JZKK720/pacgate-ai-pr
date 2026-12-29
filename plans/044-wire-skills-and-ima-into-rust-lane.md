@@ -1,6 +1,6 @@
 # Plan 044: wire the bundled legal skills and IMA into the Rust legal-journey lane
 
-**Status:** IMPLEMENTED (uncommitted, 2026-12-29; round 4 adds native IMA knowledge-base upload) — unpublished: needs the next release tag after `v0.3.29` (`bump-release-version.ps1 -To 0.3.30`, tag, `build-ghcr.yml`) before clients receive it.
+**Status:** RELEASED in `v0.3.30` (2026-12-29; commit `31d2af9` + release bump `788b6b3`; tag pushed, `build-ghcr.yml` run 52429195835 success, all 8 images PUBLIC, provenance gate PASSED, live stack converged, multistep 11/0, docgen e2e 19/0, soak 8/8 DELIVERED, legal journey 29/29).
 **Written against:** `main` @ `4cbe82d` (`v0.3.29`)
 **Depends on:** plan 043 (bundle-default legal skills v1.1.0 + `ima-skill` 1.1.10)
 **Effort:** M (pacgate-agent + pacgate-api + reference doc render); round 4: M (ima_upload + skill doc repair)

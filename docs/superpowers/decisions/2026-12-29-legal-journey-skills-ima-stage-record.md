@@ -1,8 +1,9 @@
 # Decision and stage record: bundled legal skills + IMA across the legal-journey lanes (2026-12-29)
 
-**Status:** adopted; rounds 1-2 implemented and validated uncommitted; round 3 (Rust lane wiring) implemented
-uncommitted and **unpublished** — needs the next tag after `v0.3.29` (`0.3.30`); round 4 (cleanup, native
-IMA knowledge-base upload, Q6 redistribution closed) implemented uncommitted.
+**Status:** adopted; rounds 1-2 implemented and validated; round 3 (Rust lane wiring) implemented and
+released; round 4 (cleanup, native IMA knowledge-base upload, Q6 redistribution closed) implemented and
+released; **v0.3.30** tagged from `788b6b3`, built and published (run 52429195835), live stack converged
+and post-publish gates green (§5b).
 **Scope:** `deploy/client-bundle/` (installer, patches, skills, README), `pacgate-ai/crates/pacgate-agent`,
 `pacgate-ai/crates/pacgate-api`, `scripts/` gates, `docs/LOCAL-FIRST-LEGAL-AI-STACK-REFERENCE.*`,
 `plans/043-bundle-default-legal-skills-and-ima.md`, `plans/044-wire-skills-and-ima-into-rust-lane.md`.
@@ -120,11 +121,37 @@ end: `check_repeated_names` → `create_media` (`code 0`, returns temporary COS 
   `check-credential-state.ps1` clean. `preflight-release-tag.ps1` fails only on the expected
   uncommitted work and the pre-existing `v0.3.29` tag.
 
+## 5b. Release cut (2026-12-29) — v0.3.30 shipped from this box
+
+Both remaining open items are closed:
+
+- **Fork PRs #11/#12/#13** were already CLOSED on `origin` (2026-12-28, by JZKK720, each with a
+  supersession comment pointing at the port on `main` / `0.3.29`); `origin` has zero open PRs. Only
+  the mirror repo `pacgate-ai/pacgate-ai-pr` still has its own open PR #2 (unrelated numbering).
+- **Release cut** under [2026-12-12-origin-owns-release-authority.md](2026-12-12-origin-owns-release-authority.md):
+  - `31d2af9 fix(legal-journey): …` — rounds 1–4 committed (41 files).
+  - `788b6b3 chore(release): 0.3.30` — `bump-release-version.ps1 -To 0.3.30 -ReleaseDate 2026-12-29`
+    (111 edits; Cargo.toml/lock, compose.prod/bundle, qm compose, READMEs, client bundle README, 5
+    deploy docs). AIPC handbooks re-rendered via `render_handbooks.py --name aipc`, DEPLOYMENT-GUIDE
+    via `safe_markdown_to_pdf.py`; client-delivery copies synced; README "Pull every 0.3.30" and
+    "Rust agent lane (since 0.3.30)" wording fixed.
+  - `main` pushed; annotated tag `v0.3.30` on `788b6b3` pushed. Workflow run **52429195835**
+    (`build-ghcr.yml`, event push, tag `v0.3.30`) → **success**; all 8 images PUBLIC
+    (`check-ghcr-anon.py 0.3.30 …` → ALL PUBLIC); `:latest` moved with the tag.
+  - `test-release-provenance.ps1 -Version 0.3.30` → **PASSED**: all 8 images share revision
+    `788b6b368b38`, tag annotated, tag peels to the built commit, nothing image-affecting changed.
+  - Live stack converged: `install.ps1 -Update` → exit 0 (7 services + qm sandbox on 0.3.30);
+    `test-stack-version-coherence.ps1` → 20 passed.
+  - Post-publish validation on 0.3.30: `test-multistep-workflow.ps1` **11 passed**;
+    `test-document-generation-e2e.ps1` **19 passed, 0 failed**; failure-rate soak `-FailureRateRuns 8`
+    **8/8 DELIVERED, 20 passed**; `test-legal-journey.ps1` **29 assertions passed, all lanes** (incl.
+    skills callability + IMA `search_knowledge_base code 0`); `audit-doc-freshness.ps1` full run exit
+    0 (0.3.30 references resolve).
+
 ## 6. What this does NOT decide
 
-- Whether the next release is `0.3.30` or ships with other work — the normal release process decides
-  (`bump-release-version.ps1`, tag, `build-ghcr.yml`, then `test-multistep-workflow.ps1` and
-  `test-document-generation-e2e.ps1` against the published image).
+- Whether a further release ships later work — the normal release process decides
+  (`bump-release-version.ps1`, tag, `build-ghcr.yml`, then the published-stack gates).
 - Whether the Rust lane should ever run the 百宸 officecli scripts (it cannot today: no python/officecli
   in the image; `pacgate-docx` cannot reproduce the v1.1.0 layout).
 - Whether matter-document originals may ever leave for IMA — deliberately refused today (egress gate).
