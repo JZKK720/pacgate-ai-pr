@@ -996,7 +996,28 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             return None
         if not hint:
             return None
-        return {"messages": [HumanMessage(content=hint, name=_PACGATE_HINT_NAME)]}
+        # The hint is framework-injected advisory text, not a user turn. Without
+        # hide_from_ui the gateway renders it as a visible user message (clients
+        # saw "<context-pressure>97% ..." in chat) and is_genuine_user_message
+        # accepts it, so turn-scoped middlewares key on the hint's id instead of
+        # the user's request. Every other injected HumanMessage is hidden.
+        messages = state.get("messages") or []
+        previous = [
+            msg
+            for msg in messages
+            if isinstance(msg, HumanMessage) and getattr(msg, "name", None) == _PACGATE_HINT_NAME
+        ]
+        updated = HumanMessage(
+            content=hint,
+            name=_PACGATE_HINT_NAME,
+            additional_kwargs={"hide_from_ui": True},
+        )
+        # Refresh the single hint instead of appending one per model call. The
+        # band can span dozens of tool iterations; each call re-entered this
+        # branch and left a stale copy behind, inflating context (the very
+        # budget the hint warns about) and repeating the notice to the model.
+        removals = [RemoveMessage(id=msg.id) for msg in previous if getattr(msg, "id", None)]
+        return {"messages": [*removals, updated]}
 
     def _pacgate_context_hint(self, messages: list[AnyMessage]) -> str | None:
         """One-line context-pressure hint, or None when the band is not entered.

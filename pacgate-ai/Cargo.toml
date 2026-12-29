@@ -74,6 +74,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 argon2 = { version = "0.5", features = ["password-hash"] }
 jsonwebtoken = "9"
 rand = "0.8"
+# Tencent COS request signing (IMA knowledge-base file upload). Same versions
+# the lockfile already resolves through sqlx/zip; no new transitive tree.
+hmac = "0.12"
+sha1 = "0.10"
 
 # DOCX / ZIP / XML
 zip = "2"

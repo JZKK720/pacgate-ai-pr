@@ -375,6 +375,78 @@ catch {
     Skip 'skills/deer-flow' "could not inspect deer-flow seeds: $($_.Exception.Message)"
 }
 
+# deer-flow CALLABILITY (2026-12-29): the seeds are listed above; this proves the
+# legal-journey agent can actually RUN them in the deer-flow sandbox - the same
+# LocalSandbox.execute_command the lead agent's bash tool calls (path rewrite
+# /mnt/skills/public -> skills_view, path guard, HOME=/root IMA credential file).
+# Listing a catalog entry is not "reachable from the legal journey": before this,
+# a skill whose script failed on invocation still passed every lane check.
+try {
+    if (@(docker ps --format '{{.Names}}' 2>$null | Where-Object { $_ -eq 'deer-flow' }).Count -eq 0) {
+        Skip 'skills/callable' 'deer-flow container is not running'
+    }
+    else {
+        $callProbe = @'
+import json, os, sys, uuid
+os.chdir("/app/backend")
+sys.path.insert(0, "/app/backend/packages/harness")
+from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
+
+out = {"quotation": False, "baichen": False, "ima": "skip"}
+tid = "lj-8b-" + uuid.uuid4().hex[:8]
+provider = LocalSandboxProvider()
+sid = provider.acquire(tid)
+sbx = provider.get(sid)
+env = {"HOME": "/root"}
+tag = uuid.uuid4().hex[:8]
+try:
+    q = ("cd /mnt/user-data/workspace && python3 /mnt/skills/public/pacgate-legal-quotation/scripts/office_pair.py "
+         "/mnt/skills/public/pacgate-legal-quotation/assets/pacgate-letterhead-base.docx "
+         "/mnt/skills/public/pacgate-legal-quotation/scripts/examples/test-quotation.json "
+         f"/mnt/user-data/outputs/_lj_q_{tag}.docx")
+    r = sbx.execute_command(q, env=env)
+    out["quotation"] = ("Validation passed" in r) and (f"_lj_q_{tag}.docx" in r) and (f"_lj_q_{tag}.html" in r)
+
+    b = ("cd /mnt/user-data/workspace && python3 /mnt/skills/public/baichen-legal-docx/scripts/generate_baichen_legal_docx.py "
+         "--template internal-review --input /mnt/skills/public/baichen-legal-docx/scripts/examples/internal_review_report.sample.json "
+         f"--output /mnt/user-data/outputs/_lj_b_{tag}.docx")
+    r = sbx.execute_command(b, env=env)
+    out["baichen"] = ("Validation passed" in r) and (f"_lj_b_{tag}.docx" in r)
+
+    if os.path.isfile("/root/.config/ima/client_id") and os.path.isfile("/root/.config/ima/api_key"):
+        i = ("cd /mnt/user-data/workspace && node /mnt/skills/public/ima-skill/ima_api.cjs "
+             "openapi/wiki/v1/search_knowledge_base '{\"query\":\"\",\"cursor\":\"\",\"limit\":1}' '{}'")
+        r = sbx.execute_command(i, env=env)
+        out["ima"] = "ok" if ('"code":0' in r or '"code": 0' in r) else "error"
+finally:
+    try:
+        sbx.execute_command(f"rm -f /mnt/user-data/outputs/_lj_q_{tag}.* /mnt/user-data/outputs/_lj_b_{tag}.*", env=env)
+    except Exception:
+        pass
+    provider.release(tid)
+print(json.dumps(out))
+'@
+        $raw = $callProbe | docker exec -i deer-flow /app/backend/.venv/bin/python - 2>&1 | Select-Object -Last 1
+        $call = $null
+        try { $call = $raw | ConvertFrom-Json } catch { $call = $null }
+        if (-not $call) {
+            Skip 'skills/callable' "deer-flow callability probe produced no JSON: $(("$raw") -replace '\s+', ' ')"
+        }
+        else {
+            if ($call.quotation) { Ok 'legal journey can call pacgate-legal-quotation through the deer-flow sandbox (DOCX + HTML pair)' }
+            else { Die 'pacgate-legal-quotation is listed but did NOT produce a DOCX+HTML pair through the deer-flow sandbox' }
+            if ($call.baichen) { Ok 'legal journey can call baichen-legal-docx through the deer-flow sandbox (DOCX)' }
+            else { Die 'baichen-legal-docx is listed but did NOT produce a DOCX through the deer-flow sandbox' }
+            if ($call.ima -eq 'ok') { Ok 'legal journey can call an IMA endpoint through the deer-flow sandbox (search_knowledge_base code 0)' }
+            elseif ($call.ima -eq 'skip') { Skip 'skills/ima' 'IMA credentials not provisioned on this machine - run scripts/set-ima-credentials.ps1 to verify the live call' }
+            else { Skip 'skills/ima' 'IMA credentials are present but the live call did not return code 0 (check egress to ima.qq.com)' }
+        }
+    }
+}
+catch {
+    Skip 'skills/callable' "could not run the deer-flow skill callability probe: $($_.Exception.Message)"
+}
+
 # pacgate-mcp: the two skill tools are advertised.
 try {
     $mcpProbe = @'

@@ -5,6 +5,12 @@
 
 API base path: `openapi/note/v1`
 
+> **DeerFlow 沙箱调用契约（先读）：** 本文件里的 `ima_api "<apiPath>" '<body>'` 是占位简写——沙箱里**没有名为 `ima_api` 的 shell 函数**。实际调用一律写成：
+> `node /mnt/skills/public/ima-skill/ima_api.cjs <apiPath> '<jsonBody>' '{}'`
+> - 第 1 个参数是 apiPath（省略会得到 `缺少必需参数：apiPath。`）；body 是第 2 个单引号包裹的 JSON 参数；第 3 个参数固定 `'{}'`（凭证由脚本从 `/root/.config/ima/` 自读）。
+> - 沙箱**没有 `jq`，也没有 `curl`**；`$SKILL_DIR`、`~`、`/tmp`、`mktemp` 都会被路径守卫拒绝。JSON body 直接手写或用 `node -e` 组装；临时文件写到 `/mnt/user-data/workspace`；脚本路径一律用绝对路径 `/mnt/skills/public/ima-skill/...`（种子目录只读；沙箱映射到一次性 `skills_view` 副本，写到那里的文件不是交付物）。
+> - stderr 的 JSON `{"code":-100|-200,"msg":"..."}` 或 stdout 非 0 的 `code`/`msg` 都可直接向用户如实说明；不要重复同一条失败命令。
+
 通过 IMA OpenAPI 管理用户个人笔记，支持读取（搜索、列表、获取内容）和写入（新建、追加、插入图片）。
 
 完整的数据结构和接口参数详见 `references/api.md`。
@@ -79,13 +85,16 @@ API base path: `openapi/note/v1`
 3. **预处理后写入：** 预检全部通过后，将每张图片规范化为单图 data URL；全部图片预处理成功后才按原顺序调用 `append_doc`。任一批次失败立即停止，已成功批次不回滚。
 
 ```bash
-node "$SKILL_DIR/notes/scripts/note-images.cjs" \
-  --note-id "笔记ID" --file "/path/to/content.md" --dry-run
-node "$SKILL_DIR/notes/scripts/note-images.cjs" \
-  --note-id "笔记ID" --file "/path/to/content.md"
+# 输入文件写到 /mnt/user-data/workspace；脚本一律用绝对路径（沙箱没有 $SKILL_DIR）
+node /mnt/skills/public/ima-skill/notes/scripts/note-images.cjs \
+  --note-id "笔记ID" --file /mnt/user-data/workspace/content.md --dry-run
+node /mnt/skills/public/ima-skill/notes/scripts/note-images.cjs \
+  --note-id "笔记ID" --file /mnt/user-data/workspace/content.md
 ```
 
-短内容可用 `--content`；不要把 Base64 直接拼进 shell。`--url <图片路径>` 仅用于本地图片获取临时 `download_url`，不接受远程 URL；该模式同样执行原始预检和大小限制。所有图片处理均不调用 knowledge-base。
+短内容可用 `--content '![说明](/mnt/user-data/workspace/logo.png)'`；不要把 Base64 直接拼进 shell。Markdown 里的本地图片路径（如 `/mnt/user-data/workspace/x.png`、`/mnt/skills/public/<技能>/assets/x.png`）会在预检通过后被内嵌为 `data:image/...;base64,...` 再随 `append_doc` 写入，这是图片写入笔记的**唯一可用方式**。所有图片处理均不调用 knowledge-base。
+
+> `--url <图片路径>` 在 DeerFlow 沙箱不可用：它要经过 `openapi/mcp_cloud_agent/upload_temp_file` → `get_access_url` 换取临时 `download_url`，而这两个接口需要 IMA 云端代理会话，本地凭证会得到 `session ID is required`。不要重试 `--url`。要把图片作为**知识库文件**保存（而不是内嵌进笔记），用 `knowledge-base/GUIDE.md` 的上传流程（`create_media` → COS → `add_knowledge`，`media_type=9`）。
 
 ## 常用工作流
 
@@ -95,11 +104,11 @@ node "$SKILL_DIR/notes/scripts/note-images.cjs" \
 
 ```bash
 # 1. 按标题搜索
-ima_api "openapi/note/v1/search_note" '{"search_type": 0, "query_info": {"title": "会议纪要"}, "start": 0, "end": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/search_note '{"search_type": 0, "query_info": {"title": "会议纪要"}, "start": 0, "end": 20}' '{}'
 # 从返回的 search_note_infos[].note_book_info.note_id 中取目标笔记 ID
 
 # 2. 读取正文（纯文本格式，Markdown 格式目前不支持）
-ima_api "openapi/note/v1/get_doc_content" '{"note_id": "目标note_id", "target_content_format": 0}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/get_doc_content '{"note_id": "目标note_id", "target_content_format": 0}' '{}'
 ```
 
 ### 列出自己有哪些笔记
@@ -108,7 +117,7 @@ ima_api "openapi/note/v1/get_doc_content" '{"note_id": "目标note_id", "target_
 
 ```bash
 # 1. 拉取全部笔记的列表（首页 cursor 传 ""）
-ima_api "openapi/note/v1/list_note" '{"folder_id":"", "sort_type":0, "cursor": "", "limit": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/list_note '{"folder_id":"", "sort_type":0, "cursor": "", "limit": 20}' '{}'
 # 获取全部笔记中前20篇笔记的信息
 
 ```
@@ -119,27 +128,27 @@ ima_api "openapi/note/v1/list_note" '{"folder_id":"", "sort_type":0, "cursor": "
 
 ```bash
 # 1. 列出笔记本（首页 cursor 传 "0"）
-ima_api "openapi/note/v1/list_notebook" '{"cursor": "0", "limit": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/list_notebook '{"cursor": "0", "limit": 20}' '{}'
 
 # 2. 拉取指定笔记本的笔记（首页 cursor 传 ""）
-ima_api "openapi/note/v1/list_note" '{"folder_id": "目标folder_id", "cursor": "", "limit": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/list_note '{"folder_id": "目标folder_id", "cursor": "", "limit": 20}' '{}'
 ```
 
 ### 新建笔记
 
 ```bash
 # 新建到默认位置
-ima_api "openapi/note/v1/import_doc" '{"content_format": 1, "content": "# 标题\n\n正文内容"}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/import_doc '{"content_format": 1, "content": "# 标题\n\n正文内容"}' '{}'
 
 # 新建到指定笔记本
-ima_api "openapi/note/v1/import_doc" '{"content_format": 1, "content": "# 标题\n\n正文内容", "folder_id": "笔记本ID"}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/import_doc '{"content_format": 1, "content": "# 标题\n\n正文内容", "folder_id": "笔记本ID"}' '{}'
 # 返回 note_id，后续可用于 append_doc
 ```
 
 ### 追加内容到已有笔记
 
 ```bash
-ima_api "openapi/note/v1/append_doc" '{"note_id": "笔记ID", "content_format": 1, "content": "\n## 补充内容\n\n追加的文本"}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/append_doc '{"note_id": "笔记ID", "content_format": 1, "content": "\n## 补充内容\n\n追加的文本"}' '{}'
 ```
 
 ### 批量追加文本和图片
@@ -149,7 +158,7 @@ ima_api "openapi/note/v1/append_doc" '{"note_id": "笔记ID", "content_format": 
 ### 按正文搜索
 
 ```bash
-ima_api "openapi/note/v1/search_note" '{"search_type": 1, "query_info": {"content": "项目排期"}, "start": 0, "end": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/note/v1/search_note '{"search_type": 1, "query_info": {"content": "项目排期"}, "start": 0, "end": 20}' '{}'
 ```
 
 ## 核心响应字段

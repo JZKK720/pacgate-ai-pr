@@ -336,8 +336,8 @@ B(("h1", "4. Capability surface", "4. 能力面"))
 
 B((
     "p",
-    "The platform exposes capability through a fixed tool surface rather than through free-form prompting. That is what allows a capability to be described, bounded and tested. Table 4 lists the eleven tools the in-process agent loop dispatches, and Table 5 lists the twenty tools the bridge publishes to external runtimes.",
-    "平台通过固定的工具面而非自由提示来暴露能力。正因如此，一项能力才可被描述、设界与测试。表 4 列出进程内智能体循环调度的十一项工具，表 5 列出桥接层对外部运行时发布的二十项工具。",
+    "The platform exposes capability through a fixed tool surface rather than through free-form prompting. That is what allows a capability to be described, bounded and tested. Table 4 lists the sixteen tools the in-process agent loop dispatches, and Table 5 lists the thirty-one tools the bridge publishes to external runtimes, in nine groups.",
+    "平台通过固定的工具面而非自由提示来暴露能力。正因如此，一项能力才可被描述、设界与测试。表 4 列出进程内智能体循环调度的十六项工具，表 5 按九个分组列出桥接层对外部运行时发布的三十一项工具。",
 ))
 
 B(("table", {
@@ -360,32 +360,39 @@ B(("table", {
         [("read_table_cells", "读取表格单元"), ("Extracts named columns from several documents for comparison.", "从多份文档中抽取指定列以便对照。"), ("matter id, document ids, columns", "事项标识、文档标识、列名"), ("One matter", "单一事项")],
         [("kb_search", "知识库检索"), ("Searches the internal corpus with class, jurisdiction and matter filters.", "按密级、法域与事项过滤内部语料检索。"), ("matter id, query, top k", "事项标识、查询串、返回条数"), ("Ceiling applies", "受密级上限约束")],
         [("legal_search", "外部法律检索"), ("Queries external legal databases through the connector router.", "经连接器路由查询外部法律数据库。"), ("query, jurisdiction, doc type, limit, connector", "查询串、法域、文档类型、数量、连接器"), ("Per-connector credentials", "需逐连接器凭据")],
+        [("list_skills", "列举技能"), ("Lists the bundled default legal skills: Word-format, quotation and external knowledge-base skills shipped as read-only seeds.", "列举随包交付的默认法律技能：文档格式、报价与外部知识库技能，均为只读种子。"), ("no arguments", "无参数"), ("Read-only seed catalog", "只读种子目录")],
+        [("read_skill", "读取技能说明"), ("Returns one skill's instructions and the list of its support files.", "返回一项技能的说明及其支持文件清单。"), ("skill name", "技能名称"), ("One skill, read-only", "单一技能，只读")],
+        [("read_skill_file", "读取技能支持文件"), ("Returns one text support file of a skill (reference, guide, example).", "返回技能内的一份文本支持文件（参考、指南、示例）。"), ("skill name, relative path", "技能名称、相对路径"), ("Path guard; binary refused", "路径校验；二进制拒绝")],
+        [("ima_api", "外部笔记与知识库接口"), ("Calls the user's external knowledge-base and notes service endpoints that the bundled connector skill documents.", "调用随包连接器技能所说明的外部知识库与笔记服务接口。"), ("endpoint name, JSON body", "接口名、JSON 请求体"), ("Endpoint allowlist; credential files; fenced as mutating", "接口白名单；凭证文件；按写操作加栅栏")],
+        [("ima_upload_to_kb", "上传技能资产到知识库"), ("Uploads a bundled skill asset (for example a logo image) into the user's IMA knowledge base. Runs the whole upload gate: preflight with image-signature check, repeated-name check with the keep-both remedy, media creation, signed COS upload of the original bytes, then add_knowledge. Matter documents are not uploadable through it - the document egress gate is untouched.", "把随包技能资产（如图片标识）上传到用户的 IMA 知识库。执行完整上传门：预检（含图片签名校验）、重名检查与保留副本处理、创建媒体、签名 COS 上传原始字节、最后 add_knowledge。事项文档不可经此上传，文档外发闸门不变。"), ("skill, relative path, knowledge base id, optional folder, keep-both flag", "技能名、相对路径、知识库标识、可选文件夹、保留副本标志"), ("Bundled seeds only; temp COS credential; fenced as mutating", "仅限随包种子；临时 COS 凭证；按写操作加栅栏")],
     ],
     "note": (
-        "Table 4. In-process tool surface. Eleven tools, each with a declared argument schema rather than a free-form command.",
-        "表 4 进程内工具面。共十一项工具，各有声明式参数模式，而非自由命令。",
+        "Table 4. In-process tool surface. Sixteen tools, each with a declared argument schema rather than a free-form command.",
+        "表 4 进程内工具面。共十六项工具，各有声明式参数模式，而非自由命令。",
     ),
 }))
 
 B(("table", {
-    "widths": [0.30, 0.40, 0.30],
+    "widths": [0.26, 0.44, 0.30],
     "headers": [
         ("Bridge tool group", "桥接工具组"),
         ("Tools", "工具"),
         ("Why it exists", "存在理由"),
     ],
     "rows": [
-        [("Knowledge and search", "知识与检索"), ("knowledge-base search; connector search; list connectors", "知识库检索；连接器检索；列举连接器"), ("Keeps retrieval policy inside the core service instead of in each runtime", "把检索策略留在核心服务内，而非分散到各运行时")],
+        [("Knowledge and search", "知识与检索"), ("knowledge-base search; connector search; list connectors; web search; web page scrape", "知识库检索；连接器检索；列举连接器；网页检索；网页抓取"), ("Keeps retrieval policy inside the core service instead of in each runtime", "把检索策略留在核心服务内，而非分散到各运行时")],
         [("Matters", "事项"), ("list matters; read memory; write memory; get workspace", "列举事项；读取记忆；写入记忆；获取工作区"), ("Gives a runtime a matter view without direct database access", "让运行时获得事项视图而无需直连数据库")],
         [("Documents", "文档"), ("list documents; read document; upload document; convert document", "列举文档；读取文档；上传文档；格式转换"), ("Makes the core service the only writer of documents", "使核心服务成为文档的唯一写入方")],
+        [("Bundled legal skills", "内置法律技能"), ("list bundled skills; read one skill", "列举内置技能；读取单项技能"), ("Surfaces the deployment's default legal skills - document format, quotation and external knowledge-base connector - so a runtime loads them instead of guessing", "呈现部署自带的默认法律技能（文档格式、报价与外部知识库连接器），让运行时加载技能而非猜测")],
         [("Extraction", "抽取"), ("OCR document; OCR batch", "单件识别；批量识别"), ("Routes scans to the extraction service behind one call", "以单一调用把扫描件导向抽取服务")],
-        [("De-identification", "去标识"), ("sanitize document; verify sanitized; sanitize text", "文档去标识；校验去标识结果；文本去标识"), ("Makes the review gate reachable from an agent run, not only from a UI", "使审阅闸门可由智能体运行触发，而非仅限于界面操作")],
+        [("De-identification", "去标识"), ("sanitize document; verify sanitized; rescan residue; reset sanitization; sanitize text", "文档去标识；校验去标识结果；残留复扫；重置去标识；文本去标识"), ("Makes the review gate reachable from an agent run, not only from a UI", "使审阅闸门可由智能体运行触发，而非仅限于界面操作")],
         [("Workflows", "工作流"), ("list workflows; get workflow; execute workflow", "列举工作流；获取工作流；执行工作流"), ("Lets a runtime run a curated legal procedure instead of improvising", "让运行时执行既有法律程序，而非临场发挥")],
-        [("Accounts and health", "账号与健康"), ("Authenticated calls carry a bearer token minted by the core service", "经鉴权调用均携带由核心服务签发的持有令牌"), ("Removes shared long-lived secrets from runtime configuration", "避免在运行时配置中存放共享的长效密钥")],
+        [("Clause analysis and language routing", "条款分析与语种路由"), ("clause risk; clause flags; route language", "条款风险；条款标记；语种路由"), ("Keeps clause scoring on the local models and reports which one would answer", "把条款评分留在本地模型，并报告将由哪一个模型作答")],
+        [("Redline", "修订对照"), ("redline compare; redline accept; redline reject", "生成修订对照；接受修订；拒绝修订"), ("Lets a reviewer see what the revised text says under each resolution", "让审阅者看到每种处置下的最终文本")],
     ],
     "note": (
-        "Table 5. Bridge surface. Twenty published tools grouped by the question they answer.",
-        "表 5 桥接面。共发布二十项工具，按其回答的问题分组。",
+        "Table 5. Bridge surface. Thirty-one published tools in nine groups, each call carrying a bearer token minted by the core service.",
+        "表 5 桥接面。三十一项已发布工具，分九组；每次调用均携带由核心服务签发的持有令牌。",
     ),
 }))
 
@@ -448,7 +455,7 @@ B(("table", {
         [
             ("Tool boundary", "工具边界"),
             ("What this run may actually touch, and how much of it", "本次运行实际可触及何物，以及数量上限"),
-            ("Eleven dispatchable tools with declared schemas. Hard caps where volume matters: 20 copies per replication call, 64 KiB per memory record, 50 MB per upload", "十一项可调度工具，均带声明式模式。涉量处设硬上限：单次复制 20 份、单条记忆 64 KiB、单次上传 50 MB"),
+            ("Sixteen dispatchable tools with declared schemas. Hard caps where volume matters: 20 copies per replication call, 64 KiB per memory record, 50 MB per upload", "十六项可调度工具，均带声明式模式。涉量处设硬上限：单次复制 20 份、单条记忆 64 KiB、单次上传 50 MB"),
             ("Schema plus scope means the blast radius of a bad run is bounded before it starts, not observed afterwards", "模式加作用域，使一次异常运行的影响半径在开始前即被限定，而非事后才发现"),
         ],
     ],

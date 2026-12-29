@@ -1,6 +1,6 @@
 # Plan 043: Bundle-default legal skills (百宸双技能 v1.1.0) + IMA skill, and DeerFlow skill-install audit remediation
 
-**Status:** PROPOSED — awaiting review before implementation
+**Status:** IMPLEMENTED (2026-12-28, released in v0.3.29) — reviewed and accepted 2026-12-27; the Rust-lane follow-up is `plans/044-wire-skills-and-ima-into-rust-lane.md`
 **Written against:** `main` @ `36c127a` (`v0.3.27`)
 **Inputs:** client request 2026-12-27 + `DeerFlow技能安装与持久性诊断报告_技术管理人员版_20261226.md` + `pacgate-ai/pacgate-ai-assets/pacgate-ai/assets/assets/百宸双技能_含完整资产与固化校验_v1.1.0/` + `https://app-dl.ima.qq.com/skills/ima-skills-1.1.10.zip`
 **Effort:** M–L (content vendoring + gates + docs; small installer change if IMA credential mount is approved)
@@ -158,7 +158,7 @@ Repack rules (documented, reproducible script `scripts/repack-ima-skill.ps1` or 
 | Q3 | Does "legal journey defaults" also include the **qm sandbox lane** (`deploy/qm-pacgate/sandbox/skills` for the codex/QM co-work agent), or only the deer-flow research workspace? | Start with **deer-flow only** (that is where the diagnosis report's skills live); port to qm in a follow-up if requested. |
 | Q4 | IMA credential storage: approve the persistent bind mount `./data/ima:/root/.config/ima` + installer-created directory + `set-ima-credentials.ps1` helper (never in git/.env)? | **Approve.** It is the only credential path that survives container recreation and the env scrubber. |
 | Q5 | Old same-name custom copies on existing client boxes: auto-quarantine on update (move, never delete) vs warn only? | **Auto-quarantine with log + restore path.** Otherwise the new defaults are shadowed and the client keeps running the broken partial copies. |
-| Q6 | IMA redistribution: the upstream zip carries no LICENSE/NOTICE file; confirm the client is allowed to redistribute it inside the Pacgate bundle to its own on-prem box. | **OPEN - business-only, no code.** Confirm with the client before publishing the bundle beyond its own on-prem install; recorded in the decision note (spec §6). Not a blocker for internal/client-owned deployments. |
+| Q6 | IMA redistribution: the upstream zip carries no LICENSE/NOTICE file; confirm the client is allowed to redistribute it inside the Pacgate bundle to its own on-prem box. | **CLOSED 2026-12-29 (operator decision, plan 044 round 4):** redistribution inside the Pacgate bundle is accepted as a MUST for the client install; the notice is `deploy/client-bundle/deer-flow-skills/THIRD-PARTY-NOTICES.md` (upstream URL, sha256, absence of upstream licence, repack changes, network behaviour). Recorded in the decision note (spec §6) and the stage record. A decision record, not legal advice; revisit if Tencent publishes terms. |
 | Q7 | Keep `ima-skill` module docs as `GUIDE.md` (so 1 skill, 2 docs) vs split into 3 skills (`ima-skill`, `ima-notes`, `ima-knowledge-base`)? | **Keep 1 skill with 2 guide docs** — preserves the upstream routing table and privacy/global rules in one place. |
 | Q8 | Do we also expose the two `.skill` archives to admins in the bundle (for a manual reinstall fallback)? | Not needed for defaults; can be mentioned in docs only. |
 

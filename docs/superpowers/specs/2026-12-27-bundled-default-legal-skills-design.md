@@ -37,8 +37,11 @@ Date: 2026-12-27. Plan: `plans/043-bundle-default-legal-skills-and-ima.md`.
    `./data/ima:/root/.config/ima` (untracked, gitignored);
    `scripts/set-ima-credentials.ps1` writes them without echoing. Credentials
    are never placed in `.env`, git, or logs.
-6. IMA redistribution inside the bundle is the client's confirmation item
-   (upstream zip carries no LICENSE/NOTICE). The skill calls only
+6. IMA redistribution inside the Pacgate bundle was accepted by the operator on
+   2026-12-29 (plan 043 Q6 closed; the notice is
+   `deploy/client-bundle/deer-flow-skills/THIRD-PARTY-NOTICES.md`). The
+   upstream zip carries no LICENSE/NOTICE; the recorded decision is not legal
+   advice and is revisited if Tencent publishes terms. The skill calls only
    `https://ima.qq.com` (+ `*.myqcloud.com` for uploads); nothing leaves the
    machine unless the firm configures credentials and invokes the skill.
 

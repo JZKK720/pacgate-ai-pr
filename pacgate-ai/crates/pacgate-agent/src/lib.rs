@@ -1,12 +1,19 @@
 //! pacgate-agent — Agent loop and tool dispatcher.
 //!
-//! Implements the 10-tool agent architecture (inspired by Mike's chatTools.ts),
-//! rewritten in Rust with type-safe tool definitions, async execution,
-//! and a citation extraction pass on assistant messages.
+//! Implements the in-process legal-journey agent loop: document tools,
+//! knowledge-base and external legal search, the bundled default legal skills
+//! catalog (`list_skills` / `read_skill` / `read_skill_file`) and the IMA
+//! OpenAPI client (`ima_api`) — all with type-safe tool definitions, async
+//! execution, and a citation extraction pass on assistant messages.
 //!
 //! Also provides `WorkflowExecutor` for running multi-step legal workflow
 //! templates sequentially through the agent loop.
 
+pub mod ima;
+pub mod ima_upload;
+pub mod skills;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -123,6 +130,13 @@ pub struct ToolDispatcher {
     /// Optional external legal database search router.
     /// When set, the `legal_search` tool is available to the agent.
     pub search_router: Option<Arc<pacgate_search::SearchRouter>>,
+    /// Bundled default legal skills root (`PACGATE_SKILLS_DIR`, mounted read-only
+    /// at `/app/skills` in pacgate-api). When set, `list_skills`, `read_skill`
+    /// and `read_skill_file` read it — the same seeds `GET /api/skills` serves.
+    pub skills_dir: Option<PathBuf>,
+    /// IMA OpenAPI configuration (credential directory + base URL). When set,
+    /// the `ima_api` tool can call the allowlisted note/knowledge-base endpoints.
+    pub ima: Option<ima::ImaConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -132,10 +146,18 @@ pub struct ToolDispatchContext {
     pub operation_id: String,
 }
 
+/// Tools that take the durable mutating-dispatch fence (journal the start
+/// before dispatching; refuse a duplicate operation id on recovery).
+///
+/// `ima_api` and `ima_upload_to_kb` are included even though some of their
+/// endpoints are reads: the same tools can write to the user's IMA account
+/// (`import_doc`, `append_doc`, `add_knowledge`, `import_urls`), and a
+/// duplicate external write after a crash is worse than a run conservatively
+/// reported as `interrupted_unknown`.
 pub fn is_mutating_tool(name: &str) -> bool {
     matches!(
         name,
-        "generate_docx" | "edit_document" | "replicate_document"
+    "generate_docx" | "edit_document" | "replicate_document" | "ima_api" | "ima_upload_to_kb"
     )
 }
 
@@ -197,11 +219,26 @@ impl ToolDispatcher {
             workflows,
             kb,
             search_router: None,
+            skills_dir: None,
+            ima: None,
         }
     }
 
     pub fn with_search_router(mut self, router: Arc<pacgate_search::SearchRouter>) -> Self {
         self.search_router = Some(router);
+        self
+    }
+
+    /// Enable the bundled-skills tools over the read-only seed directory.
+    pub fn with_skills_dir(mut self, dir: PathBuf) -> Self {
+        self.skills_dir = Some(dir);
+        self
+    }
+
+    /// Enable the native `ima_api` tool with the given credential directory
+    /// (e.g. `/data/ima`, which holds `client_id` and `api_key`).
+    pub fn with_ima(mut self, config: ima::ImaConfig) -> Self {
+        self.ima = Some(config);
         self
     }
 
@@ -219,6 +256,11 @@ impl ToolDispatcher {
             "read_table_cells" => self.read_table_cells(call).await,
             "kb_search" => self.kb_search(call).await,
             "legal_search" => self.legal_search(call).await,
+            "list_skills" => self.list_skills().await,
+            "read_skill" => self.read_skill(call).await,
+            "read_skill_file" => self.read_skill_file(call).await,
+            "ima_api" => self.ima_api(call).await,
+            "ima_upload_to_kb" => self.ima_upload_to_kb(call).await,
             unknown => Err(PacgateError::ToolNotFound {
                 name: unknown.to_string(),
             }),
@@ -545,6 +587,159 @@ impl ToolDispatcher {
 
         Ok(serde_json::json!({ "results": results, "count": results.len() }))
     }
+
+    fn skills_root(&self) -> Result<&PathBuf> {
+        self.skills_dir.as_ref().ok_or_else(|| {
+            PacgateError::ToolNotFound {
+                name: "skills catalog is not configured (PACGATE_SKILLS_DIR unset)".to_string(),
+            }
+        })
+    }
+
+    async fn list_skills(&self) -> Result<serde_json::Value> {
+        let root = self.skills_root()?;
+        let skills = skills::list_skills_in(root);
+        Ok(serde_json::json!({ "skills": skills, "count": skills.len() }))
+    }
+
+    async fn read_skill(&self, call: &ToolCall) -> Result<serde_json::Value> {
+        let root = self.skills_root()?;
+        let name = call
+            .arguments
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| PacgateError::ValidationError("name is required".to_string()))?;
+        let detail = skills::read_skill_in(root, name).map_err(skill_error)?;
+        Ok(serde_json::to_value(detail)?)
+    }
+
+    async fn read_skill_file(&self, call: &ToolCall) -> Result<serde_json::Value> {
+        let root = self.skills_root()?;
+        let name = call
+            .arguments
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| PacgateError::ValidationError("name is required".to_string()))?;
+        let path = call
+            .arguments
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| PacgateError::ValidationError("path is required".to_string()))?;
+        // An explicit "SKILL.md" request is served by the skill read itself.
+        if path == "SKILL.md" {
+            let detail = skills::read_skill_in(root, name).map_err(skill_error)?;
+            return Ok(serde_json::json!({
+                "name": detail.name,
+                "path": "SKILL.md",
+                "content": detail.skill_md,
+                "truncated": false,
+            }));
+        }
+        let file = skills::read_skill_file_in(root, name, path).map_err(skill_error)?;
+        Ok(serde_json::to_value(file)?)
+    }
+
+    async fn ima_api(&self, call: &ToolCall) -> Result<serde_json::Value> {
+        let config = self.ima.as_ref().ok_or_else(|| PacgateError::ToolNotFound {
+            name: "ima_api (IMA is not configured)".to_string(),
+        })?;
+        let api_path = call
+            .arguments
+            .get("api_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PacgateError::ValidationError("缺少必需参数：apiPath。".to_string())
+            })?;
+        let body = match call.arguments.get("body") {
+            None | Some(serde_json::Value::Null) => serde_json::json!({}),
+            Some(value) => value.clone(),
+        };
+        let reply = ima::call(config, api_path, &body)
+            .await
+            .map_err(|e| PacgateError::ValidationError(e.to_string()))?;
+        // IMA reports business errors as HTTP 200 with a non-zero `code`.
+        // Surface them as tool errors so the loop counts the call as failed and
+        // the model sees `{"error": ...}` instead of a silent "success".
+        if let Some(code) = reply.get("code").and_then(|v| v.as_i64()) {
+            if code != 0 {
+                let msg = reply
+                    .get("msg")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("IMA returned a non-zero code");
+                return Err(PacgateError::ValidationError(format!(
+                    "IMA {api_path} returned code {code}: {msg}"
+                )));
+            }
+        }
+        Ok(reply)
+    }
+
+    /// Upload one bundled skill asset (e.g. `pacgate-legal-quotation` +
+    /// `assets/pacgate-logo.png`) to the user's IMA knowledge base.
+    ///
+    /// The bytes come ONLY from the read-only skill seeds: matter documents
+    /// are egress-gated (`pacgate-api/src/egress.rs`) and must not leave
+    /// through this tool. See `ima_upload.rs` for the wire contract.
+    async fn ima_upload_to_kb(&self, call: &ToolCall) -> Result<serde_json::Value> {
+        let config = self.ima.as_ref().ok_or_else(|| PacgateError::ToolNotFound {
+            name: "ima_upload_to_kb (IMA is not configured)".to_string(),
+        })?;
+        let root = self.skills_root()?;
+        let str_arg = |key: &str| -> Result<&str, PacgateError> {
+            call.arguments
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| PacgateError::ValidationError(format!("{key} is required")))
+        };
+        let skill = str_arg("skill")?;
+        let path = str_arg("path")?;
+        let knowledge_base_id = str_arg("knowledge_base_id")?;
+        let folder_id = call
+            .arguments
+            .get("folder_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let keep_both = call
+            .arguments
+            .get("keep_both")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let file_name = path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PacgateError::ValidationError("path must name a file".to_string()))?;
+
+        let bytes = skills::read_skill_binary_in(root, skill, path, ima_upload::MAX_UPLOAD_BYTES)
+            .map_err(skill_error)?;
+        let reply = ima_upload::upload_bytes(
+            config,
+            &ima_upload::UploadRequest {
+                knowledge_base_id,
+                folder_id,
+                file_name,
+                bytes: &bytes,
+                keep_both,
+            },
+        )
+        .await
+        .map_err(|e| PacgateError::ValidationError(e.to_string()))?;
+        Ok(reply)
+    }
+}
+
+fn skill_error(error: skills::SkillError) -> PacgateError {
+    match error {
+        skills::SkillError::Io(path, message) => {
+            PacgateError::StorageError(format!("could not read {path}: {message}"))
+        }
+        other => PacgateError::ValidationError(other.to_string()),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -700,6 +895,64 @@ pub fn tool_definitions() -> Vec<OaiTool> {
                     "doc_type":    { "type": "string", "description": "Optional: law, case, regulation, filing, registry" },
                     "limit":       { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "connector":   { "type": "string", "description": "Optional: search a specific connector (courtlistener, sec_edgar, gleif, yuandian, pkulaw, qcc)" }
+                }
+            }),
+        ),
+        oai_tool(
+            "list_skills",
+            "List the bundled default legal skills installed in this deployment (百宸 legal-docx, 百宸 quotation, ima-skill and the other read-only seeds). Returns each skill's name, description and file count. Call this first when the user names a skill in Chinese (百宸报价技能 -> pacgate-legal-quotation, 百宸文档格式 -> baichen-legal-docx, IMA/知识库/笔记 -> ima-skill).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+        oai_tool(
+            "read_skill",
+            "Read a bundled skill's SKILL.md (its instructions) and the list of support files. Use before acting on a request that matches a skill, instead of telling the user the skill is missing.",
+            serde_json::json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Skill directory name from list_skills, e.g. baichen-legal-docx, pacgate-legal-quotation, ima-skill" }
+                }
+            }),
+        ),
+        oai_tool(
+            "read_skill_file",
+            "Read one text support file from a bundled skill (references, guides, examples, templates in JSON). Binary files (DOCX, PNG) are refused with an error.",
+            serde_json::json!({
+                "type": "object",
+                "required": ["name", "path"],
+                "properties": {
+                    "name": { "type": "string", "description": "Skill directory name" },
+                    "path": { "type": "string", "description": "Relative path inside the skill, e.g. references/core.md or knowledge-base/GUIDE.md" }
+                }
+            }),
+        ),
+        oai_tool(
+            "ima_api",
+            "Call the user's IMA (ima.qq.com) OpenAPI: notes and knowledge bases in the user's IMA account. This is NOT the local matter corpus - use kb_search for matter documents. Pass api_path exactly as documented in ima-skill (e.g. openapi/wiki/v1/search_knowledge_base, openapi/note/v1/list_note) and body as a JSON object. Returns IMA's JSON reply; code 0 is success, a non-zero code with msg is IMA's own reason - read msg and report it, do not retry the same call. To add a FILE or IMAGE to a knowledge base use ima_upload_to_kb instead: it performs the whole gate (preflight, repeated-name check, create_media, signed COS upload, add_knowledge) that cannot be done with ima_api alone, because the file bytes must be PUT to Tencent COS with the temporary credential create_media returns.",
+            serde_json::json!({
+                "type": "object",
+                "required": ["api_path"],
+                "properties": {
+                    "api_path": { "type": "string", "description": "One of: openapi/note/v1/{list_note,list_notebook,search_note,get_doc_content,import_doc,append_doc} or openapi/wiki/v1/{search_knowledge_base,get_knowledge_base,get_knowledge_list,search_knowledge,check_repeated_names,create_media,add_knowledge,import_urls,get_media_info,get_addable_knowledge_base_list}" },
+                    "body": { "type": "object", "description": "JSON request body per the skill GUIDE (e.g. {\"query\":\"\",\"cursor\":\"\",\"limit\":20} for search_knowledge_base)" }
+                }
+            }),
+        ),
+        oai_tool(
+            "ima_upload_to_kb",
+            "Upload a bundled skill asset (an image such as a logo, or a template file) into the user's IMA (ima.qq.com) knowledge base. Runs the ima-skill file-upload gate natively - preflight (type, size, image signature), check_repeated_names, create_media, signed COS upload of the original bytes, add_knowledge - because the Rust lane has no node to run cos-upload.cjs. The source is a file inside a bundled read-only skill seed (skill + relative path, e.g. skill=\"pacgate-legal-quotation\", path=\"assets/pacgate-logo.png\"); matter documents are NOT uploadable through this tool (egress gate). First resolve the target knowledge_base_id with ima_api openapi/wiki/v1/search_knowledge_base (or get_addable_knowledge_base_list and ask the user when the target is unclear). If the name already exists the tool refuses and tells you to ask the user; retry with keep_both=true only after the user chooses to keep both (the title then gets a _YYYYMMDDHHmmss suffix - never rename silently). Returns {added, title, media_type, size, knowledge_base_id, media_id}; report the knowledge base NAME and the title, not the internal ids.",
+            serde_json::json!({
+                "type": "object",
+                "required": ["skill", "path", "knowledge_base_id"],
+                "properties": {
+                    "skill": { "type": "string", "description": "Skill directory name from list_skills, e.g. pacgate-legal-quotation" },
+                    "path": { "type": "string", "description": "Relative path of the file inside the skill, e.g. assets/pacgate-logo.png (the file name becomes the knowledge title verbatim)" },
+                    "knowledge_base_id": { "type": "string", "description": "Target IMA knowledge base id from ima_api search_knowledge_base / get_addable_knowledge_base_list" },
+                    "folder_id": { "type": "string", "description": "Optional target folder id inside the knowledge base; omit for the root" },
+                    "keep_both": { "type": "boolean", "description": "Only after the user chose to keep both copies of a repeated name: append _YYYYMMDDHHmmss to the title" }
                 }
             }),
         ),
@@ -2248,9 +2501,27 @@ mod tests {
         assert!(is_mutating_tool("generate_docx"));
         assert!(is_mutating_tool("edit_document"));
         assert!(is_mutating_tool("replicate_document"));
+        assert!(is_mutating_tool("ima_api"));
+        assert!(is_mutating_tool("ima_upload_to_kb"));
         assert!(!is_mutating_tool("read_document"));
         assert!(!is_mutating_tool("list_documents"));
+        assert!(!is_mutating_tool("list_skills"));
+        assert!(!is_mutating_tool("read_skill"));
+        assert!(!is_mutating_tool("read_skill_file"));
         assert!(!is_mutating_tool("unknown"));
+    }
+
+    #[test]
+    fn the_catalogue_offers_the_skills_and_ima_tools() {
+        let names: Vec<String> = tool_definitions()
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect();
+        for expected in ["list_skills", "read_skill", "read_skill_file", "ima_api", "ima_upload_to_kb"] {
+            assert!(names.iter().any(|n| n == expected), "missing {expected}; got {names:?}");
+        }
+        // The original eleven stay in place.
+        assert_eq!(names.len(), 16, "got {names:?}");
     }
 
     #[test]
@@ -3599,6 +3870,424 @@ mod tests {
             "a failed call must not report resolved arguments; got {:?}",
             failed_turn.tool_calls_resolved
         );
+    }
+
+    // ── Bundled legal skills + IMA in the Rust legal-journey lane ────────────
+    //
+    // Before 2026-12-29 the in-process agent loop offered only document/KB tools:
+    // the 百宸 skills and IMA existed in deer-flow's sandbox lane only, so a call
+    // through /api/chat or /api/workflows/:id/execute could not see or reach them.
+
+    fn bundled_skills_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../deploy/client-bundle/deer-flow-skills")
+    }
+
+    fn skills_and_ima_dispatcher(skills_dir: PathBuf, ima: ima::ImaConfig) -> ToolDispatcher {
+        let (d, _, _) = scope_tracking_dispatcher(MatterId(uuid::Uuid::nil()));
+        d.with_skills_dir(skills_dir).with_ima(ima)
+    }
+
+    #[tokio::test]
+    async fn the_agent_can_list_and_open_the_bundled_legal_skills() {
+        if !bundled_skills_dir().is_dir() {
+            return;
+        }
+        let dispatcher = skills_and_ima_dispatcher(
+            bundled_skills_dir(),
+            ima::ImaConfig::new(std::env::temp_dir().join("pacgate-test-unused-ima")),
+        );
+
+        let listed = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-list".into(),
+                tool_name: "list_skills".into(),
+                arguments: serde_json::json!({}),
+            })
+            .await;
+        assert!(!listed.is_error, "list_skills failed: {}", listed.content);
+        let names: Vec<&str> = listed.content["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        for expected in ["baichen-legal-docx", "pacgate-legal-quotation", "ima-skill"] {
+            assert!(names.contains(&expected), "missing {expected}; got {names:?}");
+        }
+
+        let skill = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-read".into(),
+                tool_name: "read_skill".into(),
+                arguments: serde_json::json!({ "name": "pacgate-legal-quotation" }),
+            })
+            .await;
+        assert!(!skill.is_error, "read_skill failed: {}", skill.content);
+        assert!(skill.content["skill_md"].as_str().unwrap().contains("pacgate-legal-quotation"));
+        let files: Vec<&str> = skill.content["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.as_str())
+            .collect();
+        assert!(files.iter().any(|f| *f == "assets/pacgate-logo.png"), "files: {files:?}");
+
+        let guide = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-file".into(),
+                tool_name: "read_skill_file".into(),
+                arguments: serde_json::json!({ "name": "ima-skill", "path": "knowledge-base/GUIDE.md" }),
+            })
+            .await;
+        assert!(!guide.is_error, "read_skill_file failed: {}", guide.content);
+        assert!(guide.content["content"].as_str().unwrap().contains("search_knowledge_base"));
+
+        let bad = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-bad".into(),
+                tool_name: "read_skill".into(),
+                arguments: serde_json::json!({ "name": "../etc" }),
+            })
+            .await;
+        assert!(bad.is_error, "traversal must be refused: {}", bad.content);
+    }
+
+    #[tokio::test]
+    async fn skills_and_ima_report_unconfigured_instead_of_pretending() {
+        let (d, _, _) = scope_tracking_dispatcher(MatterId(uuid::Uuid::nil()));
+        let skills = d
+            .dispatch(&ToolCall {
+                id: "c1".into(),
+                tool_name: "list_skills".into(),
+                arguments: serde_json::json!({}),
+            })
+            .await;
+        assert!(skills.is_error);
+        assert!(skills.content.to_string().contains("PACGATE_SKILLS_DIR"));
+
+        let ima = d
+            .dispatch(&ToolCall {
+                id: "c2".into(),
+                tool_name: "ima_api".into(),
+                arguments: serde_json::json!({ "api_path": "openapi/wiki/v1/search_knowledge_base" }),
+            })
+            .await;
+        assert!(ima.is_error);
+        assert!(ima.content.to_string().contains("IMA is not configured"));
+    }
+
+    #[tokio::test]
+    async fn ima_api_reports_missing_credentials_and_non_zero_codes_as_tool_errors() {
+        let cred_dir = std::env::temp_dir().join(format!("pacgate-ima-nocred-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        for k in ["IMA_CLIENT_ID", "IMA_OPENAPI_CLIENTID", "IMA_API_KEY", "IMA_OPENAPI_APIKEY"] {
+            std::env::remove_var(k);
+        }
+        let dispatcher = skills_and_ima_dispatcher(
+            bundled_skills_dir(),
+            ima::ImaConfig::new(&cred_dir),
+        );
+
+        let missing_path = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-nopath".into(),
+                tool_name: "ima_api".into(),
+                arguments: serde_json::json!({}),
+            })
+            .await;
+        assert!(missing_path.is_error);
+        assert!(
+            missing_path.content.to_string().contains("缺少必需参数：apiPath。"),
+            "missing apiPath must name the argument: {}",
+            missing_path.content
+        );
+
+        let no_creds = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-nocred".into(),
+                tool_name: "ima_api".into(),
+                arguments: serde_json::json!({
+                    "api_path": "openapi/wiki/v1/search_knowledge_base",
+                    "body": { "query": "", "cursor": "", "limit": 1 }
+                }),
+            })
+            .await;
+        assert!(no_creds.is_error);
+        assert!(
+            no_creds.content.to_string().contains("未找到 IMA 凭证"),
+            "missing credentials must report the skill's remedy: {}",
+            no_creds.content
+        );
+        std::fs::remove_dir_all(&cred_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ima_api_succeeds_through_a_mock_endpoint_and_surfaces_business_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let cred_dir = std::env::temp_dir().join(format!("pacgate-ima-ok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::write(cred_dir.join("client_id"), "cid").unwrap();
+        std::fs::write(cred_dir.join("api_key"), "key").unwrap();
+
+        // Two replies: the first call succeeds (code 0), the second is IMA's
+        // "missing parameter" business error (code -100, HTTP 200).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_inner = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = vec![0u8; 65536];
+                let _ = stream.read(&mut buf);
+                let n = hits_inner.fetch_add(1, Ordering::SeqCst);
+                let body = if n == 0 {
+                    r#"{"code":0,"msg":"ok","data":{"knowledge_base_list":[]}}"#
+                } else {
+                    r#"{"code":-100,"msg":"缺少必需参数：apiPath。"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dispatcher = skills_and_ima_dispatcher(
+            bundled_skills_dir(),
+            ima::ImaConfig::new(&cred_dir).with_base_url(format!("http://127.0.0.1:{port}")),
+        );
+
+        let ok = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-ok".into(),
+                tool_name: "ima_api".into(),
+                arguments: serde_json::json!({
+                    "api_path": "openapi/wiki/v1/search_knowledge_base",
+                    "body": { "query": "", "cursor": "", "limit": 1 }
+                }),
+            })
+            .await;
+        assert!(!ok.is_error, "IMA code 0 must be a successful tool result: {}", ok.content);
+        assert_eq!(ok.content["code"], serde_json::json!(0));
+
+        let biz = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-biz".into(),
+                tool_name: "ima_api".into(),
+                arguments: serde_json::json!({ "api_path": "openapi/note/v1/list_note", "body": {} }),
+            })
+            .await;
+        assert!(biz.is_error, "a non-zero IMA code must be a tool error: {}", biz.content);
+        let text = biz.content.to_string();
+        assert!(text.contains("-100"), "{text}");
+        assert!(text.contains("缺少必需参数：apiPath。"), "{text}");
+
+        let refused = dispatcher
+            .dispatch(&ToolCall {
+                id: "c-refused".into(),
+                tool_name: "ima_api".into(),
+                arguments: serde_json::json!({ "api_path": "openapi/check_skill_update", "body": {} }),
+            })
+            .await;
+        assert!(refused.is_error, "non-allowlisted path must be refused: {}", refused.content);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "refused paths must not reach the network");
+
+        std::fs::remove_dir_all(&cred_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ima_upload_to_kb_reads_a_bundled_asset_and_reports_unconfigured_or_refused_sources() {
+        // Unconfigured IMA: a named error, like every other optional tool.
+        let (base, _, _) = scope_tracking_dispatcher(MatterId(uuid::Uuid::nil()));
+        let unconfigured = base
+            .dispatch(&ToolCall {
+                id: "u0".into(),
+                tool_name: "ima_upload_to_kb".into(),
+                arguments: serde_json::json!({
+                    "skill": "pacgate-legal-quotation",
+                    "path": "assets/pacgate-logo.png",
+                    "knowledge_base_id": "kb_1"
+                }),
+            })
+            .await;
+        assert!(unconfigured.is_error);
+        assert!(unconfigured.content.to_string().contains("IMA is not configured"), "{}", unconfigured.content);
+
+        if !bundled_skills_dir().is_dir() {
+            return;
+        }
+
+        // Source guard: only files inside a skill seed, never a matter document
+        // or a traversal, and only preflight-valid images. These refusals all
+        // happen BEFORE any network call, so a dead base URL is enough here.
+        let dispatcher = skills_and_ima_dispatcher(
+            bundled_skills_dir(),
+            ima::ImaConfig::new(std::env::temp_dir().join("pacgate-test-unused-ima-upload"))
+                .with_base_url("http://127.0.0.1:1"),
+        );
+        let traversal = dispatcher
+            .dispatch(&ToolCall {
+                id: "u1".into(),
+                tool_name: "ima_upload_to_kb".into(),
+                arguments: serde_json::json!({
+                    "skill": "pacgate-legal-quotation",
+                    "path": "../ima-skill/assets/x.png",
+                    "knowledge_base_id": "kb_1"
+                }),
+            })
+            .await;
+        assert!(traversal.is_error, "traversal must be refused: {}", traversal.content);
+        assert!(traversal.content.to_string().contains("invalid skill file path"), "{}", traversal.content);
+
+        let not_an_image = dispatcher
+            .dispatch(&ToolCall {
+                id: "u2".into(),
+                tool_name: "ima_upload_to_kb".into(),
+                arguments: serde_json::json!({
+                    "skill": "pacgate-legal-quotation",
+                    "path": "references/core.md",
+                    "knowledge_base_id": "kb_1"
+                }),
+            })
+            .await;
+        // A markdown reference is uploadable in principle (media_type 7), so it
+        // reaches the network and fails there. What must NOT happen is a panic or
+        // a false success.
+        assert!(not_an_image.is_error, "unreachable IMA must be a tool error: {}", not_an_image.content);
+
+        let missing_arg = dispatcher
+            .dispatch(&ToolCall {
+                id: "u3".into(),
+                tool_name: "ima_upload_to_kb".into(),
+                arguments: serde_json::json!({ "skill": "pacgate-legal-quotation", "path": "assets/pacgate-logo.png" }),
+            })
+            .await;
+        assert!(missing_arg.is_error);
+        assert!(missing_arg.content.to_string().contains("knowledge_base_id is required"), "{}", missing_arg.content);
+    }
+
+    #[tokio::test]
+    async fn ima_upload_to_kb_performs_the_full_upload_gate_against_mock_ima_and_cos() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        if !bundled_skills_dir().is_dir() {
+            return;
+        }
+        let cred_dir = std::env::temp_dir().join(format!("pacgate-ima-upload-dispatch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::write(cred_dir.join("client_id"), "cid-upload-dispatch").unwrap();
+        std::fs::write(cred_dir.join("api_key"), "key-upload-dispatch").unwrap();
+
+        fn read_req(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let header_end;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    return (String::from_utf8_lossy(&buf).to_string(), Vec::new());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + len {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            (head, buf[header_end..buf.len().min(header_end + len)].to_vec())
+        }
+
+        // Mock IMA
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ima_port = listener.local_addr().unwrap().port();
+        let ima_paths: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paths_seen = ima_paths.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (head, _) = read_req(&mut stream);
+                let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").trim_start_matches('/').to_string();
+                let reply = match path.as_str() {
+                    "openapi/wiki/v1/check_repeated_names" => r#"{"code":0,"msg":"success","data":{"results":[{"name":"pacgate-logo.png","is_repeated":false}]}}"#.to_string(),
+                    "openapi/wiki/v1/create_media" => r#"{"code":0,"msg":"success","data":{"media_id":"img_dispatch_1","cos_credential":{"token":"tmp-token","secret_id":"AKIDmock","secret_key":"mock-secret","start_time":"1000","expired_time":"2000","appid":"1","bucket_name":"b","region":"accelerate","custom_domain":"","cos_key":"5/p/logo.png"}}}"#.to_string(),
+                    "openapi/wiki/v1/add_knowledge" => r#"{"code":0,"msg":"success","data":{"media_id":"img_dispatch_1"}}"#.to_string(),
+                    _ => r#"{"code":-100,"msg":"unexpected"}"#.to_string(),
+                };
+                paths_seen.lock().unwrap().push(path);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        // Mock COS
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cos_port = listener.local_addr().unwrap().port();
+        let cos_puts: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let puts_seen = cos_puts.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (_head, body) = read_req(&mut stream);
+                puts_seen.lock().unwrap().push(body);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+
+        let dispatcher = skills_and_ima_dispatcher(
+            bundled_skills_dir(),
+            ima::ImaConfig::new(&cred_dir)
+                .with_base_url(format!("http://127.0.0.1:{ima_port}"))
+                .with_cos_endpoint(format!("http://127.0.0.1:{cos_port}")),
+        );
+        let result = dispatcher
+            .dispatch(&ToolCall {
+                id: "u-ok".into(),
+                tool_name: "ima_upload_to_kb".into(),
+                arguments: serde_json::json!({
+                    "skill": "pacgate-legal-quotation",
+                    "path": "assets/pacgate-logo.png",
+                    "knowledge_base_id": "kb_1"
+                }),
+            })
+            .await;
+        assert!(!result.is_error, "upload failed: {}", result.content);
+        assert_eq!(result.content["added"], serde_json::json!(true));
+        assert_eq!(result.content["title"], serde_json::json!("pacgate-logo.png"));
+        assert_eq!(result.content["media_type"], serde_json::json!(9));
+        assert_eq!(result.content["size"], serde_json::json!(7233));
+        assert_eq!(*ima_paths.lock().unwrap(), vec![
+            "openapi/wiki/v1/check_repeated_names".to_string(),
+            "openapi/wiki/v1/create_media".to_string(),
+            "openapi/wiki/v1/add_knowledge".to_string(),
+        ]);
+        let puts = cos_puts.lock().unwrap();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].len(), 7233, "COS received the whole bundled logo");
+        assert_eq!(&puts[0][..8], &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+        std::fs::remove_dir_all(&cred_dir).ok();
     }
 
     #[tokio::test]

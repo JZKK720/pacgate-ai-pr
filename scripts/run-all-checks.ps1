@@ -1024,6 +1024,17 @@ $liveStackGates = @(
     # test-pdf-freshness-mutations.ps1 records: a gate whose only evidence is a green
     # run has not been tested at all.
     'scripts/test-coherence-mutations.ps1'
+    # THE MUTATION-HARNESS RECOVERY, registered 2026-12-29.
+    #
+    # scripts/lib/mutation-harness.ps1 auto-recovers from an interrupted run by
+    # restoring `.git/mutation-guard-backup`. The backup is a byte snapshot of the
+    # tree as it was WHEN THAT RUN STARTED, so a leftover backup from an earlier
+    # session "restored" old bytes over every legitimate edit made since. It
+    # happened on 2026-12-29: the coherence mutation suite restored a stale
+    # install.ps1 and erased the installer dirty-guard fix. The harness now
+    # journals the mutated bytes and refuses unless disk still matches; this
+    # gate asserts the four recovery cases against the REAL harness.
+    'scripts/test-mutation-harness-recovery.ps1'
     # THE STALE-LITERAL GUARD, registered 2026-11-23 while fixing exactly this class.
     #
     # Plan 035 §7.2 said this was "worth adding when someone next touches the gate

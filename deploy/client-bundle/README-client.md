@@ -85,6 +85,35 @@ The other seven are the existing playbooks and helpers: `deliverable-docx`,
 - `pacgate-api` must be a build that carries `/api/skills` (0.3.28+). An older
   image answers 404 to those routes and the MCP/qm skill tools report the
   upstream error until it is updated.
+- The core service's own agent lane (`POST /api/chat`, `POST /api/chat/stream`,
+  `POST /api/workflows/:id/execute`) exposes the same seeds and IMA to the model
+  as five more tools: `list_skills`, `read_skill`, `read_skill_file`, `ima_api`
+  and `ima_upload_to_kb` (plus the existing eleven). `ima_api` is the Rust port
+  of `ima_api.cjs` - it reads the same `data/ima/client_id` and
+  `data/ima/api_key` files (mounted at `/data/ima` in `pacgate-api`, because
+  both compose files already bind `./data:/data`) and calls `https://ima.qq.com`
+  directly, so it works in the slim API image that has no node, python or curl.
+  It is limited to the documented note and knowledge-base endpoints, and it is
+  classed as a mutating tool because some of those endpoints write to the
+  user's IMA account. `ima_upload_to_kb` is the native knowledge-base upload
+  gate for a file inside a bundled skill seed (e.g. an image such as the
+  quotation logo): preflight (type, size, image signature), repeated-name
+  check (refuses and asks the user; `keep_both` appends a timestamp), `create_media`,
+  the signed COS upload of the original bytes, then `add_knowledge`. It is the
+  Rust equivalent of running `preflight-check.cjs` + `cos-upload.cjs` in the
+  deer-flow sandbox; matter documents are not uploadable through it (the
+  document egress gate still applies). The IMA temporary-URL endpoints
+  (`mcp_cloud_agent/*`) need an IMA cloud session and are not used - with local
+  credentials they answer `session ID is required`; images go into a NOTE as
+  inline data URLs (`note-images.cjs`, deer-flow lane) or into a KNOWLEDGE BASE
+  as uploaded files. Missing credentials answer with the same "未找到 IMA 凭证"
+  message; this lane generates Word output only through `generate_docx`
+  (structured JSON) - the bundled skills' own branded scripts run in the
+  deer-flow lane, not inside `pacgate-api`. This wiring needs an image built
+  after 0.3.29 (the next release tag).
+- Redistribution of the bundled `ima-skill` (upstream 1.1.10, no upstream
+  LICENSE/NOTICE file): accepted by the operator for this bundle on 2026-12-29;
+  the notice is `deer-flow-skills/THIRD-PARTY-NOTICES.md`.
 
 ## Setting up qm (co-working workspace)
 

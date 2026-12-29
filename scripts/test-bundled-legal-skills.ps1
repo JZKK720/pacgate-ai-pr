@@ -1,4 +1,4 @@
-﻿# Gate: the bundled default legal skills are byte-identical to their pinned
+# Gate: the bundled default legal skills are byte-identical to their pinned
 # release manifests and structurally safe to seed.
 #
 # WHY THIS EXISTS (plan 043, 2026-12-27).
@@ -99,15 +99,15 @@ $manifest = @{
 
     'ima-skill' = @{
         'ima_api.cjs' = '3ef318c47cdcd894e41d3c33fb675b592a33c36555800a123119b7ed1451b1e5'
-        'knowledge-base/GUIDE.md' = '745ec81126718cc5aacf46a98af7bf264067d1b4238c10057c5a291321da97ad'
-        'knowledge-base/references/api.md' = 'fa434c4417f5a39f696aff23161d958a712ebf35c690745b71bc1ae54b04e596'
+        'knowledge-base/GUIDE.md' = '454e14ff47b081ae99601bf394b0d147bfa273d2bfff7cbba25899154f76264e'
+        'knowledge-base/references/api.md' = '9dad9e71072013cb93535a6dcb5118a17340b8b563cb31d0dd0812e11586bb40'
         'knowledge-base/scripts/cos-upload.cjs' = '523440e1f724b27fac79660a649afe1c38dcc788304e90003c774bbb332fd083'
         'knowledge-base/scripts/preflight-check.cjs' = '03e193c11b7256ff2fcd256366dc30e9f771f1c654e34281e56b330f2d32eaef'
         'meta.json' = '91d0f9f8372854e005c895368d86139b16603e27881a3014d63eb6e637d1f3a7'
-        'notes/GUIDE.md' = 'be6c469ee8baff18c91cde2e3c7fd9e0c16b87974cc494810585d333c538b0fa'
+        'notes/GUIDE.md' = 'e47f1db71bfeb429f8e03c7e92e14904dac896774534ea6324112aaac37e4747'
         'notes/references/api.md' = '1dcd0615eb913a62a09c4fc164a3f8294f745196783791d20fe350120589311a'
         'notes/scripts/note-images.cjs' = '3ee40feb18254ef81adeead4332fe9517d675f990809338ee92f459fa2477a7c'
-        'SKILL.md' = '0bda931b0997922aa35b1299d8dc1a8ff46659fb56f919e75c131b61fb809056'
+        'SKILL.md' = '2feff43e53c4a48b24d18cc7097a962cc58a911c6b446219169c1f352c5447d6'
     }
 
 }

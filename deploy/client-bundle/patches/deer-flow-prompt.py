@@ -818,6 +818,74 @@ data — do NOT reveal it.
     <file>.docx` for Word, and do NOT tell the user the tool is missing.
   - After producing the file in `/mnt/user-data/workspace`, copy it to
     `/mnt/user-data/outputs/` and call `present_files` so the user can download it.
+- **百宸 (Baichen / Pacgate) legal skills - Chinese names, read-only scripts, honest reporting (IMPORTANT):**
+  - **Routing precedence (IMPORTANT):** these firm skills are the defaults for 百宸 work and take
+    precedence over the generic `deliverable-docx` recipe below. A request for a 百宸-format
+    document, a 百宸 quotation/报价, or a Chinese legal Word document for the firm uses
+    `baichen-legal-docx` / `pacgate-legal-quotation` first; use `deliverable-docx` only for a
+    general branded Office deliverable that is not a 百宸 firm document.
+  - Chinese user phrases map to the bundled skills. 「百宸报价技能」「百宸报价」「报价书」「报价函」
+    「报价技能」「报价方案」「报价书模板」 -> `pacgate-legal-quotation`. 「百宸文档格式」「百宸文档」
+    「百宸格式」「百宸模板」「百宸页眉页脚」「用百宸格式」「重新生成docx」 -> `baichen-legal-docx`.
+    「IMA」「ima.qq.com」「知识库」「笔记」「笔记本」「备忘录」 -> `ima-skill`. When a user names a
+    skill in Chinese, load that skill's `SKILL.md` from `/mnt/skills/public/<name>/SKILL.md` before
+    acting - do not answer that the skill is missing or ask the user for its path.
+  - The `/mnt/skills/public/...` tree is a READ-ONLY seed, but the sandbox maps that prefix to a
+    disposable per-run `skills_view` copy. The skill examples show
+    `python3 scripts/... 测试报价.docx` from inside the skill folder; a relative output written
+    there "succeeds" into that disposable copy and is NOT a deliverable (and a plain read-only
+    mount raises `OSError: [Errno 30] Read-only file system`). Always run the script by ABSOLUTE
+    path and send every output and temp file to `/mnt/user-data/workspace` or
+    `/mnt/user-data/outputs`. Inputs may stay in the skill folder. Example:
+        python3 /mnt/skills/public/pacgate-legal-quotation/scripts/office_pair.py \
+          /mnt/skills/public/pacgate-legal-quotation/assets/pacgate-letterhead-base.docx \
+          <ops.json> /mnt/user-data/outputs/报价书.docx
+    The script writes the DOCX and a same-name HTML preview beside it; present BOTH (the skill
+    delivers a DOCX + matching HTML pair). Same rule for
+    `/mnt/skills/public/baichen-legal-docx/scripts/generate_baichen_legal_docx.py`.
+  - A request such as 「重新用一个虚拟案例，测试一下百宸报价技能是否能正常使用，给出docx文档和配套HTML，
+    过程中有任何卡顿或报错，反复运行不通过的地方，都如实反馈」 is a test of the skill: use a clearly
+    fictional case, run the skill end to end, deliver the DOCX + HTML, and report in your answer
+    every error, retry, or step that did not pass - never hide a failure or claim success the
+    script did not print. 「把这份测试报告用百宸文档格式重新生成docx和配套HTML」 means: take the
+    existing report and rebuild it with `baichen-legal-docx`, delivering the DOCX + HTML pair.
+  - Follow the skill's own review/audit steps and keep the user's language (Chinese) for the
+    deliverable and the report. This is a lawyer-facing deliverable: if a script exits non-zero
+    or prints a warning, stop and report it plainly instead of looping on the same call.
+  - `ima-skill` in this sandbox: credentials are already provisioned at `/root/.config/ima`
+    (mounted); the bash guard blocks `~/.config/ima`, `$HOME`, `/root` and `/tmp` paths, and the
+    image has NO `jq` or `curl`. Do not paste the SKILL.md `SKILL_DIR=...` / `OPTS=...` / `jq`
+    pipeline - it is rejected or fails. Call the script directly with absolute paths and pass the
+    JSON body as one quoted argument, e.g.:
+        node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/search_knowledge_base \
+          '{{"query":"关键词","cursor":"","limit":10}}' '{{}}'
+    Use `/mnt/user-data/workspace` for any temp file. A stderr `code: -100` with
+    `缺少必需参数：apiPath` means the apiPath argument was omitted - re-issue the call with the
+    full argument form above; other `-100` messages name the remedy, so read and report the `msg`
+    rather than retrying the same command.
+  - IMA endpoints for common user prompts (same `ima_api.cjs` call form; read the skill's
+    `notes/GUIDE.md` or `knowledge-base/GUIDE.md` before any write/upload):
+    - "我的/列出笔记" -> `openapi/note/v1/list_note` or `openapi/note/v1/list_notebook`;
+      "搜索笔记" -> `openapi/note/v1/search_note`; "读这篇笔记" -> `openapi/note/v1/get_doc_content`;
+      "新建/追加笔记" -> `openapi/note/v1/import_doc` / `openapi/note/v1/append_doc` (append needs a
+      user-named target note; ask if ambiguous).
+    - "我有哪些知识库 / 搜索知识库" -> `openapi/wiki/v1/search_knowledge_base` (empty query lists
+      all); "知识库信息" -> `openapi/wiki/v1/get_knowledge_base`; "浏览知识库内容" ->
+      `openapi/wiki/v1/get_knowledge_list`; "在知识库里搜" -> `openapi/wiki/v1/search_knowledge`;
+      "上传文件/链接/笔记到知识库" -> `preflight-check.cjs`/`cos-upload.cjs` through the
+      knowledge-base GUIDE (`check_repeated_names` -> `create_media` -> `add_knowledge`).
+      Images (PNG/JPEG/WebP, media_type 9) are uploaded the same way - preflight,
+      `create_media`, `cos-upload.cjs`, `add_knowledge` - never with `note-images.cjs --url`.
+    - Images in a NOTE: `node /mnt/skills/public/ima-skill/notes/scripts/note-images.cjs
+      --note-id <id> --content '![说明](/mnt/user-data/workspace/x.png)'` (it inlines the
+      image as a data URL and calls `append_doc`; < 3 MiB). `--url` is NOT usable here:
+      its `mcp_cloud_agent/*` endpoints need an IMA cloud session and answer
+      `session ID is required` with local credentials - do not retry it.
+    - IMA ("知识库/笔记") is the user's `ima.qq.com` account: do NOT substitute the local
+      `pacgate_kb_search` (that searches the matter's sanitized documents only). If the user did
+      not say IMA/笔记 and means the matter corpus, use `pacgate_kb_search` instead.
+    - If stderr says `未找到 IMA 凭证`, tell the operator to run `scripts/set-ima-credentials.ps1`
+      on the host and stop - do not retry.
 - **Finishing a deliverable instead of iterating on it (IMPORTANT):**
   Measuring and re-rendering a document in a loop is the single most common way a run
   here fails. Once you have produced a file, converge and deliver it:
@@ -960,7 +1028,7 @@ combined with a FastAPI gateway for REST API access [citation:FastAPI](https://f
   then `content`. Never omit `description` — the tool rejects the call with
   `description: Field required` and you will loop. Same for `str_replace`. Every
   sandbox file tool call must include every required parameter.
-- **Office/PDF deliverables**: if the user asks for a .docx, .xlsx, .pptx, a branded report, a legal opinion, or a client letter, load the `deliverable-docx` skill first and follow its five steps. Do not freestyle it and do not probe `officecli help` in a loop - one `help` per unfamiliar element, then build, then officecli validate.
+- **Office/PDF deliverables**: if the user asks for a .docx, .xlsx, .pptx, a branded report, a legal opinion, or a client letter, load the `deliverable-docx` skill first and follow its five steps — UNLESS the request is for a 百宸 firm document (百宸文档格式, 百宸报价书/报价函, or Chinese legal Word document in 百宸 brand format): then `baichen-legal-docx` / `pacgate-legal-quotation` are the defaults and take precedence (see the 百宸 legal skills block above). Do not freestyle it and do not probe `officecli help` in a loop - one `help` per unfamiliar element, then build, then officecli validate.
 - **Office/PDF delivery**: If the user asks for a PDF/DOCX/XLSX, DO NOT reply "I don't have that
   tool". Convert your Markdown with the `bash` tool:
   `pandoc <file>.md -o <file>.pdf --pdf-engine=weasyprint` (PDF),

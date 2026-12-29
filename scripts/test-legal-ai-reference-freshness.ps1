@@ -56,7 +56,19 @@ Write-Host '=== the three legal-AI-reference artefacts agree with their source =
 foreach ($p in @($renderer, $content)) {
     if (-not (Test-Path $p)) { Write-Host "`nCANNOT CHECK: missing $p" -ForegroundColor Yellow; exit 2 }
 }
-$python = Get-Command python -ErrorAction SilentlyContinue
+# Interpreter discovery mirrors scripts/test-adapter-python.ps1: the repo venv
+# first (it is what the render tooling and bump-release-version.ps1 use and
+# carries python-docx, reportlab and PyMuPDF), then PATH. Pinning bare `python`
+# pointed at a system interpreter that has none of them, so the PDF readback
+# silently degraded to CANNOT CHECK.
+$python = $null
+$candidates = @('.venv/Scripts/python.exe', '.venv/bin/python', 'python', 'python3')
+foreach ($c in $candidates) {
+    $cmd = if ($c -match '[\\/]') { if (Test-Path $c) { Get-Command (Resolve-Path $c).Path -ErrorAction SilentlyContinue } } else { Get-Command $c -ErrorAction SilentlyContinue }
+    if (-not $cmd) { continue }
+    $python = $cmd.Source
+    break
+}
 if (-not $python) { Write-Host "`nCANNOT CHECK: python not available" -ForegroundColor Yellow; exit 2 }
 
 # ── S1: all three artefacts exist ─────────────────────────────────────────────
@@ -93,7 +105,7 @@ print(pick[:120])
 '@
 $sentinelFile = Join-Path ([System.IO.Path]::GetTempPath()) 'lfar-sentinel.py'
 Set-Content -Path $sentinelFile -Value $probe -Encoding utf8
-$sentinel = & python $sentinelFile 2>&1 | Select-Object -Last 1
+$sentinel = & $python $sentinelFile 2>&1 | Select-Object -Last 1
 Remove-Item $sentinelFile -Force -ErrorAction SilentlyContinue
 
 if (-not $sentinel -or $sentinel -eq 'NO_SENTINEL') {
@@ -127,7 +139,9 @@ print(mod.artifact_text(pathlib.Path(sys.argv[1])))
     foreach ($pair in @(@{ Path = $docxPath; Label = '.docx' }, @{ Path = $pdfPath; Label = '.pdf' })) {
         if ($pair.Label -eq '.pdf' -and $SkipPdf) { Cannot 'PDF check skipped (-SkipPdf)'; continue }
         if (-not (Test-Path $pair.Path)) { continue }
-        $txt = & python $extractFile $pair.Path 2>&1 | Out-String
+        # -W ignore: the optional PDF extractor's deprecation warning on stderr
+        # would otherwise be merged into the text and counted as content.
+        $txt = & $python -W ignore $extractFile $pair.Path 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0 -or $txt.Length -lt 100) {
             Cannot "could not extract text from $($pair.Label)"
             continue

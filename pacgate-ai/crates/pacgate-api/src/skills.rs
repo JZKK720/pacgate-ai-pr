@@ -10,185 +10,38 @@
 //! Layout mirrors the DeerFlow skills root: each immediate subdirectory that
 //! contains a `SKILL.md` is one skill; anything else is ignored.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use axum::{
     extract::{Path as AxumPath, State},
     Json,
 };
-use serde::{Deserialize, Serialize};
+use pacgate_agent::skills::{self, SkillDetail, SkillSummary};
 
 use crate::{error::ApiError, state::AppState};
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SkillSummary {
-    pub name: String,
-    pub description: String,
-    pub path: String,
-    pub file_count: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SkillDetail {
-    pub name: String,
-    pub description: String,
-    pub path: String,
-    pub skill_md: String,
-    pub files: Vec<String>,
-}
 
 fn skills_root(state: &AppState) -> Option<&PathBuf> {
     state.config.skills_dir.as_ref()
 }
 
-/// Parse `name` and `description` out of a SKILL.md frontmatter block.
-///
-/// Handles plain scalars and YAML block scalars (`|` / `>`), which is what
-/// the bundled seeds use (`ima-skill` ships a `|` description).
-fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
-    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = body.lines();
-    let first = lines.next().unwrap_or("");
-    if first.trim() != "---" {
-        return (None, None);
-    }
-    let mut fm = Vec::new();
-    for line in lines {
-        if line.trim() == "---" {
-            break;
+fn map_skill_error(error: skills::SkillError) -> ApiError {
+    match error {
+        skills::SkillError::InvalidName
+        | skills::SkillError::InvalidFilePath(_)
+        | skills::SkillError::Binary(_) => ApiError::bad_request(error.to_string()),
+        skills::SkillError::NotFound(_) | skills::SkillError::FileNotFound(_, _) => {
+            ApiError::not_found(error.to_string())
         }
-        fm.push(line);
+        // Only the upload path sets a byte cap; the text reader truncates instead.
+        skills::SkillError::TooLarge(_, _, _) => ApiError::bad_request(error.to_string()),
+        skills::SkillError::Io(_, _) => ApiError::internal(error.to_string()),
     }
-    let raw = fm.join("\n");
-    // Minimal frontmatter reader: `key: value`, `key: |` / `>` block scalars,
-    // and quoted plain scalars. That is everything the bundled seeds use
-    // (`name`, `description`, `metadata`). A line that does not start at
-    // column 0 (indented continuation) is ignored for the two fields we need.
-    let mut name: Option<String> = None;
-    let mut description: Option<String> = None;
-    let mut lines = raw.lines().peekable();
-    while let Some(line) = lines.next() {
-        let Some((key, rest)) = line.split_once(':') else { continue };
-        if key != "name" && key != "description" {
-            continue;
-        }
-        let value = rest.trim();
-        let resolved = if value == "|" || value == ">" || value == "|-" || value == ">-" {
-            let mut parts: Vec<String> = Vec::new();
-            while let Some(next) = lines.peek() {
-                if next.starts_with(' ') || next.starts_with('\t') {
-                    parts.push(next.trim().to_string());
-                    lines.next();
-                } else if next.trim().is_empty() {
-                    lines.next();
-                } else {
-                    break;
-                }
-            }
-            parts.join("\n")
-        } else {
-            value.trim_matches('"').trim_matches('\'').to_string()
-        };
-        let resolved = resolved.trim().to_string();
-        if resolved.is_empty() {
-            continue;
-        }
-        if key == "name" {
-            name = Some(resolved);
-        } else {
-            description = Some(resolved);
-        }
-    }
-    (name, description)
-}
-
-fn collect_files(dir: &Path) -> Vec<String> {
-    fn walk(root: &Path, current: &Path, out: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(current) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(rel) = path.strip_prefix(root) else { continue };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str.starts_with('.') {
-                continue;
-            }
-            if path.is_dir() {
-                walk(root, &path, out);
-            } else {
-                out.push(rel_str);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, dir, &mut out);
-    out.sort();
-    out
-}
-
-fn is_safe_skill_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// Pure catalog read over a skills root: returns every immediate subdirectory
-/// that has a readable `SKILL.md` with a `name` in its frontmatter.
-fn list_skills_in(root: &Path) -> Vec<SkillSummary> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let skill_md = dir.join("SKILL.md");
-        let Ok(text) = std::fs::read_to_string(&skill_md) else { continue };
-        let (name, description) = parse_frontmatter(&text);
-        let Some(name) = name else { continue };
-        out.push(SkillSummary {
-            name,
-            description: description.unwrap_or_default(),
-            path: dir
-                .strip_prefix(root)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default(),
-            file_count: collect_files(&dir).len(),
-        });
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
-/// Pure read of one skill under a skills root.
-fn read_skill_in(root: &Path, name: &str) -> Result<SkillDetail, ApiError> {
-    if !is_safe_skill_name(name) {
-        return Err(ApiError::bad_request("invalid skill name"));
-    }
-    let dir = root.join(name);
-    let skill_md = dir.join("SKILL.md");
-    if !skill_md.is_file() {
-        return Err(ApiError::not_found(format!("skill '{name}' not found")));
-    }
-    let text = std::fs::read_to_string(&skill_md)
-        .map_err(|e| ApiError::internal(format!("could not read SKILL.md: {e}")))?;
-    let (parsed_name, description) = parse_frontmatter(&text);
-    Ok(SkillDetail {
-        name: parsed_name.unwrap_or_else(|| name.to_string()),
-        description: description.unwrap_or_default(),
-        path: name.to_string(),
-        skill_md: text,
-        files: collect_files(&dir),
-    })
 }
 
 /// `GET /api/skills` — list the bundled skills.
 pub async fn list_skills(State(state): State<AppState>) -> Result<Json<Vec<SkillSummary>>, ApiError> {
     Ok(Json(match skills_root(&state) {
-        Some(root) => list_skills_in(root),
+        Some(root) => skills::list_skills_in(root),
         None => Vec::new(),
     }))
 }
@@ -201,7 +54,9 @@ pub async fn get_skill(
     let Some(root) = skills_root(&state) else {
         return Err(ApiError::not_found("skills directory is not configured"));
     };
-    read_skill_in(root, &name).map(Json)
+    skills::read_skill_in(root, &name)
+        .map(Json)
+        .map_err(map_skill_error)
 }
 
 #[cfg(test)]
@@ -221,7 +76,7 @@ mod tests {
             // A crate-only checkout (no bundle) is not a failure of this code.
             return;
         }
-        let skills = list_skills_in(&root);
+        let skills = skills::list_skills_in(&root);
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         for expected in [
             "baichen-legal-docx",
@@ -248,13 +103,13 @@ mod tests {
         if !root.is_dir() {
             return;
         }
-        let q = read_skill_in(&root, "pacgate-legal-quotation").unwrap();
+        let q = skills::read_skill_in(&root, "pacgate-legal-quotation").unwrap();
         assert_eq!(q.name, "pacgate-legal-quotation");
         assert!(q.skill_md.contains("pacgate-legal-quotation"));
         assert!(q.files.iter().any(|f| f == "assets/pacgate-logo.png"), "files: {:?}", q.files);
         assert!(q.files.len() >= 21, "expected 21 files, got {}", q.files.len());
 
-        let ima = read_skill_in(&root, "ima-skill").unwrap();
+        let ima = skills::read_skill_in(&root, "ima-skill").unwrap();
         assert!(ima.files.iter().any(|f| f == "knowledge-base/GUIDE.md"), "files: {:?}", ima.files);
     }
 
@@ -264,8 +119,25 @@ mod tests {
         if !root.is_dir() {
             return;
         }
-        assert!(matches!(read_skill_in(&root, "no-such-skill"), Err(e) if e.status == axum::http::StatusCode::NOT_FOUND));
-        assert!(matches!(read_skill_in(&root, "../etc"), Err(e) if e.status == axum::http::StatusCode::BAD_REQUEST));
+        let missing = read_skill_in(&root, "no-such-skill").map_err(map_skill_error).unwrap_err();
+        assert_eq!(missing.status, axum::http::StatusCode::NOT_FOUND);
+        let unsafe_name = read_skill_in(&root, "../etc").map_err(map_skill_error).unwrap_err();
+        assert_eq!(unsafe_name.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    fn read_skill_in(
+        root: &PathBuf,
+        name: &str,
+    ) -> Result<SkillDetail, skills::SkillError> {
+        skills::read_skill_in(root, name)
+    }
+
+    fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
+        skills::parse_frontmatter(text)
+    }
+
+    fn is_safe_skill_name(name: &str) -> bool {
+        skills::is_safe_skill_name(name)
     }
 
     #[test]
@@ -288,5 +160,34 @@ mod tests {
         assert!(!is_safe_skill_name("../secrets"));
         assert!(!is_safe_skill_name("a/b"));
         assert!(!is_safe_skill_name(""));
+    }
+
+    /// The Rust legal-journey lane (in-process agent loop) must receive the
+    /// skills root and IMA configuration. Reading the assembled source is crude,
+    /// but — like the router-placement tests in lib.rs — it is what catches the
+    /// wiring being dropped while the handlers and tools still pass their own
+    /// unit tests (the 2026-12-28 field gap: /api/skills existed, the agent loop
+    /// could not see a single skill or call IMA).
+    #[test]
+    fn main_wires_skills_and_ima_into_the_agent_dispatcher() {
+        const MAIN: &str = include_str!("main.rs");
+        let chain_start = MAIN
+            .find("ToolDispatcher::new(")
+            .expect("main must build the ToolDispatcher");
+        let chain = &MAIN[chain_start..];
+        let chain_end = chain.find("Arc::new(dispatcher)").unwrap_or(chain.len());
+        let chain = &chain[..chain_end];
+        assert!(
+            chain.contains(".with_ima("),
+            "the in-process agent loop must receive IMA config or ima_api is unconfigured"
+        );
+        assert!(
+            chain.contains("with_skills_dir("),
+            "the in-process agent loop must receive PACGATE_SKILLS_DIR or list_skills is unconfigured"
+        );
+        assert!(
+            MAIN.contains("IMA_CONFIG_DIR"),
+            "IMA credential dir must be overridable and default to /data/ima"
+        );
     }
 }

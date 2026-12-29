@@ -40,6 +40,32 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from);
+    // Native IMA client for the Rust legal-journey lane (ima_api tool). Same
+    // credential files deer-flow's ima-skill reads: pacgate-api mounts
+    // ./data/ima at /data/ima; IMA_CONFIG_DIR overrides, HOME/.config/ima is
+    // the non-container fallback. Missing files are not an error here - the
+    // tool reports the skill's own "未找到 IMA 凭证" message when called.
+    let ima_config_dir = std::env::var("IMA_CONFIG_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let data_ima = std::path::PathBuf::from("/data/ima");
+            data_ima.is_dir().then_some(data_ima)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".config/ima"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("/root/.config/ima"));
+    let mut ima_config = pacgate_agent::ima::ImaConfig::new(ima_config_dir);
+    if let Some(base_url) = std::env::var("IMA_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        ima_config = ima_config.with_base_url(base_url);
+    }
     // Ollama base URL used by BOTH the LLM router and the RAG embedding
     // service. In containerized deployments this must be host-reachable
     // (e.g. http://host.docker.internal:11434) — localhost would point at
@@ -284,16 +310,23 @@ async fn main() -> anyhow::Result<()> {
             None => Arc::new(EmptyKbStore),
         };
 
-        Arc::new(
-            ToolDispatcher::new(
-                doc_store.clone(),
-                Arc::new(YamlWorkflowStore {
-                    dir: config.workflows_dir.clone(),
-                }),
-                kb_store,
-            )
-            .with_search_router(search.clone()),
+        // Bundled legal skills + IMA for the in-process agent loop (the Rust
+        // legal-journey lane behind /api/chat and /api/workflows/:id/execute).
+        // Without these the loop could neither see the 百宸 skills / ima-skill
+        // nor call IMA, and answered that they were missing.
+        let mut dispatcher = ToolDispatcher::new(
+            doc_store.clone(),
+            Arc::new(YamlWorkflowStore {
+                dir: config.workflows_dir.clone(),
+            }),
+            kb_store,
         )
+        .with_search_router(search.clone())
+        .with_ima(ima_config);
+        if let Some(skills) = config.skills_dir.clone() {
+            dispatcher = dispatcher.with_skills_dir(skills);
+        }
+        Arc::new(dispatcher)
     };
     let agent_loop = Arc::new(AgentLoop::new(router.clone(), dispatcher.clone()));
 

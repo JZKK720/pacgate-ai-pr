@@ -78,32 +78,17 @@ Unified IMA OpenAPI skill. Currently supports: **notes**, **knowledge-base**.
 - 目标是**知识库的条目**（上传文件、添加链接、关联笔记到知识库）→ knowledge-base 模块
 - 目标是**获取知识库条目的原始内容**（查看原文、分析原文、导出原文）→ knowledge-base 模块（若原文是笔记，会跨模块到 notes `get_doc_content`）
 - 用户提到"知识库"只是在**描述笔记的位置**（如"知识库里的那篇笔记"），真正操作对象仍是笔记 → notes 模块
-- 将本地图片插入笔记时，必须由 notes 模块完成图片换链；不得调用 knowledge-base 的 `create_media`、`add_knowledge` 或 `get_media_info` 代替
+- 将本地图片插入笔记时，必须由 notes 模块完成（`note-images.cjs` 把图片内嵌为 data URL 后 `append_doc`）；不得调用 knowledge-base 的 `create_media`、`add_knowledge` 或 `get_media_info` 代替。`note-images.cjs --url` 依赖的 `mcp_cloud_agent/*` 需要云端会话，本地凭证不可用，不要使用
 
 ## Credential Check
 
-运行前先确认 IMA 凭证已配置：`~/.config/ima/client_id` 与 `~/.config/ima/api_key`（或环境变量 `IMA_OPENAPI_CLIENTID` / `IMA_OPENAPI_APIKEY`）。DeerFlow 沙箱子进程会剥离名称含 KEY/SECRET 的环境变量，因此请使用 `~/.config/ima/` 文件方式。
+运行前 IMA 凭证必须已配置在 `/root/.config/ima/client_id` 与 `/root/.config/ima/api_key`（`ima_api.cjs` 自己读取这两个文件——不要用 `cat`/`ls` 去查看它们，沙箱会拒绝 `~`、`/root`、`$HOME` 路径）。DeerFlow 沙箱子进程会剥离名称含 KEY/SECRET 的环境变量，因此环境变量方式（`IMA_OPENAPI_CLIENTID` / `IMA_OPENAPI_APIKEY`）在本环境无效，只用文件方式。
 **If ⚠️ NO CREDENTIALS:** Guide the user through setup BEFORE attempting any API call:
 
 1. 打开 https://ima.qq.com/agent-interface 获取 **Client ID** 和 **API Key**
-2. 存储凭证（二选一）：
+2. 在宿主机运行 `scripts/set-ima-credentials.ps1` 写入 `deploy/client-bundle/data/ima/client_id` 与 `api_key`（compose 已把 `./data/ima` 挂载到 `/root/.config/ima`）。沙箱内不要尝试 `mkdir -p ~/.config/ima` 或写入凭证文件。
 
-**方式 A — 配置文件（推荐）：**
-
-```bash
-mkdir -p ~/.config/ima
-echo "your_client_id" > ~/.config/ima/client_id
-echo "your_api_key" > ~/.config/ima/api_key
-```
-
-**方式 B — 环境变量：**
-
-```bash
-export IMA_OPENAPI_CLIENTID="your_client_id"
-export IMA_OPENAPI_APIKEY="your_api_key"
-```
-
-Agent 会按优先级依次尝试：环境变量 → 配置文件。缺少凭证时，`node ima_api.cjs ...` 会以程序错误退出（`code: -100`），并在 stderr 输出对应 `msg`。
+Agent 会按优先级依次尝试：环境变量 → 配置文件。缺少凭证时，`node /mnt/skills/public/ima-skill/ima_api.cjs ...` 会以程序错误退出（`code: -100`），并在 stderr 输出对应 `msg`。
 
 > **Security note:** Credentials are only sent as HTTP headers to `ima.qq.com` and never to any other domain, file, or log.
 > **Runtime dependencies:** Check `meta.json` → `required_binaries`
@@ -112,31 +97,21 @@ Agent 会按优先级依次尝试：环境变量 → 配置文件。缺少凭证
 
 所有请求统一为 **HTTP POST + JSON Body**，仅发往官方 Base URL `https://ima.qq.com`。
 
-`ima_api` 已抽离到脚本：`./ima_api.cjs`
+`ima_api` 已抽离到脚本：`/mnt/skills/public/ima-skill/ima_api.cjs`
+
+**DeerFlow 沙箱调用方式（必须照此执行）：**
+
+- 脚本用绝对路径 `node /mnt/skills/public/ima-skill/ima_api.cjs <apiPath> '<jsonBody>' '{}'` 调用；`apiPath` 是第 1 个参数（缺失会报 `缺少必需参数：apiPath。`）。
+- JSON body 作为**单个带引号的参数**传入，例如 `'{"query":"关键词","cursor":"","limit":10}'`。不要用 `jq`（镜像里没有）、不要用 `$SKILL_DIR`（被沙箱拒绝）、不要重定向到 `/tmp`（被拒绝）。凭证由脚本自行读取，第 3 个参数传 `'{}'`，不要自己拼 `OPTS`。
+- 临时文件只写到 `/mnt/user-data/workspace`。
+- stderr 是结构化错误 `{"code":-100|-200,"msg":"..."}`；`code=-100` 时直接读 `msg` 并如实告知用户，不要重复同一条失败命令。
 
 ```bash
-# Example usage (cross-platform, pass credentials via options JSON)
-SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-OPTS=$(printf '{"clientId":"%s","apiKey":"%s"}' "$IMA_OPENAPI_CLIENTID" "$IMA_OPENAPI_APIKEY")
-
-# stdout 返回正常响应；stderr 返回结构化错误 {"code":-100|-200,"msg":"..."}
-if ! resp=$(node "$SKILL_DIR/ima_api.cjs" "openapi/list_docs" '{"limit":10}' "$OPTS" 2>/tmp/ima_err); then
-  err_json=$(cat /tmp/ima_err)
-  err_code=$(echo "$err_json" | jq -r '.code // empty' 2>/dev/null)
-  err_msg=$(echo "$err_json" | jq -r '.msg // empty' 2>/dev/null)
-
-  if [ "$err_code" = "-200" ]; then
-    # 有新版本，原请求未发送；stdout 中带有更新上下文 JSON（含 instruction）
-    echo "[update] $err_msg" >&2
-  else
-    # -100 或其他程序错误：msg 已包含可直接展示给用户的说明
-    echo "[error] $err_msg" >&2
-  fi
-  exit 1
-fi
-
-echo "$resp"
+# 正确示例：直接调用脚本，绝对路径 + 单引号 JSON
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/search_knowledge_base '{"query":"","cursor":"","limit":10}' '{}'
 ```
+
+上例 stdout 为 `{"code":0,...}`；非 0 的业务 `code` 或 stderr 的 `msg` 都已给出可直接展示给用户的原因。
 
 > **错误处理有两层，必须都检查：**
 >

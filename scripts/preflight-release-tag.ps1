@@ -185,6 +185,33 @@ if (Test-Path $upstream) {
     else { Warn 'officecli upstream currency could not be resolved (no output)' }
 }
 else { Warn 'scripts/check-officecli-upstream.ps1 missing - cannot verify the document engine is current' }
+
+# 10. the installer's dirty-tree guard must not count UNTRACKED files.
+#
+# WHY THIS EXISTS. commit f6b5b2f (chore(release): 0.3.26, 2026-12-18) changed
+# `$dirty = @(git status --porcelain --untracked-files=no)` back to
+# `$dirty = @(git status --porcelain)` while the comment three lines above it
+# still said the flag is what narrows the check. The release gate run at the
+# time did not include scripts/test-install-repo-pull.ps1, so it shipped in
+# 0.3.26, 0.3.27, 0.3.28 and 0.3.29: on any client box with one untracked file
+# (an `upgrade-snapshot-*` from the runbook, a scratch file), `install.ps1
+# -Update` silently skipped the repo refresh, updated only images, and the
+# bind-mounted patches / config / skills stayed at the old release. That is the
+# field report of "full stack versions are not equal".
+#
+# The full behaviour test is scripts/test-install-repo-pull.ps1 (38 assertions);
+# this is the cheap release-time assertion that the flag is still present, so
+# the same one-line revert cannot be tagged again.
+$installerTxt = Get-Content 'deploy/client-bundle/install.ps1' -Raw
+$dirtyGuard = [regex]::Match($installerTxt, '(?m)^\s*\$dirty\s*=\s*@\(git status --porcelain[^\r\n]*\)')
+if ($dirtyGuard.Success -and $dirtyGuard.Value -match '--untracked-files=no') {
+    Ok 'install.ps1 dirty-tree guard ignores untracked files (--untracked-files=no)'
+} elseif ($dirtyGuard.Success) {
+    Bad "install.ps1 dirty-tree guard counts untracked files again: '$($dirtyGuard.Value.Trim())' - restore --untracked-files=no (the 0.3.26-0.3.29 regression; run scripts/test-install-repo-pull.ps1)"
+} else {
+    Bad 'install.ps1 has no $dirty = @(git status --porcelain ...) guard - the repo-refresh guard moved or was removed; run scripts/test-install-repo-pull.ps1'
+}
+
 if ($fail -eq 0) {
     Write-Host 'PRE-FLIGHT PASSED - safe to tag' -ForegroundColor Green
     Write-Host "  release commit: $head"

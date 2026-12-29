@@ -218,6 +218,30 @@ out["hint_below"] = mw._pacgate_context_hint(
 out["hint_above"] = mw._pacgate_context_hint(
     [HumanMessage(content="word " * int(36000 * 0.92 / per_word))])
 
+# ── R12c-e: the hint is framework text, not a visible user turn ─────────────
+# Before 2026-12-26 the hint shipped as a bare HumanMessage. The gateway
+# renders such a message as a user turn (clients saw "<context-pressure>97%
+# ..." in chat), and is_genuine_user_message treated it as the user's latest
+# request, so turn-scoped middlewares keyed on the hint instead of the
+# request. It was also appended once per before_model call while the band
+# held, leaving stale copies in the budget it warns about.
+_pressure = [HumanMessage(content="word " * int(36000 * 0.92 / per_word))]
+_hint_res = mw._pacgate_hint_result({"messages": _pressure})
+_hint_msg = _hint_res["messages"][-1]
+out["hint_hidden"] = _hint_msg.additional_kwargs.get("hide_from_ui") is True
+out["hint_is_genuine"] = m.is_genuine_user_message(_hint_msg)
+out["hint_first_len"] = len(_hint_res["messages"])
+_old_hint = HumanMessage(
+    content="<context-pressure>old</context-pressure>",
+    name="pacgate_context_hint", id="hint-old-1",
+    additional_kwargs={"hide_from_ui": True},
+)
+_refreshed = mw._pacgate_hint_result({"messages": [*_pressure, _old_hint]})
+out["hint_refresh_kinds"] = [type(x).__name__ for x in _refreshed["messages"]]
+out["hint_refresh_old_id"] = getattr(_refreshed["messages"][0], "id", None)
+out["hint_refresh_new_hidden"] = _refreshed["messages"][-1].additional_kwargs.get("hide_from_ui") is True
+out["hint_refresh_new_text"] = _refreshed["messages"][-1].content
+
 # ── R13: fold telemetry ─────────────────────────────────────────────────────
 import os, tempfile, json as _json
 tmp = os.path.join(tempfile.mkdtemp(), "fold.jsonl")
@@ -308,6 +332,23 @@ print(json.dumps(out))
     check("R12b the pressure hint FIRES above the band",
           isinstance(res["hint_above"], str) and "context-pressure" in res["hint_above"]
           and "fold budget used" in res["hint_above"], repr(res["hint_above"])[:300])
+
+    # ── R12c-e: the hint stays invisible and does not accumulate ────────────
+    check("R12c the pressure hint is hidden from the UI and is not a user turn",
+          res.get("hint_hidden") is True and res.get("hint_is_genuine") is False,
+          f"hide_from_ui={res.get('hint_hidden')!r} genuine_user={res.get('hint_is_genuine')!r} "
+          "(without hide_from_ui the gateway renders it as a user message and "
+          "turn-scoped middlewares key on it)")
+    check("R12d a fresh hint is emitted alone, with no stray removals",
+          res.get("hint_first_len") == 1, f"messages={res.get('hint_first_len')!r}")
+    check("R12e an existing hint is REPLACED, not duplicated, on the next model call",
+          res.get("hint_refresh_kinds") == ["RemoveMessage", "HumanMessage"]
+          and res.get("hint_refresh_old_id") == "hint-old-1"
+          and res.get("hint_refresh_new_hidden") is True
+          and "context-pressure" in (res.get("hint_refresh_new_text") or ""),
+          f"kinds={res.get('hint_refresh_kinds')!r} old_id={res.get('hint_refresh_old_id')!r} "
+          "(- one stale hint copy per model call while the band holds inflates "
+          "the very budget the hint warns about)")
 
     # ── R13: fold telemetry is the sensor the hint needs ────────────────────
     row = res["fold_row"] or {}

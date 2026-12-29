@@ -19,6 +19,21 @@
 # indistinguishable from an undetectable defect, and silently treating it as a
 # pass is exactly how a check becomes decoration.
 
+function Test-MutationBackupStale {
+    # Was the leftover backup from a run interrupted BEFORE it finished writing
+    # `manifest.json`? The writer builds the dir (New-Item) and then writes
+    # f1.bin..fn.bin and manifest.json last, so a directory with no manifest is
+    # an abandoned PRE-MUTATION snapshot: no file was touched, nothing needs
+    # restoring, and deleting it is safe. A dir WITH a manifest is a different
+    # thing - a run that died mid-mutation - and is handled by the recovery
+    # path inside Invoke-MutationSuite, not here.
+    param([Parameter(Mandatory)][string]$BackupPath)
+
+    $manifest = Join-Path $BackupPath 'manifest.json'
+    if (Test-Path -LiteralPath $manifest) { return $false }
+    return (Test-Path -LiteralPath $BackupPath)
+}
+
 function Invoke-MutationSuite {
     [CmdletBinding()]
     param(
@@ -120,9 +135,42 @@ function Invoke-MutationSuite {
     elseif (-not (Test-Path -LiteralPath $gitDir)) { $gitDir = Join-Path $repoRoot '.git' }
     $backupPath = Join-Path $gitDir 'mutation-guard-backup'
     $recoveredManifest = Join-Path $backupPath 'manifest.json'
+    $journalPath = Join-Path $backupPath 'journal.json'
     if (Test-Path -LiteralPath $recoveredManifest) {
-        Write-Host '  [recover] a previous mutation run was interrupted; restoring from its backup' -ForegroundColor Yellow
+        # A previous run died MID-MUTATION: its backup holds the pre-mutation
+        # bytes of the files it was about to corrupt. Restore them only when the
+        # on-disk bytes are still the exact residue that dead run wrote (its
+        # journal records the sha256 of the mutated bytes). If the file was
+        # legitimately edited after the crash, restoring the old snapshot would
+        # silently erase that work - which is what happened on 2026-12-29, when
+        # an old backup overwrote a fresh install.ps1 fix. In that case refuse
+        # and make the operator decide, instead of picking the stale bytes.
+        Write-Host '  [recover] leftover mutation backup found; checking whether disk still holds the mutated bytes' -ForegroundColor Yellow
         $recovered = Get-Content -LiteralPath $recoveredManifest -Raw | ConvertFrom-Json
+        $journal = $null
+        if (Test-Path -LiteralPath $journalPath) {
+            try { $journal = Get-Content -LiteralPath $journalPath -Raw | ConvertFrom-Json } catch { $journal = $null }
+        }
+        $mismatched = @()
+        foreach ($prop in $recovered.PSObject.Properties) {
+            $orig = $prop.Name
+            $bin = $prop.Value
+            if (-not ((Test-Path -LiteralPath $orig) -and (Test-Path -LiteralPath $bin))) { continue }
+            $pristine = [System.IO.File]::ReadAllText($bin)
+            $onDisk = [System.IO.File]::ReadAllText($orig)
+            if ($onDisk -eq $pristine) { continue }   # untouched by the dead run
+            $onDiskHash = [System.BitConverter]::ToString(
+                [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($onDisk))
+            ).Replace('-', '').ToLowerInvariant()
+            $recorded = if ($journal -and $journal.PSObject.Properties.Match($orig).Count -gt 0) { $journal.$orig } else { $null }
+            if (-not $recorded -or $recorded -ne $onDiskHash) { $mismatched += (Split-Path $orig -Leaf) }
+        }
+        if ($mismatched.Count -gt 0) {
+            throw ("Stale mutation backup at '$backupPath' was NOT restored: $($mismatched -join ', ') " +
+                   "has changed since that run was interrupted, so restoring the old snapshot would erase " +
+                   "current edits. Inspect `git diff -- $($mismatched -join ' ')`, keep the bytes you want, then " +
+                   "delete '$backupPath' and re-run.")
+        }
         foreach ($prop in $recovered.PSObject.Properties) {
             $orig = $prop.Name
             $bin = $prop.Value
@@ -136,11 +184,12 @@ function Invoke-MutationSuite {
         # pristine bytes, not the mutated ones that were on disk a moment ago.
         foreach ($p in $guard) { $snapshots[$p] = [System.IO.File]::ReadAllBytes($p) }
     }
-    elseif (Test-Path -LiteralPath $backupPath) {
-        # Marker dir exists but the manifest is gone - a partial write we cannot
-        # trust. This is the one case still worth refusing on.
-        throw ("A previous mutation run left an unreadable backup at '$backupPath' (no manifest). " +
-               "Delete it and restore any guarded file with `git checkout -- <file>` before re-running.")
+    elseif (Test-MutationBackupStale -BackupPath $backupPath) {
+        # A dir with no manifest is an abandoned PRE-mutation snapshot: written
+        # before any file was touched, so there is nothing to restore. Remove it
+        # and carry on with the current (legitimate) disk contents.
+        Write-Host '  [recover] discarding an empty leftover mutation backup (previous run died before mutating)' -ForegroundColor Yellow
+        Remove-Item -LiteralPath $backupPath -Recurse -Force -ErrorAction SilentlyContinue
     }
     New-Item -ItemType Directory -Path $backupPath -Force | Out-Null
     $manifest = @{}
@@ -159,6 +208,18 @@ function Invoke-MutationSuite {
 
     function Restore-All {
         foreach ($k in $snapshots.Keys) { [System.IO.File]::WriteAllBytes($k, $snapshots[$k]) }
+    }
+
+    function Set-MutationJournal([string]$Path, [string]$MutatedText) {
+        $hash = [System.BitConverter]::ToString(
+            [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($MutatedText))
+        ).Replace('-', '').ToLowerInvariant()
+        $existing = @{}
+        if (Test-Path -LiteralPath $journalPath) {
+            try { (Get-Content -LiteralPath $journalPath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $existing[$_.Name] = $_.Value } } catch { }
+        }
+        $existing[$Path] = $hash
+        $existing | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $journalPath -Encoding UTF8
     }
 
     try {
@@ -192,6 +253,10 @@ function Invoke-MutationSuite {
                 $mutated = $body.Replace($m.From, $m.To)
             }
 
+            # Journal the exact mutated bytes BEFORE writing them, so a run
+            # killed here leaves proof of what it wrote and recovery can tell
+            # its own residue from edits made later.
+            Set-MutationJournal -Path $target -MutatedText $mutated
             [System.IO.File]::WriteAllText($target, $mutated)
             try {
                 $out = & pwsh @thisArgs 2>&1 | Out-String

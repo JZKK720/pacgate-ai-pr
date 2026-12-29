@@ -115,7 +115,14 @@ foreach ($line in ($composeTxt -split "`r?`n")) {
         continue
     }
     if (-not $current) { continue }
-    if ($line -match '^\s+image:\s*(?<img>\S+)\s*$')         { $current.Image = $Matches['img'] }
+    if ($line -match '^\s+image:\s*(?<img>\S+)\s*$') {
+        $img = $Matches['img']
+        # `${VAR:-default}` pins are still release pins. laya (a required legal
+        # component) is written this way; reading it as a raw string excluded it
+        # from the comparison entirely, so a stale laya passed this gate.
+        if ($img -match '^\$\{[A-Za-z_][A-Za-z0-9_]*:-(?<default>[^}]+)\}$') { $img = $Matches['default'] }
+        $current.Image = $img
+    }
     if ($line -match '^\s+container_name:\s*(?<cn>\S+)\s*$') { $current.Container = $Matches['cn'] }
 }
 if ($current) { $services += $current }

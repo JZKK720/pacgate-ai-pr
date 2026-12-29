@@ -2,6 +2,13 @@
 
 API base path: `openapi/wiki/v1` — 完整数据结构和接口参数详见 `references/api.md`。
 
+> **DeerFlow 沙箱调用契约（先读）：** 本文件里的 `ima_api "<apiPath>" '<body>'` 是占位简写——沙箱里**没有名为 `ima_api` 的 shell 函数**。实际调用一律写成：
+> `node /mnt/skills/public/ima-skill/ima_api.cjs <apiPath> '<jsonBody>' '{}'`
+> - 第 1 个参数是 apiPath（省略会得到 `缺少必需参数：apiPath。`）；body 是第 2 个单引号包裹的 JSON 参数；第 3 个参数固定 `'{}'`（凭证由脚本从 `/root/.config/ima/` 自读，不要传 `OPTS`）。
+> - 沙箱**没有 `jq`，也没有 `curl`**；`$SKILL_DIR`、`~`、`/tmp`、`mktemp` 都会被路径守卫拒绝。JSON body 直接手写或用 `node -e` 组装；临时文件写到 `/mnt/user-data/workspace`。
+> - 脚本路径一律用绝对路径 `/mnt/skills/public/ima-skill/...`（种子目录只读；沙箱映射到一次性 `skills_view` 副本，写到那里的文件不是交付物）。
+> - stderr 的 JSON `{"code":-100|-200,"msg":"..."}` 或 stdout 非 0 的 `code`/`msg` 都可直接向用户如实说明；不要重复同一条失败命令。
+
 ## 接口决策表
 
 | 用户意图                                      | 调用接口                                                               | 关键参数                                                                                           |
@@ -51,67 +58,53 @@ API base path: `openapi/wiki/v1` — 完整数据结构和接口参数详见 `re
 
 完整流程：原始文件预检 → 重名检查 → 创建媒体 → COS 上传成功门 → 添加知识。
 
+> **沙箱执行说明：** 下面的命令按 DeerFlow 沙箱可执行的形式书写（绝对路径、无 `jq`、无 `curl`、无 `mktemp`，临时文件只写 `/mnt/user-data/workspace`）。`<kb_id>`、`<media_id>`、`<cos_credential.*>` 是上一步响应里的值，手工替换后直接写进 JSON。进程内通道（`pacgate-api`）没有 `node`，改用该通道的 `ima_upload_to_kb` 工具（同样的预检与上传门）。
+
 ```bash
 # ── Step 1: preflight-check.cjs（原始文件预检） ──
 # 有扩展名时自动推断；无扩展名时需传 --content-type
-if ! PREFLIGHT=$(node "$SKILL_DIR/knowledge-base/scripts/preflight-check.cjs" \
-  --file "/path/to/report.pdf"); then
-  echo "$PREFLIGHT" >&2
-  exit 1
-fi
-echo "$PREFLIGHT"
-# pass=false → 终止，将 reason 展示给用户。NEVER ask "want to try?"
+node /mnt/skills/public/ima-skill/knowledge-base/scripts/preflight-check.cjs \
+  --file /mnt/user-data/workspace/report.pdf
+# stdout 为 JSON：pass=false → 终止，将 reason 展示给用户。NEVER ask "want to try?"
+# exit=2 表示文件不存在或参数错误，读 stderr 并如实报告。
 
-# ── Step 2: Extract fields ──
-FILE_NAME=$(echo "$PREFLIGHT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write(d.file_name)")
-FILE_EXT=$(echo "$PREFLIGHT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write(d.file_ext)")
-FILE_SIZE=$(echo "$PREFLIGHT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write(String(d.file_size))")
-MEDIA_TYPE=$(echo "$PREFLIGHT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write(String(d.media_type))")
-CONTENT_TYPE=$(echo "$PREFLIGHT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write(d.content_type)")
+# ── Step 2: 取字段 ──
+# 从上一步 JSON 取 file_name / file_ext / file_size / media_type / content_type。
 
 # ── Step 3: check_repeated_names（重名检查） ──
 # MANDATORY for ALL file uploads (media_type 1/3/4/5/7/9/13/14/15/20/21).
 # is_repeated=true → ask user: keep both (append _YYYYMMDDHHmmss) or cancel.
-CHECK_BODY=$(jq -n --arg name "$FILE_NAME" --argjson media_type "$MEDIA_TYPE" --arg kb_id "<kb_id>" \
-  '{params: [{name: $name, media_type: $media_type}], knowledge_base_id: $kb_id}')
-ima_api "openapi/wiki/v1/check_repeated_names" "$CHECK_BODY"
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/check_repeated_names \
+  '{"params":[{"name":"report.pdf","media_type":1}],"knowledge_base_id":"<kb_id>"}' '{}'
 # folder_id is optional — omit for root, include for subfolder
 
 # ── Step 4: create_media ──
-CREATE_BODY=$(jq -n --arg file_name "$FILE_NAME" --argjson file_size "$FILE_SIZE" \
-  --arg content_type "$CONTENT_TYPE" --arg kb_id "<kb_id>" --arg file_ext "$FILE_EXT" \
-  '{file_name: $file_name, file_size: $file_size, content_type: $content_type,
-    knowledge_base_id: $kb_id, file_ext: $file_ext}')
-CREATE_MEDIA_RESP=$(ima_api "openapi/wiki/v1/create_media" "$CREATE_BODY")
-# Extract media_id and cos_credential fields. code≠0 → terminate.
-# Keep the returned cos_key and credentials only for this upload workflow.
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/create_media \
+  '{"file_name":"report.pdf","file_size":123456,"content_type":"application/pdf","knowledge_base_id":"<kb_id>","file_ext":"pdf"}' '{}'
+# 响应 data.media_id 与 data.cos_credential.{token,secret_id,secret_key,start_time,expired_time,bucket_name,region,cos_key}。
+# code≠0 → terminate。这些临时凭证只用于本次上传，不要记录或复用。
 
 # ── Step 5: cos-upload.cjs（非零退出即停止） ──
 # ⚠️ Large files may exceed default 120s timeout — set --timeout explicitly.
-node "$SKILL_DIR/knowledge-base/scripts/cos-upload.cjs" \
-  --file "/path/to/report.pdf" \
+node /mnt/skills/public/ima-skill/knowledge-base/scripts/cos-upload.cjs \
+  --file /mnt/user-data/workspace/report.pdf \
   --secret-id "<cos_credential.secret_id>" \
   --secret-key "<cos_credential.secret_key>" \
   --token "<cos_credential.token>" \
   --bucket "<cos_credential.bucket_name>" \
   --region "<cos_credential.region>" \
   --cos-key "<cos_credential.cos_key>" \
-  --content-type "$CONTENT_TYPE" \
+  --content-type "application/pdf" \
   --start-time "<cos_credential.start_time>" \
   --expired-time "<cos_credential.expired_time>" \
   --timeout 300000
-# ⛔ 非零退出 → 立即停止，不得调用 add_knowledge。
+# 成功时 stdout 为 "Upload successful (HTTP 200)"。⛔ 非零退出 → 立即停止，不得调用 add_knowledge。
 
 # ── Step 6: add_knowledge（title = file_name） ──
 # ONLY execute if Step 5 succeeded (exit code 0).
 # add_knowledge will verify the file was uploaded — no separate verify step needed.
-ADD_BODY=$(jq -n --argjson media_type "$MEDIA_TYPE" --arg media_id "<media_id>" \
-  --arg title "$FILE_NAME" --arg kb_id "<kb_id>" --arg cos_key "<cos_credential.cos_key>" \
-  --argjson file_size "$FILE_SIZE" \
-  '{media_type: $media_type, media_id: $media_id, title: $title,
-    knowledge_base_id: $kb_id,
-    file_info: {cos_key: $cos_key, file_size: $file_size, file_name: $title}}')
-ima_api "openapi/wiki/v1/add_knowledge" "$ADD_BODY"
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/add_knowledge \
+  '{"media_type":1,"media_id":"<media_id>","title":"report.pdf","knowledge_base_id":"<kb_id>","file_info":{"cos_key":"<cos_credential.cos_key>","file_size":123456,"file_name":"report.pdf"}}' '{}'
 ```
 
 #### 批量上传时的重复处理
@@ -120,7 +113,7 @@ ima_api "openapi/wiki/v1/add_knowledge" "$ADD_BODY"
 
 ```bash
 # 批量重名检查
-ima_api "openapi/wiki/v1/check_repeated_names" '{
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/check_repeated_names '{
   "params": [
     {"name": "report.pdf", "media_type": 1},
     {"name": "slides.pptx", "media_type": 4},
@@ -139,7 +132,7 @@ ima_api "openapi/wiki/v1/check_repeated_names" '{
 ```bash
 # 非文件上传不执行文件重名、媒体创建和 COS 上传步骤
 # import_urls 的 folder_id 必填；根目录传 knowledge_base_id
-ima_api "openapi/wiki/v1/import_urls" '{
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/import_urls '{
   "knowledge_base_id": "<kb_id>",
   "folder_id": "<kb_id>",
   "urls": [
@@ -149,7 +142,7 @@ ima_api "openapi/wiki/v1/import_urls" '{
 }'
 
 # 添加到指定文件夹
-ima_api "openapi/wiki/v1/import_urls" '{
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/import_urls '{
   "knowledge_base_id": "<kb_id>",
   "folder_id": "<folder_id>",
   "urls": ["https://example.com/article"]
@@ -160,7 +153,7 @@ ima_api "openapi/wiki/v1/import_urls" '{
 ### 添加笔记到知识库
 
 ```bash
-ima_api "openapi/wiki/v1/add_knowledge" '{
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/add_knowledge '{
   "media_type": 11,
   "note_info": { "content_id": "<note_id>" },
   "title": "笔记标题",
@@ -176,24 +169,21 @@ URL 可能指向网页或可下载文件。检测逻辑 → see `references/api.
 
 ```bash
 # 1. 探测 URL 类型
-CONTENT_TYPE=$(curl -sI -L "<url>" | grep -i "^content-type:" | tail -1 | awk '{print $2}' | tr -d '\r')
+# 沙箱没有 curl：用 node 的 fetch 探测 Content-Type 并把文件下载到 workspace
+node -e "fetch('<url>',{method:'HEAD',redirect:'follow'}).then(r=>console.log((r.headers.get('content-type')||'').split(';')[0].trim()))"
 
-# 2. 下载到临时目录
-TEMP_DIR=$(mktemp -d)
-curl -sL -o "$TEMP_DIR/paper.pdf" "<url>"
+# 2. 下载到 /mnt/user-data/workspace（沙箱唯一可写的工作目录）
+node -e "fetch('<url>',{redirect:'follow'}).then(r=>r.arrayBuffer()).then(b=>require('fs').writeFileSync('/mnt/user-data/workspace/paper.pdf',Buffer.from(b)))"
 
 # 3. preflight-check.cjs（原始文件预检）
-if ! PREFLIGHT=$(node "$SKILL_DIR/knowledge-base/scripts/preflight-check.cjs" \
-  --file "$TEMP_DIR/paper.pdf" --content-type "$CONTENT_TYPE"); then
-  echo "$PREFLIGHT" >&2
-  exit 1
-fi
-# pass=false → terminate
+node /mnt/skills/public/ima-skill/knowledge-base/scripts/preflight-check.cjs \
+  --file /mnt/user-data/workspace/paper.pdf --content-type application/pdf
+# pass=false → terminate（exit=1）；文件不存在 → exit=2
 
 # 4. Follow "上传文件到知识库" workflow from the重名检查 step
 
 # 5. Clean up
-rm -rf "$TEMP_DIR"
+rm -f /mnt/user-data/workspace/paper.pdf
 ```
 
 **文件名推断**（优先级）：Content-Disposition header → URL path → last URL segment + Content-Type extension
@@ -216,7 +206,7 @@ rm -rf "$TEMP_DIR"
 
 ```bash
 # 方法 1：搜索（推荐）
-ima_api "openapi/wiki/v1/search_knowledge" '{
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/search_knowledge '{
   "query": "文件夹名称",
   "knowledge_base_id": "<kb_id>",
   "cursor": ""
@@ -224,7 +214,7 @@ ima_api "openapi/wiki/v1/search_knowledge" '{
 # 从 info_list 找匹配文件夹，取 media_id 作为 folder_id
 
 # 方法 2：逐级浏览
-ima_api "openapi/wiki/v1/get_knowledge_list" '{
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/get_knowledge_list '{
   "knowledge_base_id": "<kb_id>",
   "cursor": "",
   "limit": 50
@@ -238,30 +228,30 @@ ima_api "openapi/wiki/v1/get_knowledge_list" '{
 ### 获取知识库信息
 
 ```bash
-ima_api "openapi/wiki/v1/get_knowledge_base" '{"ids": ["<kb_id>"]}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/get_knowledge_base '{"ids": ["<kb_id>"]}' '{}'
 ```
 
 ### 浏览知识库内容
 
 ```bash
 # 根目录
-ima_api "openapi/wiki/v1/get_knowledge_list" '{"knowledge_base_id": "<kb_id>", "cursor": "", "limit": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/get_knowledge_list '{"knowledge_base_id": "<kb_id>", "cursor": "", "limit": 20}' '{}'
 
 # 指定文件夹
-ima_api "openapi/wiki/v1/get_knowledge_list" '{"knowledge_base_id": "<kb_id>", "folder_id": "<folder_id>", "cursor": "", "limit": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/get_knowledge_list '{"knowledge_base_id": "<kb_id>", "folder_id": "<folder_id>", "cursor": "", "limit": 20}' '{}'
 # 翻页：用 next_cursor，is_end=true 时停止
 ```
 
 ### 搜索知识库内容 / 搜索知识库列表
 
 ```bash
-ima_api "openapi/wiki/v1/search_knowledge" '{"query": "关键词", "knowledge_base_id": "<kb_id>", "cursor": ""}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/search_knowledge '{"query": "关键词", "knowledge_base_id": "<kb_id>", "cursor": ""}' '{}'
 
 # 搜索知识库列表（按名称）
-ima_api "openapi/wiki/v1/search_knowledge_base" '{"query": "关键词", "cursor": "", "limit": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/search_knowledge_base '{"query": "关键词", "cursor": "", "limit": 20}' '{}'
 
 # 查看所有知识库
-ima_api "openapi/wiki/v1/search_knowledge_base" '{"query": "", "cursor": "", "limit": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/search_knowledge_base '{"query": "", "cursor": "", "limit": 20}' '{}'
 ```
 
 ### 获取可添加的知识库列表
@@ -269,13 +259,13 @@ ima_api "openapi/wiki/v1/search_knowledge_base" '{"query": "", "cursor": "", "li
 **仅当用户未指定目标知识库时使用**。
 
 ```bash
-ima_api "openapi/wiki/v1/get_addable_knowledge_base_list" '{"cursor": "", "limit": 20}'
+node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/get_addable_knowledge_base_list '{"cursor": "", "limit": 20}' '{}'
 ```
 
 ### 获取媒体原文内容
 
 ```bash
-RESPONSE=$(ima_api "openapi/wiki/v1/get_media_info" '{"media_id": "<media_id>"}')
+RESPONSE=$(node /mnt/skills/public/ima-skill/ima_api.cjs openapi/wiki/v1/get_media_info '{"media_id": "<media_id>"}' '{}')
 ```
 
 **处理分支**：
