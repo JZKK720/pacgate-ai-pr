@@ -4,7 +4,7 @@
 
 **English:** [README.md](README.md) | [Staff Handbook](docs/PACGATE-LAW-STAFF-HANDBOOK.md)
 
-## 版本：v0.3.29（2026年12月28日）
+## 版本：v0.3.30（2026年12月29日）
 
 - **持久化的 DeerFlow 运行平面，引擎产物现在能落库。** Pacgate 记录每一次引擎运行、事件与产物引用，而不再抓取 DeerFlow 输出。引擎发布的 `CUSTOM`/`artifact` 事件会与事件插入在同一事务中投影进 `agent_run_artifacts`，重复投递是幂等空操作，不会丢失也不会产生重复行。迁移 `014` 允许该表接受仅含 `sourceRefId` 的引用，即 DeerFlow worker 实际发出的形状。AG-UI 仍是后端传输契约（`PACGATE_AGUI_ENABLED` 保持 `0`），前端继续渲染围栏式 OpenUI 卡片。
 - **崩溃安全的取消与重放。** 运行 worker 负责租约、心跳、取消与保留期清理；`engine_cancel_ack` 与 `source_mismatch` 作为可审计事件写入，而不是事后推断。SSE 重放遵循 `Last-Event-ID`。
@@ -13,8 +13,8 @@
 - **事项记忆不再在 64 KiB 作用域上限处冻结。** 实测记忆文档在 deermem 默认 100 条事实外加摘要时已达 64.6 KB（紧凑 JSON）；新增一条事实就把 POST 推过 `MEMORY_MAX_BYTES`，每次抽取都返回 422，代理记忆停止更新而整套服务看起来仍然健康。上限保持不变，改由 deer-flow 配置约束工作包络（`max_facts: 60`、`hybrid-v1` 淘汰策略以保留最新事实、近重复合并、以及 `prompt_append` 摘要长度覆盖）。
 - **`pacgate_sanitize_text` 不再指向作用域之外的事项。** 它曾把临时脱敏文档上传到 `matters[0]`，该事项可能不在服务令牌的允许清单内。现在优先使用 `PACGATE_MATTER_ID`（若在列表中），并在作用域拒绝时依次尝试列表中的下一个事项。
 - **v0.3.27 是镜像集合一致的完整发布；v0.3.26 不是。** v0.3.26 构建未通过必需的 `laya-serve` manifest 校验：ModelScope 返回了“长度完整但内容错误”的 `model.safetensors`；旧预载脚本只核对大小，Dockerfile 才在 SHA-256 校验处发现错误，45 分钟超时又截断了重试。新预载脚本会对缓存与新下载的两个 checkpoint 逐一核验固定 SHA-256，工作流将传输上限提高到 120 分钟，并在第二次尝试保留已通过哈希的部分下载。v0.3.26 标签保持不变，且不得作为完整发布部署。
-- **内置默认法律技能与 IMA（自 v0.3.28 起）。** 每个部署都随附百宸 v1.1.0 法律技能（`baichen-legal-docx`、`pacgate-legal-quotation`）与 `ima-skill`，作为只读默认技能种子位于 `deploy/client-bundle/deer-flow-skills/`。执行 `.\install.ps1 -Update` 时，旧的同名自定义副本会被移入（而不是删除）`data/deer-flow/_quarantine_skills_<stamp>/`，不完整的手工安装不再遮蔽完整的种子。百宸两个压缩包与已审核发行版逐字节一致；`ima-skill` 由上游 1.1.10 重新打包。IMA 凭证通过 `scripts/set-ima-credentials.ps1` 写入 `data/ima/client_id` 与 `data/ima/api_key`（不写入 `.env`）。**Rust 智能体通道（0.3.29 之后的下一个标签）：** `pacgate-api` 在同一路径挂载 `/app/skills`，并把 `/data/ima` 挂载为 `/data/ima`；其进程内智能体循环（`POST /api/chat`、`/api/chat/stream`、`/api/workflows/:id/execute`）现已提供 `list_skills`、`read_skill`、`read_skill_file`、原生 `ima_api` 工具与 `ima_upload_to_kb`（同一组 `ima.qq.com` 接口，白名单限制，读取同一凭证文件；`ima_upload_to_kb` 为随包技能资产（如图片）执行完整上传门：预检、重名检查、签名 COS 上传、`add_knowledge`）。该通道的 Word 输出仍走 `generate_docx`（结构化 JSON）；带品牌的百宸脚本仍只在 deer-flow 通道运行。
-- **客户端需要做什么。** 拉取全部 0.3.29 镜像，并重建包含 `laya` profile 的整套 bundle：`docker compose --profile laya pull && docker compose --profile laya up -d`。只重建 `pacgate-api`/`pacgate-mcp` 不完整：deer-flow 会在启动时读取新的记忆预算，必需的 laya 镜像也必须存在。请在没有任何已修改受跟踪文件的检出目录中运行 `.\install.ps1 -Update`，以便同时刷新挂载的补丁、配置与内置技能；仓库刷新被跳过时只会更新镜像，旧版挂载代码仍然生效。已有超出工作包络的 deer-flow 记忆会在下一次抽取时裁剪；如需立即裁剪，先保留最新 60 条事实。
+- **内置默认法律技能与 IMA（自 v0.3.28 起）。** 每个部署都随附百宸 v1.1.0 法律技能（`baichen-legal-docx`、`pacgate-legal-quotation`）与 `ima-skill`，作为只读默认技能种子位于 `deploy/client-bundle/deer-flow-skills/`。执行 `.\install.ps1 -Update` 时，旧的同名自定义副本会被移入（而不是删除）`data/deer-flow/_quarantine_skills_<stamp>/`，不完整的手工安装不再遮蔽完整的种子。百宸两个压缩包与已审核发行版逐字节一致；`ima-skill` 由上游 1.1.10 重新打包。IMA 凭证通过 `scripts/set-ima-credentials.ps1` 写入 `data/ima/client_id` 与 `data/ima/api_key`（不写入 `.env`）。**Rust 智能体通道（自 0.3.30 起）：** `pacgate-api` 在同一路径挂载 `/app/skills`，并把 `/data/ima` 挂载为 `/data/ima`；其进程内智能体循环（`POST /api/chat`、`/api/chat/stream`、`/api/workflows/:id/execute`）现已提供 `list_skills`、`read_skill`、`read_skill_file`、原生 `ima_api` 工具与 `ima_upload_to_kb`（同一组 `ima.qq.com` 接口，白名单限制，读取同一凭证文件；`ima_upload_to_kb` 为随包技能资产（如图片）执行完整上传门：预检、重名检查、签名 COS 上传、`add_knowledge`）。该通道的 Word 输出仍走 `generate_docx`（结构化 JSON）；带品牌的百宸脚本仍只在 deer-flow 通道运行。
+- **客户端需要做什么。** 拉取全部 0.3.30 镜像，并重建包含 `laya` profile 的整套 bundle：`docker compose --profile laya pull && docker compose --profile laya up -d`。只重建 `pacgate-api`/`pacgate-mcp` 不完整：deer-flow 会在启动时读取新的记忆预算，必需的 laya 镜像也必须存在。请在没有任何已修改受跟踪文件的检出目录中运行 `.\install.ps1 -Update`，以便同时刷新挂载的补丁、配置与内置技能；仓库刷新被跳过时只会更新镜像，旧版挂载代码仍然生效。已有超出工作包络的 deer-flow 记忆会在下一次抽取时裁剪；如需立即裁剪，先保留最新 60 条事实。
 
 - **既有 QM 原位升级现会同步实时模型注册状态。** `install.ps1 -Update` 不再假定复制配置
   就能改变模型选择器。它会重新向 QM 注册 Ollama provider，把 Inkling Small 恢复为组织
@@ -56,7 +56,7 @@
 - **客户需要做什么。** 拉取下表新标签并重建 `pacgate-mcp`。无 API 变更、无 schema 变更、无配置变更。既有的非红线文档流程不受影响。
 - **校验器不再把模型猜测当作残留证据。** `verdict()` 对**任何**存活片段都返回 `Block`，因此一个 `MatchSource::Model` 片段本身即可定案。循环性在于：`verify()` 会针对**已脱敏**文本重新运行检测器，模型检测器可能对脱敏器早已替换掉的文本、或其相邻碎片重新命中，而 `VerifyScope::inside_placeholder` 只排除完全落在占位符内部的片段。于是一个针对"已不存在的文本"的猜测，成了拒绝整份文档的理由。现按**证据类型**区分：规则命中（校验和、模式、上下文）属结构性证据，无条件阻断；模型命中属猜测，不再单独阻断。模型片段仍保留在 `residue` 与 `notes` 中，审核者依然可见。
 - **解除了什么限制。** 此前因"仅有模型证据"而被 `blocked` 的文档，现在可以通过脱敏。修复前在本机实测：**868 个分块中有 397 个被阻断，涉及四份文档**，包括《合规律师实用Prompts指南》(144)、《基金律师实用Prompts指南》(108)、《presented-pacgate-ai-平台实战教程》(docx 73 + pdf 70)。台账记录的存活片段是教科书式的占位人名（张三）、已注册的连接器名称（yuandian）与公开机构（黄山市人民政府、保定市国资委、平潭综合实验区国有资产管理局），均非客户身份信息。
-- **客户需要做什么。** 拉取 `ghcr.io/jzkk720/pacgate-api:0.3.29`，然后**重新脱敏**受影响的文档：`POST /api/documents/:id/sanitize`，请求体为 `{"data_level":"T3"}`。判定结果在脱敏时计算并存储，因此既有的 `blocked` 记录在重新脱敏前仍为阻断状态，仅拉取镜像不会解除。请使用 `/sanitize`，**不要**用 `/sanitize-rescan`：后者是只读检查，只报告 `chunks_offending`，不会提升任何分块。
+- **客户需要做什么。** 拉取 `ghcr.io/jzkk720/pacgate-api:0.3.30`，然后**重新脱敏**受影响的文档：`POST /api/documents/:id/sanitize`，请求体为 `{"data_level":"T3"}`。判定结果在脱敏时计算并存储，因此既有的 `blocked` 记录在重新脱敏前仍为阻断状态，仅拉取镜像不会解除。请使用 `/sanitize`，**不要**用 `/sanitize-rescan`：后者是只读检查，只报告 `chunks_offending`，不会提升任何分块。
 - **未变更的部分。** 无 API 变更、无 schema 变更、无配置变更、无新增接口。本次为判定规则修复。其余镜像内容未变，仅因流水线没有按路径过滤而一并重建。
 
 ### 承接（未改动，仍有效）
@@ -82,11 +82,11 @@
 - RAG 检索（pgvector + tsvector + Ollama 嵌入，T1-T4 数据分级过滤）— 完全本地运行
 - OpenViking 记忆模块：经 qm 桥接的 ov-remember / ov-search / ov-read，deer-flow 内 MCP 召回
 - 认证体系（JWT + argon2 + SOUL 解析中间件）
-- pacgate-api 镜像：`ghcr.io/jzkk720/pacgate-api:0.3.29`（公开；LLM 路由遵循 `OLLAMA_BASE_URL`，支持按租户模型覆盖）
-- deer-flow 封装镜像：`ghcr.io/jzkk720/deer-flow-pacgate:0.3.29`（公开）
-- pacgate-mcp 桥接镜像：`ghcr.io/jzkk720/pacgate-mcp:0.3.29`（公开；暴露 **29** 个 MCP 工具，含文档/工作流与 DOCX 红线）
-- deer-flow 前端封装镜像：`ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.29`（公开；构建时烘焙网关地址）
-- OCR 服务镜像：`ghcr.io/jzkk720/ocr-service:0.3.29`（公开；PaddleOCR 抽取，自 0.1.16 起为一等镜像）
+- pacgate-api 镜像：`ghcr.io/jzkk720/pacgate-api:0.3.30`（公开；LLM 路由遵循 `OLLAMA_BASE_URL`，支持按租户模型覆盖）
+- deer-flow 封装镜像：`ghcr.io/jzkk720/deer-flow-pacgate:0.3.30`（公开）
+- pacgate-mcp 桥接镜像：`ghcr.io/jzkk720/pacgate-mcp:0.3.30`（公开；暴露 **29** 个 MCP 工具，含文档/工作流与 DOCX 红线）
+- deer-flow 前端封装镜像：`ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.30`（公开；构建时烘焙网关地址）
+- OCR 服务镜像：`ghcr.io/jzkk720/ocr-service:0.3.30`（公开；PaddleOCR 抽取，自 0.1.16 起为一等镜像）
 - qm 协作桥接已验证（Python CLI，HARNESS=pi，真实 Ollama）
 - 客户部署包已入库：`deploy/client-bundle/` — 全新克隆安装路径已验证
 - 知识图谱：935 节点、2220 条边、49 个社区
@@ -182,11 +182,11 @@ Pacgate 运行时镜像均为**公开**（已验证匿名拉取）。源码仓�
 
 | 镜像 | 内容 | 基础镜像 |
 |-------|----------|------|
-| `ghcr.io/jzkk720/pacgate-api:0.3.29` | Rust 二进制 + SQL 迁移 | `rust:1.94-bookworm` -> `debian:bookworm-slim` |
-| `ghcr.io/jzkk720/pacgate-mcp:0.3.29` | pacgate-api MCP 桥接（**29** 个工具，含文档/工作流/红线） | `python:3.12-slim` + `libicu` |
-| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.29` | deer-flow 后端 + Python 适配器 | `ghcr.io/bytedance/deer-flow-backend`（固定 SHA） |
-| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.29` | deer-flow Next.js 检索界面（构建时烘焙网关地址） | `node:22-alpine` |
-| `ghcr.io/jzkk720/ocr-service:0.3.29` | PaddleOCR 抽取服务（自 0.1.16 起为一等镜像） | `python:3.12-slim` |
+| `ghcr.io/jzkk720/pacgate-api:0.3.30` | Rust 二进制 + SQL 迁移 | `rust:1.94-bookworm` -> `debian:bookworm-slim` |
+| `ghcr.io/jzkk720/pacgate-mcp:0.3.30` | pacgate-api MCP 桥接（**29** 个工具，含文档/工作流/红线） | `python:3.12-slim` + `libicu` |
+| `ghcr.io/jzkk720/deer-flow-pacgate:0.3.30` | deer-flow 后端 + Python 适配器 | `ghcr.io/bytedance/deer-flow-backend`（固定 SHA） |
+| `ghcr.io/jzkk720/deer-flow-frontend-pacgate:0.3.30` | deer-flow Next.js 检索界面（构建时烘焙网关地址） | `node:22-alpine` |
+| `ghcr.io/jzkk720/ocr-service:0.3.30` | PaddleOCR 抽取服务（自 0.1.16 起为一等镜像） | `python:3.12-slim` |
 
 每个镜像同时带有 `:latest` 标签，与版本标签保持同步。
 

@@ -1,4 +1,4 @@
-# Pacgate-ai Client Bundle v0.3.29
+# Pacgate-ai Client Bundle v0.3.30
 
 ## Quick start
 
@@ -109,8 +109,8 @@ The other seven are the existing playbooks and helpers: `deliverable-docx`,
   as uploaded files. Missing credentials answer with the same "未找到 IMA 凭证"
   message; this lane generates Word output only through `generate_docx`
   (structured JSON) - the bundled skills' own branded scripts run in the
-  deer-flow lane, not inside `pacgate-api`. This wiring needs an image built
-  after 0.3.29 (the next release tag).
+  deer-flow lane, not inside `pacgate-api`. This wiring ships from 0.3.30
+  onwards (`pacgate-api:0.3.30`).
 - Redistribution of the bundled `ima-skill` (upstream 1.1.10, no upstream
   LICENSE/NOTICE file): accepted by the operator for this bundle on 2026-12-29;
   the notice is `deer-flow-skills/THIRD-PARTY-NOTICES.md`.
