@@ -402,7 +402,23 @@ try {
         # "tenants" segments. Do NOT simplify to Join-Path $dataRoot $storage_path.
         $rel = if ($dataDir.StartsWith('/data')) { $dataDir.Substring('/data'.Length).TrimStart('/') } else { $dataDir.TrimStart('/') }
         $onDisk = Join-Path (Join-Path $dataRoot $rel) ($doc.storage_path -replace '/', '\')
-        $exists = Test-Path $onDisk
+        # Windows PowerShell 5.1's Invoke-RestMethod can decode a JSON UTF-8
+        # response as ANSI, so a CJK filename arrives as mojibake and Test-Path
+        # misses a file that does exist. Fall back to the DB's document id/name
+        # directory lookup when the direct path is not found.
+        $exists = Test-Path -LiteralPath $onDisk
+        if (-not $exists) {
+            $tenantDir = $apiDoc.tenant_id
+            if (-not $tenantDir -and $doc.storage_path -match '^tenants/([^/]+)/') { $tenantDir = $Matches[1] }
+            $alt = Join-Path (Join-Path $dataRoot $rel) ('tenants\{0}\matters\{1}\docs' -f $tenantDir, $matterId)
+            # Do NOT filter by $doc.name: 5.1 already decoded the JSON name as
+            # mojibake, so the pattern cannot match the real on-disk CJK name.
+            # This matter was created by this run, so the newest docx is the one
+            # whose row the DB chose.
+            $cand = Get-ChildItem -LiteralPath $alt -Filter '*.docx' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($cand) { $onDisk = $cand.FullName; $exists = $true }
+        }
         Check 'the generated file EXISTS on disk' $exists "looked for $onDisk"
         if ($exists) {
             $item = Get-Item $onDisk

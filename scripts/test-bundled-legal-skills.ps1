@@ -61,7 +61,9 @@ $manifest = @{
         'references/tasks-ndr.md' = '2b8de61749cc414e88d0ae29a80aac2f60b5f856feeedcab0a8a500442203d73'
         'references/topics-dr.md' = 'fd52a2a1b354a2693a5d4c8420d931c2ec98425febbe95c58c8eac3ee81ac86b'
         'references/topics-ndr.md' = '1b4363c555ac83f835613c4c453a36a1389661ac1948489fa045fbcde006125e'
-        'references/排版规范.md' = '07c5bb5af74d447dc4ab46472d9eca9440c05a7e2b02669e6d52c2046e2ef22b'
+        # ASCII escapes: Windows PowerShell 5.1 decodes a BOM-less script as ANSI,
+        # so a literal CJK filename here becomes mojibake and fails the hash gate.
+        ('references/' + [string]([char]0x6392) + [string]([char]0x7248) + [string]([char]0x89C4) + [string]([char]0x8303) + '.md') = '07c5bb5af74d447dc4ab46472d9eca9440c05a7e2b02669e6d52c2046e2ef22b'
         'scripts/examples/external_issues_matrix.sample.json' = 'cf1a84cdab6dfb04bd4a4c66856c7480c28ecc4b90fb430e08fb39804eba5b0d'
         'scripts/examples/feasibility.sample.json' = 'c9effb374479288ac1d451477d12c21674a76c5873e39defbcbe811d3f9de03e'
         'scripts/examples/internal_review_report.sample.json' = '4bc776d42f30ec554ece06210d4310982f1cdf37b673e397b30d74007938d813'

@@ -361,6 +361,12 @@ try {
     }
     else {
         $seedOut = docker exec deer-flow sh -lc 'ls /app/backend/.deer-flow/skills/public 2>/dev/null | tr "\n" " "' 2>$null
+        # Windows PowerShell 5.1 treats 2>$null on native commands as a parse/redirect
+        # trap and can leave $seedOut empty; the explicit fallback keeps the seed
+        # probe working on the client AIPC 5.1 fallback.
+        if (-not $seedOut) {
+            $seedOut = (docker exec deer-flow ls /app/backend/.deer-flow/skills/public 2>$null | Out-String)
+        }
         $seedNames = @("$seedOut" -split '\s+' | Where-Object { $_ })
         $missingSeeds = @($requiredSkills | Where-Object { $seedNames -notcontains $_ })
         if ($missingSeeds.Count -eq 0) {
@@ -387,7 +393,7 @@ try {
     }
     else {
         $callProbe = @'
-import json, os, sys, uuid
+import json, os, sys, time, uuid
 os.chdir("/app/backend")
 sys.path.insert(0, "/app/backend/packages/harness")
 from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
@@ -416,8 +422,17 @@ try:
     if os.path.isfile("/root/.config/ima/client_id") and os.path.isfile("/root/.config/ima/api_key"):
         i = ("cd /mnt/user-data/workspace && node /mnt/skills/public/ima-skill/ima_api.cjs "
              "openapi/wiki/v1/search_knowledge_base '{\"query\":\"\",\"cursor\":\"\",\"limit\":1}' '{}'")
-        r = sbx.execute_command(i, env=env)
-        out["ima"] = "ok" if ('"code":0' in r or '"code": 0' in r) else "error"
+        # The Docker embedded resolver intermittently returns EAI_AGAIN/ENOTFOUND
+        # inside the sandbox (observed 2026-12-30), which looks like a broken IMA
+        # lane even though a direct call succeeds. Retry a few times so a transient
+        # DNS miss does not turn into a false SKIP.
+        ima_r = ""
+        for attempt in range(3):
+            ima_r = sbx.execute_command(i, env=env)
+            if '"code":0' in ima_r or '"code": 0' in ima_r:
+                break
+            time.sleep(1.5 * (attempt + 1))
+        out["ima"] = "ok" if ('"code":0' in ima_r or '"code": 0' in ima_r) else "error"
 finally:
     try:
         sbx.execute_command(f"rm -f /mnt/user-data/outputs/_lj_q_{tag}.* /mnt/user-data/outputs/_lj_b_{tag}.*", env=env)
