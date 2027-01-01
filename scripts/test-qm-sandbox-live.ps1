@@ -103,9 +103,20 @@ if ($SandboxImage) {
     $execArgs += @('-e', "PACGATE_PROBE_SANDBOX_IMAGE=$SandboxImage")
 }
 $execArgs += @($Container, 'sh', '-lc', 'cd /app && node --input-type=module -')
-$raw = $probe | docker @execArgs 2>&1
-$exitCode = $LASTEXITCODE
-$text = ($raw | Out-String).Trim()
+# Capture stderr as plain strings, not PowerShell ErrorRecords: with `2>&1` in
+# Windows PowerShell 5.1, stderr lines become NativeCommandError ErrorRecords and
+# `Out-String` formats them with script line numbers ("At C:\...ps1:106"), which
+# buries the actual probe failure in the log.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $outLines = $probe | & docker @execArgs 2>&1 | ForEach-Object { "$_" }
+    $exitCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+$raw = $outLines -join "`n"
+$text = $raw.Trim()
 
 if ($exitCode -ne 0) {
     Check 'the running core provisions its configured sandbox image' $false `
