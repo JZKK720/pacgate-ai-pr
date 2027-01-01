@@ -74,17 +74,11 @@ $report.git['head'] = (git rev-parse HEAD 2>$null | Out-String).Trim()
 $report.git['branch'] = (git rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
 $report.git['dirty_tracked'] = @(git status --porcelain --untracked-files=no 2>$null | Where-Object { $_ })
 $report.git['origin_main'] = (git rev-parse origin/main 2>$null | Out-String).Trim()
-if ($ExpectedSha) {
-    # -ExpectedSha is the RELEASE TAG commit, which pacgate-api must be running.
-    # The checkout itself may sit on origin/main (a descendant containing only
-    # non-image scripts/docs, like this collector script), but must CONTAIN the
-    # release commit and must not be ahead with image-affecting changes - which
-    # the compose pin and /version checks below independently enforce.
-    git fetch --quiet origin 2>$null
-    git merge-base --is-ancestor $ExpectedSha HEAD 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        $failures.Add("git HEAD $($report.git['head']) does not contain release commit $ExpectedSha (not on the release branch?)")
-    }
+if ($ExpectedSha -and $report.git['head'] -ne $ExpectedSha) {
+    # Strict for release proof: the checkout on a client AIPC must sit on the exact
+    # release tag commit (checkout v0.3.32), not on a later main commit, so repo
+    # configs, compose pins and installed scripts are 1:1 with the images.
+    $failures.Add("git HEAD $($report.git['head']) != expected release commit $ExpectedSha")
 }
 if ($report.git['dirty_tracked'].Count -gt 0) {
     $failures.Add("tracked files are locally modified (install.ps1 -Update skips repo refresh on dirty trees): $($report.git['dirty_tracked'] -join '; ')")
