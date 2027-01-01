@@ -32,11 +32,13 @@ param(
     [string]$ExpectedDeerFlowYamlSha256 = '',
     [string]$ExpectedOpenVikingVlm = 'nemotron-3.5-bolt:e4b-q8_0',
     [string]$OutFile = '',
+    [string]$RepoRoot = '',
     [switch]$SkipGenerative
 )
 
 $ErrorActionPreference = 'Continue'
-$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
+$repoRoot = (Resolve-Path $RepoRoot).Path
 $bundleDir = Join-Path $repoRoot 'deploy\client-bundle'
 $report = [ordered]@{
     collected_at       = (Get-Date).ToUniversalTime().ToString('o')
@@ -70,6 +72,8 @@ function Sha256-File([string]$Path) {
 }
 
 # ── 1. Git identity ───────────────────────────────────────────────────────
+Push-Location $repoRoot
+try {
 $report.git['head'] = (git rev-parse HEAD 2>$null | Out-String).Trim()
 $report.git['branch'] = (git rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
 $report.git['dirty_tracked'] = @(git status --porcelain --untracked-files=no 2>$null | Where-Object { $_ })
@@ -95,6 +99,7 @@ if ($ExpectedSha) {
 if ($report.git['dirty_tracked'].Count -gt 0) {
     $failures.Add("tracked files are locally modified (install.ps1 -Update skips repo refresh on dirty trees): $($report.git['dirty_tracked'] -join '; ')")
 }
+} finally { Pop-Location }
 
 # ── 2. Running versions and image digests ─────────────────────────────────
 try {
