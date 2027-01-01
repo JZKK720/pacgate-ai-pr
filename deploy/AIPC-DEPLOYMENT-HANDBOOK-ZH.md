@@ -318,7 +318,7 @@ Aipc32 配置把 Qwen4 设为本地主模型、Inkling Mini 设为本地副模�
 `OPENVIKING_CONF_CONTENT` 和 `deer-flow-extensions-config.json`，启动 Docker Compose，
 并对比紧凑模型表与 AIPC 模型表。已存在于 `ollama list` 的模型不会重复下载。
 
-### 2026-12 模型角色
+### 2027-01 模型角色
 
 | 角色 | 模型 |
 |---|---|
@@ -326,6 +326,7 @@ Aipc32 配置把 Qwen4 设为本地主模型、Inkling Mini 设为本地副模�
 | 云端辅助模型 | `minimax-m3.1-flash:cloud` |
 | 云端专家回退模型 | `deepseek-v4.1-flash:1214-cloud` |
 | 云端专家模型（第二） | `glm-5.4:cloud` |
+| 云端高速 Flash（模型选择器可选项；Flash 模式关闭思考） | `kimi-k3.2-flash:cloud` |
 | AIPC 本地主模型 | `qwen4:35b-a3b` |
 | AIPC 本地副模型 | `inkling-2-mini:26b-a5b` |
 | 紧凑/快速回退与 pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |

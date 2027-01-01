@@ -92,7 +92,7 @@
 - 知识图谱：935 节点、2220 条边、49 个社区
 - 面向员工的用户手册（中英双语）位于 `docs/PACGATE-LAW-STAFF-HANDBOOK*.md`，附 PDF 导出
 
-### 模型策略（2026 年 12 月 27 日更新）
+### 模型策略（2027 年 1 月 1 日更新）
 
 | 角色 | 模型 |
 |---|---|
@@ -100,6 +100,7 @@
 | 云端辅助模型 | `minimax-m3.1-flash:cloud` |
 | 云端专家回退模型 | `deepseek-v4.1-flash:1214-cloud` |
 | 云端专家模型（第二） | `glm-5.4:cloud` |
+| 云端高速 Flash（模型选择器可选项，视觉 + 100 万上下文） | `kimi-k3.2-flash:cloud` |
 | AIPC 本地主模型 | `qwen4:35b-a3b` |
 | AIPC 本地副模型 | `inkling-2-mini:26b-a5b` |
 | 小型/快速回退与 pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
@@ -109,7 +110,10 @@ AIPC 的 32 GB 内存 + 16 GB RX 7600 XT 配置采用系统内存与独显混合
 运行 Qwen4（36 GB）和 Inkling Mini（19 GB）；两者都不能被描述为完全驻留在
 独显中。Nemotron 保留为紧凑、快速回退。Pacgate RAG 与 OpenViking 共用同一
 Nomic 嵌入模型；OpenViking 分块是确定性算法，Qwen4 的 VLM 仅承担语义抽取
-或图像理解，因此暂时不需要第三个生成模型。
+或图像理解，因此暂时不需要第三个生成模型。`kimi-k3.2-flash:cloud` 仅作为
+模型选择器中的显式可选项（选择 flash 模式时自动关闭隐藏思考通道，避免思考
+耗尽输出预算），不会替代本地嵌入模型、PaddleOCR、脱敏 NER 或 Laya 本地判决
+引擎。
 
 事务所接受显式选择聊天与 QM 生成时将提示词发送到 ollama.com；DeerFlow 的
 自动升级仍只走本地。文件存储、RAG 嵌入与 OpenViking 嵌入保持在 AIPC 本地。

@@ -352,14 +352,14 @@ models:
     stream_chunk_timeout: 300
 
   # ── Cloud-routed models (via ollama.com / `ollama signin`) ────────────────
-  # Pacgate 2026-12-27: cloud roster rotated. deepseek-v4.1-flash:1017-cloud is
-  # RETIRED (replaced by deepseek-v4.1-flash:1214-cloud) and glm-5.4:cloud is
-  # ADDED as a second specialist. Roster: inkling-2-small:cloud,
-  # minimax-m3.1-flash:cloud, deepseek-v4.1-flash:1214-cloud and glm-5.4:cloud -
-  # all are published on ollama.com and advertise tools + thinking + vision
-  # (verified with `ollama show`). The ollama.com WEEKLY usage limit applies to all
-  # of them account-wide; local stays the default, escalation stays local, and
-  # picking cloud is a deliberate act.
+  # Pacgate 2027-01-01: kimi-k3.2-flash:cloud ADDED as the fifth cloud option.
+  # Prior rotation 2026-12-27: deepseek-v4.1-flash:1017-cloud RETIRED (replaced by
+  # deepseek-v4.1-flash:1214-cloud) and glm-5.4:cloud added. Roster:
+  # inkling-2-small:cloud, minimax-m3.1-flash:cloud, deepseek-v4.1-flash:1214-cloud,
+  # glm-5.4:cloud and kimi-k3.2-flash:cloud - all are published on ollama.com and
+  # advertise tools + thinking + vision (verified with `ollama show`). The
+  # ollama.com WEEKLY usage limit applies to all of them account-wide; local stays
+  # the default, escalation stays local, and picking cloud is a deliberate act.
   - name: inkling-2-small-cloud
     display_name: Inkling 2 Small (Cloud)
     description: Highest-capacity cloud option (594B, NVFP4, 1M context, vision + tools). Requires ollama signin; subject to ollama.com weekly limits.
@@ -416,6 +416,33 @@ models:
     description: GLM 5.4 (744B FP8, 1M context, vision + tools). Requires ollama signin; subject to ollama.com weekly limits.
     use: langchain_openai:ChatOpenAI
     model: glm-5.4:cloud
+    api_key: ollama
+    base_url: http://host.docker.internal:11434/v1
+    max_tokens: 8192
+    temperature: 0.1
+    top_p: 0.9
+    supports_thinking: true
+    supports_vision: true
+    supports_reasoning_effort: true
+    when_thinking_disabled:
+      reasoning_effort: none
+    stream_chunk_timeout: 120
+
+  # Kimi K3.2 Flash (2027-01-01): 335B MoE, 1M context, vision + tools + thinking.
+  # Measured on this box's Ollama and through deer-flow's create_chat_model:
+  #   - when_thinking_disabled (flash mode, the UI default for an unset mode)
+  #     sends reasoning_effort: none -> "PONG" in 9 output tokens, finish=stop.
+  #   - thinking enabled at effort=low -> "PONG" in 38 output tokens, finish=stop.
+  #   - Caution: at default/max thinking effort a Chinese legal prompt can spend
+  #     a 1,500-token budget entirely on hidden reasoning (finish=length, 0
+  #     visible chars). Keep `none` on disable; do not pin this model to a
+  #     capped title/memory/summary lane. Tool-calling docgen loops complete
+  #     cleanly (reaches generate_docx with a full contract body).
+  - name: kimi-k3.2-flash-cloud
+    display_name: Kimi K3.2 Flash (Cloud)
+    description: Fast cloud flash model (335B MoE, 1M context, vision + tools). Requires ollama signin; subject to ollama.com weekly limits.
+    use: langchain_openai:ChatOpenAI
+    model: kimi-k3.2-flash:cloud
     api_key: ollama
     base_url: http://host.docker.internal:11434/v1
     max_tokens: 8192

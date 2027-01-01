@@ -79,7 +79,7 @@ qm 是 Pacgate-ai 的**协作工作空间**。律师在浏览器中打开它，�
 
 - **无 Docker 镜像**：qm 通过 `deploy/qm-pacgate/` 目录里的 `qm up` 运行。
 - **harness**：默认使用 **pi**（`HARNESS=pi`）。pi harness 是**进程内**运行（`src/harness/pi-harness.ts`），无需额外安装。
-- **模型**：`PI_MODEL` 指定模型 ID。`inkling-2-small:cloud` 是 qm 的云端主模型；`minimax-m3.1-flash:cloud` 负责 detect/title/judge，DeepSeek 1017 作为专家回退注册。
+- **模型**：`PI_MODEL` 指定模型 ID。`inkling-2-small:cloud` 是 qm 的云端主模型；`minimax-m3.1-flash:cloud` 负责 detect/title/judge；`deepseek-v4.1-flash:1214-cloud`、`glm-5.4:cloud` 和 `kimi-k3.2-flash:cloud` 均通过 `register-ollama-provider.ps1` 注册到 Ollama provider，可在 `/settings` 中切换使用。
 
 ### 3.3 模型配置（qm.config.jsonc）
 

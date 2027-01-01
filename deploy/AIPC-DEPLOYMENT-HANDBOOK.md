@@ -343,7 +343,7 @@ The installer pulls the public, no-login GHCR images, renders
 secrets, starts Docker Compose, and reconciles the compact plus AIPC model lists.
 Models already present in `ollama list` are not downloaded again.
 
-### 2026-12 model roles
+### 2027-01 model roles
 
 | Role | Model |
 |---|---|
@@ -351,6 +351,7 @@ Models already present in `ollama list` are not downloaded again.
 | Cloud utility | `minimax-m3.1-flash:cloud` |
 | Cloud specialist | `deepseek-v4.1-flash:1214-cloud` |
 | Cloud specialist (second) | `glm-5.4:cloud` |
+| Cloud fast flash (picker option; thinking off in Flash mode) | `kimi-k3.2-flash:cloud` |
 | Local master | `qwen4:35b-a3b` |
 | Local sub | `inkling-2-mini:26b-a5b` |
 | Compact / quick fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |

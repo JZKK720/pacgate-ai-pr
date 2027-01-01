@@ -106,8 +106,18 @@ try {
         ($modelsBlock -notmatch '(?m)^\s+ollama pull ')
 
     $cloud = @($rows | Where-Object { $_.Tag -match '(:|-)cloud$' } | ForEach-Object { $_.Tag })
-    Check 'cloud roster retains Inkling, MiniMax, DeepSeek 1214, GLM 5.4 order' `
-        (($cloud -join '|') -eq 'inkling-2-small:cloud|minimax-m3.1-flash:cloud|deepseek-v4.1-flash:1214-cloud|glm-5.4:cloud') `
+    $kimiBlock = [regex]::Match(
+        $modelsBlock,
+        '(?ms)^\s{2}- name: kimi-k3\.2-flash-cloud.*?(?=^\s{2}- name:|\z)'
+    ).Value
+    Check 'Kimi K3.2 Flash keeps thinking suppression when disabled' `
+        ($kimiBlock -match '(?m)^\s+reasoning_effort:\s*none\s*$')
+    Check 'Kimi K3.2 Flash keeps vision and 8192-token budget' `
+        ($kimiBlock -match '(?m)^\s+supports_vision:\s*true\s*$' -and
+         $kimiBlock -match '(?m)^\s+max_tokens:\s*8192\s*$')
+
+    Check 'cloud roster retains Inkling, MiniMax, DeepSeek 1214, GLM 5.4, Kimi K3.2 Flash order' `
+        (($cloud -join '|') -eq 'inkling-2-small:cloud|minimax-m3.1-flash:cloud|deepseek-v4.1-flash:1214-cloud|glm-5.4:cloud|kimi-k3.2-flash:cloud') `
         "cloud order: $($cloud -join ', ')"
 
     $routing = Get-TopLevelBlock $text 'model_routing'

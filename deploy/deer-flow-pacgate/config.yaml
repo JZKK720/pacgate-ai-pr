@@ -118,10 +118,10 @@ models:
   # These have no weight layers on disk; inference routes to ollama.com. Auth
   # rides the `ollama signin` OAuth session. Selecting one is a deliberate choice;
   # nothing here routes to them by default.
-  # Pacgate 2026-12-27: cloud roster rotated. deepseek-v4.1-flash:1017-cloud is
-  # RETIRED (replaced by deepseek-v4.1-flash:1214-cloud) and glm-5.4:cloud is
-  # ADDED as a second specialist. Roster: inkling-2-small:cloud,
-  # minimax-m3.1-flash:cloud, deepseek-v4.1-flash:1214-cloud and glm-5.4:cloud.
+  # Pacgate 2027-01-01: kimi-k3.2-flash:cloud added as the fifth cloud option.
+  # Prior rotation 2026-12-27: deepseek 1214 replaced 1017, glm-5.4:cloud added.
+  # Roster: inkling-2-small:cloud, minimax-m3.1-flash:cloud,
+  # deepseek-v4.1-flash:1214-cloud, glm-5.4:cloud and kimi-k3.2-flash:cloud.
   # The ollama.com WEEKLY usage limit applies account-wide; cloud entries fail
   # until it resets or ollama.com/settings is topped up.
   - name: inkling-2-small-cloud
@@ -176,6 +176,24 @@ models:
     description: GLM 5.4 (744B FP8, 1M context, vision + tools). Cloud-tagged via Ollama.
     use: langchain_openai:ChatOpenAI
     model: glm-5.4:cloud
+    api_key: ollama
+    base_url: http://host.docker.internal:11434/v1
+    max_tokens: 8192
+    temperature: 0.1
+    supports_thinking: true
+    supports_vision: true
+    supports_reasoning_effort: true
+    when_thinking_disabled:
+      reasoning_effort: none
+    stream_chunk_timeout: 120
+
+  # Kimi K3.2 Flash: same thinking guard as the picker configs - `none` when
+  # thinking is off so flash-mode calls never burn max_tokens on reasoning.
+  - name: kimi-k3.2-flash-cloud
+    display_name: Kimi K3.2 Flash (Cloud)
+    description: Fast cloud flash model (335B MoE, 1M context, vision + tools). Cloud-tagged via Ollama.
+    use: langchain_openai:ChatOpenAI
+    model: kimi-k3.2-flash:cloud
     api_key: ollama
     base_url: http://host.docker.internal:11434/v1
     max_tokens: 8192

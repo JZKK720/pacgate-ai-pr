@@ -36,7 +36,8 @@ param(
         'ornith-1.5:35b',
         'nemotron-3.5-lightning:30b-a3b',
         'deepseek-v4.1-flash:1214-cloud',
-        'glm-5.4:cloud'
+        'glm-5.4:cloud',
+        'kimi-k3.2-flash:cloud'
     ),
 
     # Context the stack actually runs these models at.

@@ -149,6 +149,7 @@ $KnownSizesGB = @{
     'inkling-2-small:cloud'           = 0
     'minimax-m3.1-flash:cloud'        = 0
     'glm-5.4:cloud'                   = 0
+    'kimi-k3.2-flash:cloud'           = 0
     'qwen4:35b-a3b'                   = 36.0
     'inkling-2-mini:26b-a5b'          = 19.0
     'deepseek-v4-pro:0813-cloud'      = 0

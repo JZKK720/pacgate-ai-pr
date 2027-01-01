@@ -298,6 +298,7 @@ impl ModelConfig {
     pub fn local_model_roster() -> &'static [(&'static str, &'static str)] {
         &[
             (Self::DEFAULT_MAIN_TAG, "Deep-think · contract review · generative agents"),
+            ("kimi-k3.2-flash:cloud", "Fast cloud flash (335B MoE) · 1M context · agentic drafting & vision"),
             (Self::DEFAULT_MID_TAG,  "Agent automation · tabular review · core tasks"),
             ("ornith-1.5:9b",       "Fast local fallback · short summaries"),
             ("ornith-1.5:35b",      "Strong general · multilingual ZH/EN · cross-border matters"),

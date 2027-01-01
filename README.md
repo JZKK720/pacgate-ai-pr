@@ -144,7 +144,7 @@ heading rather than repeated as release-note bullets.
 - Knowledge graph: 935 nodes, 2220 edges, 49 communities
 - Staff-facing user handbooks (EN/ZH) at `docs/PACGATE-LAW-STAFF-HANDBOOK*.md` with PDF exports
 
-### Model policy (updated 2026-12-27)
+### Model policy (updated 2027-01-01)
 
 | Role | Model |
 |---|---|
@@ -152,6 +152,7 @@ heading rather than repeated as release-note bullets.
 | Cloud utility | `minimax-m3.1-flash:cloud` |
 | Cloud specialist fallback | `deepseek-v4.1-flash:1214-cloud` |
 | Cloud specialist (second) | `glm-5.4:cloud` |
+| Cloud fast flash (selectable picker option; vision + 1M context) | `kimi-k3.2-flash:cloud` |
 | AIPC local master | `qwen4:35b-a3b` |
 | AIPC local sub | `inkling-2-mini:26b-a5b` |
 | Compact / quick local fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
@@ -162,7 +163,10 @@ residency for Qwen4 (36 GB) and Inkling Mini (19 GB); neither is presented as
 fully resident on the dGPU. Nemotron remains the compact, fast fallback. The
 same Nomic embedding model is used by Pacgate RAG and OpenViking, while
 OpenViking chunking is algorithmic and its Qwen4 VLM call handles semantic
-extraction or images. No extra standalone generative model is required.
+extraction or images. `kimi-k3.2-flash:cloud` is a picker-only option (thinking
+is suppressed when flash mode is selected so output tokens are never consumed
+by hidden reasoning); it never replaces local embeddings, OCR, sanitizer NER,
+or Laya. No extra standalone generative model is required.
 
 The firm accepts prompt egress to ollama.com for explicitly selected chat and
 QM generation. Automatic DeerFlow escalation remains local. File storage,

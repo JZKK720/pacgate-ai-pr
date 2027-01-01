@@ -1426,6 +1426,7 @@ $gates += 'scripts/test-bundled-skill-scan.ps1'
 #               verdict
 # live: an English clause actually comes back graded
 $gates += 'scripts/test-laya-tools.ps1'
+$gates += 'scripts/test-stage-laya-models.ps1'
 
 $failed = @()
 $registeredPasses = 0

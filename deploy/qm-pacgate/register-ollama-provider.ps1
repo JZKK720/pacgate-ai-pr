@@ -30,9 +30,9 @@
 #   2. /var/run/docker.sock must be mounted with group_add ["0"], or sandbox turns fail.
 #
 # USAGE
-#   .\register-ollama-provider.ps1                        # registers all four cloud tags; base model = inkling-2-small:cloud
-#   .\register-ollama-provider.ps1 -Model deepseek-v4.1-flash:1214-cloud
-#   .\register-ollama-provider.ps1 -Models inkling-2-small:cloud,minimax-m3.1-flash:cloud,deepseek-v4.1-flash:1214-cloud,glm-5.4:cloud
+#   .\register-ollama-provider.ps1                        # registers all five cloud tags; base model = inkling-2-small:cloud
+#   .\register-ollama-provider.ps1 -Model kimi-k3.2-flash:cloud
+#   .\register-ollama-provider.ps1 -Models inkling-2-small:cloud,minimax-m3.1-flash:cloud,deepseek-v4.1-flash:1214-cloud,glm-5.4:cloud,kimi-k3.2-flash:cloud
 #   .\register-ollama-provider.ps1 -WhatIf
 
 #
@@ -43,7 +43,7 @@ param(
     # Bare Ollama model id (colons allowed, no `custom/` prefix). This is the model
     # the org base model is pointed at; it must be one of -Models.
     [string]$Model = 'inkling-2-small:cloud',
-    # Every model to register on the provider. Defaults to the four cloud tags.
+    # Every model to register on the provider. Defaults to the five cloud tags.
     [string[]]$Models = @(),
     [string]$Provider = 'ollama',
     [string]$OllamaBaseUrl = 'http://host.docker.internal:11434/v1',
@@ -58,11 +58,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-# The three Ollama cloud tags this deployment offers. Registered together on the
+# The five Ollama cloud tags this deployment offers. Registered together on the
 # `ollama` custom provider so each is selectable in /settings; `-Model` only
 # picks which one becomes the org base model.
 if ($Models.Count -eq 0) {
-    $Models = @('inkling-2-small:cloud', 'minimax-m3.1-flash:cloud', 'deepseek-v4.1-flash:1214-cloud', 'glm-5.4:cloud')
+    $Models = @('inkling-2-small:cloud', 'minimax-m3.1-flash:cloud', 'deepseek-v4.1-flash:1214-cloud', 'glm-5.4:cloud', 'kimi-k3.2-flash:cloud')
 }
 # This script lives IN the deployment directory, so qm.config.jsonc and .env are beside it.
 $deployDir = $PSScriptRoot
@@ -214,6 +214,33 @@ catch {
           " and that the BARE id was registered (no custom/ prefix).")
 }
 finally { Remove-Item -LiteralPath $baseBody -ErrorAction SilentlyContinue }
+
+# ── 3. Sync the Web UI model-picker allowlist (webui-models) ──────────────────
+# QM stores an org-wide picker allowlist in webui_model_configs, and surface.ts
+# renders ONLY those ids when it is set. Without this step, registering models on
+# the provider left them invisible in qm's Web UI model picker (observed live on
+# 2027-01-01: webui_model_configs still held retired deepseek 1017 and omitted
+# glm-5.4 entirely, even though all four were registered on the provider).
+$pickerIds = @($Models | ForEach-Object { "custom/$Provider/$_" })
+$pickerBody = Join-Path ([IO.Path]::GetTempPath()) 'qm-webui-models.json'
+Set-Content -LiteralPath $pickerBody -Value (@{ ids = $pickerIds } | ConvertTo-Json -Compress) -Encoding ASCII -NoNewline
+try {
+    if ($WhatIf) {
+        Write-Host "  [whatif] PUT /v1/admin/scopes/org:$orgId/webui-models -> $($pickerIds -join ', ')" -ForegroundColor Yellow
+    }
+    else {
+        $code = & curl.exe -s -b $jar -o NUL -w '%{http_code}' -X PUT `
+            "http://localhost:$CorePort/v1/admin/scopes/org:$orgId/webui-models" `
+            -H 'Content-Type: application/json' -H "Origin: $PublicUrl" `
+            --data-binary "@$pickerBody" 2>&1
+        $code = "$code".Trim()
+        if ($code -ne '200') {
+            Fail "webui-models picker update failed (HTTP $code). The provider models are registered, but qm's Web UI picker allowlist was not updated."
+        }
+        Write-Host "  [ok] Web UI model picker allowlist -> $($pickerIds.Count) Ollama model(s) ($code)" -ForegroundColor Green
+    }
+}
+finally { Remove-Item -LiteralPath $pickerBody -ErrorAction SilentlyContinue }
 
 Write-Host ''
 Write-Host 'RESULT: Ollama lane registered and selected.' -ForegroundColor Green

@@ -173,6 +173,7 @@ Nemotron roster, run `.\install.ps1 -Update -ModelProfile Compact`.
 | Cloud utility | `minimax-m3.1-flash:cloud` |
 | Cloud specialist fallback | `deepseek-v4.1-flash:1214-cloud` |
 | Cloud specialist (second) | `glm-5.4:cloud` |
+| Cloud fast flash (picker option, 335B MoE, 1M context, vision + tools) | `kimi-k3.2-flash:cloud` |
 | Local master | `qwen4:35b-a3b` |
 | Local sub | `inkling-2-mini:26b-a5b` |
 | Compact / quick fallback and pacgate Mid/Low | `nemotron-3.5-bolt:e4b-q8_0` |
@@ -185,6 +186,14 @@ available as the compact fallback and pacgate workflow Mid/Low model.
 Inkling Mini's loop requires a larger visible-output budget than a tiny utility
 cap: a 300-token title probe returned empty, while the shipped 8192-token cap
 completed. Keep it as the explicit local sub, not a title/memory/summary model.
+
+`kimi-k3.2-flash:cloud` is a selectable cloud picker entry (pre-pulled into
+Ollama's manifest list at zero local weight cost; it is also registered on qm's
+Ollama provider so it appears in qm `/settings`). Selecting Flash mode disables
+thinking via `reasoning_effort: none`, because K3.2 Flash at medium/high effort
+can consume its whole token budget on hidden reasoning. It is not wired to any
+automatic escalation or auxiliary lane, and it does not replace `nomic-embed-text`,
+PaddleOCR, the local sanitizer NER, or Laya.
 
 OpenViking has two independent model roles:
 

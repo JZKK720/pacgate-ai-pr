@@ -194,7 +194,7 @@ if ($preflightFunction.Success) {
             } `
             -CapacityCheck {}
         Check 'Aipc32 accepts pull progress plus exit code zero' `
-            ($pulled -eq 8)
+            ($pulled -eq 9)
     } catch {
         Check 'Aipc32 accepts pull progress plus exit code zero' $false `
             $_.Exception.Message

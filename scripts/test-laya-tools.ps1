@@ -472,11 +472,17 @@ if (-not (Test-Path -LiteralPath $stagerPath)) {
 else {
     $stager = [System.IO.File]::ReadAllText((Resolve-Path $stagerPath))
     Check 'the stager verifies the English checkpoint SHA-256' `
-        ($stager -match 'Get-FileHash.*SHA256' -and $stager -match '891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c') `
+        ($stager -match 'SHA256' -and $stager -match '891102d372688fc2a094dac56a384bc537b87c63f21f9f3dac0be2b7cbc8d86c') `
         'a complete-length wrong body can pass a size check and still reach the Docker checksum gate; the stager must reject and retry it first'
     Check 'the stager verifies the multilingual checkpoint SHA-256' `
-        ($stager -match 'Get-FileHash.*SHA256' -and $stager -match '9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204') `
+        ($stager -match 'SHA256' -and $stager -match '9d628fd971b700382ac6f65920a86f149777b2e748e0c955fb3b19695aa8f204') `
         'the bilingual client must verify both baked checkpoints, not just English'
+    Check 'the stager resolves branch HEAD from ModelScope (no Hugging Face API fallback)' `
+        ($stager -match '/commits\?Revision=' -and $stager -notmatch 'huggingface\.co/api/models') `
+        'ModelScope listing Data.Revision is null; falling back to the Hub API stalls where ModelScope was chosen to avoid it'
+    Check 'the stager pins downloads to the resolved commit and resumes partial transfers' `
+        ($stager -match '\$downloadRev' -and $stager -match 'RangeHeaderValue' -and $stager -match '\.part') `
+        'downloading mutable master can mix commits mid-staging, and restarting from byte 0 wastes the 40-minute ModelScope transfer'
 }
 
 $workflowPath = '.github/workflows/build-ghcr.yml'

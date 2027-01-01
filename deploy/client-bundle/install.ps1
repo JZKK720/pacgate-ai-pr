@@ -3839,7 +3839,7 @@ if (-not $Update) {
 # changing PI_MODEL in .env does not migrate that runtime state, so a legacy AIPC
 # can keep MiniMax as its sole effective picker choice after every -Update even
 # though the tracked defaults now name Inkling as the master and register all
-# four cloud models. The same mismatch also affects a first install if setup-qm
+# five cloud models. The same mismatch also affects a first install if setup-qm
 # starts core without performing this live reconciliation.
 #
 # This is idempotent and does not restart qm. The registration script only updates
@@ -3857,7 +3857,7 @@ if ($qmCoreRunning -and (Test-Path -LiteralPath $qmProviderScript)) {
         -Model 'inkling-2-small:cloud'
     $qmProviderExit = $LASTEXITCODE
     if ($qmProviderExit -eq 0) {
-        Write-Host '[OK] qm Ollama provider reconciled: Inkling master plus all four cloud models' -ForegroundColor Green
+        Write-Host '[OK] qm Ollama provider reconciled: Inkling master plus all five cloud models' -ForegroundColor Green
     }
     elseif ($qmProviderExit -eq 2) {
         Write-Host '[WARN] qm provider reconciliation could not be checked; live picker state may still be stale.' -ForegroundColor Yellow

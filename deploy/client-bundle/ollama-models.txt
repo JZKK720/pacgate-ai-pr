@@ -52,10 +52,10 @@ nemotron-3.5-bolt:e4b-q8_0
 nomic-embed-text:latest
 
 # --- deer-flow active models + qm harness model ---
-# Pacgate 2026-12-27: cloud roster rotated. deepseek-v4.1-flash:1017-cloud was
-# RETIRED and replaced by deepseek-v4.1-flash:1214-cloud; glm-5.4:cloud was
-# ADDED as a second specialist. The four entries below are the roster: inkling
-# (master), minimax (utility), deepseek 1214 and glm-5.4. Cloud entries are
+# Pacgate 2027-01-01: kimi-k3.2-flash:cloud ADDED as the fifth cloud option.
+# Prior rotation 2026-12-27: deepseek-v4.1-flash:1017-cloud retired for 1214,
+# glm-5.4:cloud added. The five cloud entries are inkling (master), minimax
+# (utility), deepseek 1214, glm-5.4 and kimi-k3.2-flash. Cloud entries are
 # picker OPTIONS only - the deer-flow default is nemotron-3.5-bolt:e4b-q8_0
 # (local, 9.8 GB; also the OpenViking VLM) and auto-escalation stays local. It
 # was nemotron-3.5-lightning until 2026-10-19, when that 25 GB entry was
@@ -67,6 +67,7 @@ inkling-2-small:cloud
 minimax-m3.1-flash:cloud
 deepseek-v4.1-flash:1214-cloud
 glm-5.4:cloud
+kimi-k3.2-flash:cloud
 # qm MODEL_NAME stays unset (checked-in docker target default).
 
 # --- Alternative local models (do NOT enable for Main tier) ---

@@ -97,9 +97,16 @@ cd backend && uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port
 | `minimax-m3.1-flash:cloud` | 云端辅助模型 | 标题、检测、判断等短任务 |
 | `deepseek-v4.1-flash:1214-cloud` | 云端专家回退 | 工具密集或代码密集任务 |
 | `glm-5.4:cloud` | 云端专家（第二） | 深度分析与长程推理任务 |
+| `kimi-k3.2-flash:cloud` | 云端高速 Flash（可选） | 高频日常研究、中英文起草与工具调用（1M 上下文、视觉） |
 
 Qwen4 与 Inkling Mini 不是完全驻留在 16 GB 独显；Aipc32 使用系统内存加
 独显的混合驻留，并保留 8 GB 主机内存预留。
+
+`kimi-k3.2-flash:cloud` 只在模型选择器中显式选择时才会调用（会把提示词发送至
+ollama.com）。选择器默认的 Flash 模式通过 `reasoning_effort: none` 关闭隐藏思考，
+避免思考耗尽 `max_tokens` 导致空回复；若手动开启思考模式，建议选择 `low` 档位。
+它不承担标题、记忆、摘要、自动路由或 OpenViking 抽取车道，也不替代
+`nomic-embed-text`（嵌入）、PaddleOCR（OCR 坐标抽取）或本地脱敏 NER。
 
 > **切换模型**：运行 `install.ps1 -Update -ModelProfile Aipc32` 或
 > `-ModelProfile Compact`。不要手改仓库跟踪的 `deer-flow-config.yaml`。
