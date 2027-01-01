@@ -131,7 +131,8 @@ $report.versions['laya_running'] = [bool](@($report.images | Where-Object { $_.n
 # ── 3. Model + rendered config parity ─────────────────────────────────────
 $dfYaml = Join-Path $bundleDir 'deer-flow-config.aipc-32g.yaml'
 if (-not (Test-Path $dfYaml)) { $dfYaml = Join-Path $bundleDir 'deer-flow-config.yaml' }
-$dfHash = Sha256-File $dfYaml
+$dfRawForHash = if (Test-Path $dfYaml) { [IO.File]::ReadAllText((Resolve-Path $dfYaml)) } else { '' }
+$dfHash = Sha256-Text ($dfRawForHash -replace "`r`n", "`n")
 $report.config_hashes['deer_flow_yaml_file'] = [IO.Path]::GetFileName($dfYaml)
 $report.config_hashes['deer_flow_yaml_sha256'] = $dfHash
 if ($ExpectedDeerFlowYamlSha256 -and $dfHash -ne $ExpectedDeerFlowYamlSha256.ToLowerInvariant()) {
@@ -167,9 +168,7 @@ if ($ExpectedOpenVikingVlm) {
     }
 }
 
-# Hash of deer-flow YAML + OpenViking vlm/embedding block, for cross-AIPC comparison
-$dfRaw = if (Test-Path $dfYaml) { [IO.File]::ReadAllText((Resolve-Path $dfYaml)) } else { '' }
-$report.config_hashes['deer_flow_yaml_sha256'] = Sha256-Text ($dfRaw -replace "`r`n", "`n")
+# Cross-AIPC comparison hash is the LF-normalized deer-flow YAML hash computed above.
 
 # ── 4. Acceptance gates ───────────────────────────────────────────────────
 $gates = @(

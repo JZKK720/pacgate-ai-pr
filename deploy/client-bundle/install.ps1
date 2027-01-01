@@ -3055,9 +3055,22 @@ if ($Update) {
     $ovSvcRepo = Get-ClientBundleRepoRoot -BundleRoot $PSScriptRoot
     $ovSvcScript = if ($ovSvcRepo) { Join-Path $ovSvcRepo 'scripts\ov-issue-service-key.ps1' }
                    else { '.\scripts\ov-issue-service-key.ps1' }
+    $svcBeforeStep = ''
+    $envBeforeStep = Get-Content -LiteralPath (Join-Path (Get-Location) '.env') -ErrorAction SilentlyContinue
+    foreach ($lnB in @($envBeforeStep)) { if ($lnB -match '^\s*OPENVIKING_SERVICE_KEY\s*=(.+)$') { $svcBeforeStep = $Matches[1].Trim() } }
     if (Test-Path -LiteralPath $ovSvcScript) {
         try {
             & $ovSvcScript -EnvFile (Join-Path (Get-Location) '.env') | Out-Host
+            $ovSvcExit = $LASTEXITCODE
+            if ($ovSvcExit -ne 0) {
+                Write-Host "[WARN] ov-issue-service-key.ps1 exited $ovSvcExit - existing service key left unchanged." -ForegroundColor Yellow
+            }
+            $envAfterStep = Get-Content -LiteralPath (Join-Path (Get-Location) '.env') -ErrorAction SilentlyContinue
+            foreach ($lnA in @($envAfterStep)) { if ($lnA -match '^\s*OPENVIKING_SERVICE_KEY\s*=(.+)$') { $script:ovServiceKeyNow = $Matches[1].Trim() } }
+            if ($script:ovServiceKeyNow -and $script:ovServiceKeyNow -ne $svcBeforeStep) {
+                $script:ovServiceKeyRotated = $true
+                $envVars['OPENVIKING_SERVICE_KEY'] = $script:ovServiceKeyNow
+            }
         } catch { Write-Host "[WARN] OpenViking service-key issuance could not run: $($_.Exception.Message)" -ForegroundColor Yellow }
     }
     $dfConn = ".\deer-flow-extensions-config.json"
@@ -3507,6 +3520,29 @@ if ($Update) {
                     $qmModelPinsChanged += "$utilityPin -> minimax-m3.1-flash:cloud"
                 }
             }
+            # Converge the running QM core container's env (LOCAL_SANDBOX_IMAGE,
+            # model pins) with staged compose.qm.yaml. A plain `restart` does NOT
+            # update container environment variables - only recreate does - and
+            # otherwise QM core keeps launching the OLD 0.3.31 sandbox wrapper
+            # forever after an update (observed live 2027-01-01: staged compose
+            # pinned 0.3.32 while qm-pacgate-core still had 0.3.31 in env).
+            $stagedComposeQ = Get-Content (Join-Path $qmRuntime 'compose.qm.yaml') -Raw -ErrorAction SilentlyContinue
+            $mStageImg = [regex]::Match($stagedComposeQ, 'LOCAL_SANDBOX_IMAGE:\s*\$\{LOCAL_SANDBOX_IMAGE:-([^}]+)\}')
+            $wantSandboxImg = if ($mStageImg.Success) { $mStageImg.Groups[1].Value.Trim() } else { '' }
+            $runSandboxImg = ''
+            if ($wantSandboxImg) {
+                $prevEapQ = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+                try { $runSandboxImg = (& docker exec qm-pacgate-core printenv LOCAL_SANDBOX_IMAGE 2>$null | Out-String).Trim() } finally { $ErrorActionPreference = $prevEapQ }
+            }
+            if ($wantSandboxImg -and $runSandboxImg -ne $wantSandboxImg) {
+                Write-Host "  Recreating qm core so running LOCAL_SANDBOX_IMAGE ('$runSandboxImg') matches staged ('$wantSandboxImg')..." -ForegroundColor Yellow
+                Push-Location $qmRuntime
+                try {
+                    Invoke-WithNativeStderr { docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core }
+                } finally { Pop-Location }
+                Write-Host "  [OK] qm core recreated on '$wantSandboxImg'" -ForegroundColor Green
+            }
+
             if ($qmModelPinsChanged.Count -gt 0) {
                 Write-Host '  [OK] Migrated known legacy qm model pins:' -ForegroundColor Green
                 $qmModelPinsChanged | ForEach-Object { Write-Host "       $_" -ForegroundColor DarkGray }
@@ -3523,19 +3559,39 @@ if ($Update) {
             # while the deer-flow lane works - the exact split-brain this file is
             # meant to prevent. Only ever overwrite when we actually rotated a key
             # in THIS run; never invent one.
-            if ($script:ovServiceKeyRotated -and $envVars['OPENVIKING_SERVICE_KEY']) {
+            # Sync QM's OpenViking service key from the bundle's VERIFIED service key
+            # whenever QM's copy differs - not only on a same-run rotation. A failed
+            # or skipped issuance in an earlier run could leave QM holding an old key
+            # that OpenViking now answers with 401 (observed live 2027-01-01 after the
+            # 0.3.32 OpenViking update). Update both OPENVIKING_SERVICE_KEY and
+            # OPENVIKING_API_KEY (setup-qm.ps1 maps OPENVIKING_API_KEY = service key)
+            # and RECREATE core (not `restart`, which does not reload container env).
+            $qmEnvForKey = Get-Content -LiteralPath $qmEnvPath -Raw -ErrorAction SilentlyContinue
+            $qmSvcExisting = ''
+            $mQmSvc = [regex]::Match($qmEnvForKey, '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=\s*(.*)$')
+            if ($mQmSvc.Success) { $qmSvcExisting = $mQmSvc.Groups[1].Value.Trim() }
+            $targetSvcKey = $envVars['OPENVIKING_SERVICE_KEY']
+            if ($targetSvcKey -and $targetSvcKey -notmatch '^change-me' -and $qmSvcExisting -ne $targetSvcKey) {
                 $qmEnvRaw0 = [System.IO.File]::ReadAllText($qmEnvPath)
-                $newKey = $envVars['OPENVIKING_SERVICE_KEY']
+                $patchedKey = $targetSvcKey.Replace('$', '$$$$')
                 if ($qmEnvRaw0 -match '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=') {
-                    $qmEnvRaw0 = [regex]::Replace($qmEnvRaw0, '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=.*$', "OPENVIKING_SERVICE_KEY=$newKey".Replace('$', '$$$$'))
+                    $qmEnvRaw0 = [regex]::Replace($qmEnvRaw0, '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=.*$', "OPENVIKING_SERVICE_KEY=$patchedKey")
                 } else {
                     $nl0 = if ($qmEnvRaw0.Length -eq 0 -or $qmEnvRaw0.EndsWith("`n")) { '' } else { "`r`n" }
-                    $qmEnvRaw0 = $qmEnvRaw0 + "$nl0" + "OPENVIKING_SERVICE_KEY=$newKey`r`n"
+                    $qmEnvRaw0 = $qmEnvRaw0 + "$nl0" + "OPENVIKING_SERVICE_KEY=$targetSvcKey`r`n"
+                }
+                if ($qmEnvRaw0 -match '(?m)^\s*OPENVIKING_API_KEY\s*=') {
+                    $qmEnvRaw0 = [regex]::Replace($qmEnvRaw0, '(?m)^\s*OPENVIKING_API_KEY\s*=.*$', "OPENVIKING_API_KEY=$patchedKey")
+                } else {
+                    $qmEnvRaw0 = $qmEnvRaw0.TrimEnd() + "`r`nOPENVIKING_API_KEY=$targetSvcKey`r`n"
                 }
                 [System.IO.File]::WriteAllText($qmEnvPath, $qmEnvRaw0, (New-Object System.Text.UTF8Encoding($false)))
-                Write-Host "  [OK] qm .env OPENVIKING_SERVICE_KEY updated to match the re-issued key" -ForegroundColor Green
-                Write-Host "       Recreate qm core for it to take effect:" -ForegroundColor Gray
-                Write-Host "         cd qm-pacgate; docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core" -ForegroundColor Gray
+                Write-Host "  [OK] qm .env OpenViking service key synchronized with bundle key" -ForegroundColor Green
+                Push-Location $qmRuntime
+                try {
+                    Invoke-WithNativeStderr { docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core }
+                } finally { Pop-Location }
+                Write-Host "  [OK] qm core recreated so sandbox picks up the new OpenViking key and sandbox image pin" -ForegroundColor Green
             }
 
             Write-Host "  (.env preserved - generated qm secrets are left untouched)" -ForegroundColor Gray

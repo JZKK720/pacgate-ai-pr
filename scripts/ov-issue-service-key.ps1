@@ -38,7 +38,7 @@
 [CmdletBinding()]
 param(
     [string]$Container = 'openviking',
-    [string]$EnvFile = (Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/client-bundle/.env'),
+    [string]$EnvFile = '',
     [string]$AccountId = 'default',
     [string]$UserId = 'pacgate-service',
     [switch]$Rotate,
@@ -54,6 +54,7 @@ function CannotCheck($m) { Write-Host "CANNOT CHECK: $m" -ForegroundColor Yellow
 $running = & docker ps --filter "name=^$Container$" --format '{{.Names}}' 2>$null
 if (-not $running) { CannotCheck "container '$Container' is not running" }
 
+if (-not $EnvFile) { $EnvFile = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy/client-bundle/.env' }
 if (-not (Test-Path $EnvFile)) { Fail "no .env at $EnvFile" }
 
 $envText = Get-Content $EnvFile -Raw
@@ -65,11 +66,20 @@ $rootKey = $Matches[1]
 # ── does the existing service key still work? ──────────────────────────────
 function Test-ServiceKey([string]$key) {
     if (-not $key) { return $false }
-    # initialize is the cheapest call that proves the credential: the auth plugin
-    # rejects a bad/root key before any tool runs.
+    # Call localhost:1933 directly via Invoke-WebRequest (published by compose),
+    # never `curl ... -d '$json'` through docker exec sh -c: Windows PowerShell 5.1
+    # strips the double quotes inside $json and returns HTTP 400 (so every valid
+    # key failed the check and rotate then also failed verification).
     $body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ov-key-check","version":"1"}}}'
-    $out = & docker exec $Container sh -c "curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:1933/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'X-API-Key: $key' -d '$body'" 2>$null
-    return ("$out".Trim() -eq '200')
+    try {
+        $r = Invoke-WebRequest -Uri 'http://localhost:1933/mcp' -Method Post -Body $body `
+            -ContentType 'application/json' `
+            -Headers @{ 'Accept' = 'application/json, text/event-stream'; 'X-API-Key' = $key } `
+            -TimeoutSec 15 -UseBasicParsing -ErrorAction Stop
+        return ([int]$r.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
 }
 
 $existing = if ($envText -match '(?m)^\s*OPENVIKING_SERVICE_KEY\s*=\s*(\S+)') { $Matches[1] } else { '' }
@@ -85,28 +95,31 @@ if (-not $Rotate -and (Test-ServiceKey $existing)) {
 $issued = $null
 
 if (-not $Rotate) {
-    $createBody = '{"user_id":"' + $UserId + '","role":"admin"}'
-    $raw = & docker exec $Container sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/$AccountId/users -H 'Content-Type: application/json' -H 'X-API-Key: $rootKey' -d '$createBody'" 2>$null
-    if ($raw) {
-        try {
-            $obj = $raw | ConvertFrom-Json
-            if ($obj.result.user_key) { $issued = $obj.result.user_key }
-            elseif ($obj.error) { Write-Host "  create: $($obj.error.message)" -ForegroundColor DarkGray }
-        } catch { Write-Host "  create returned non-JSON: $raw" -ForegroundColor DarkGray }
+    $createBody = @{ user_id = $UserId; role = 'admin' } | ConvertTo-Json -Compress
+    try {
+        $obj = Invoke-RestMethod -Uri "http://localhost:1933/api/v1/admin/accounts/$AccountId/users" -Method Post `
+            -Body $createBody -ContentType 'application/json' -Headers @{ 'X-API-Key' = $rootKey } -TimeoutSec 30 -ErrorAction Stop
+        if ($obj.result.user_key) { $issued = $obj.result.user_key }
+        elseif ($obj.user_key) { $issued = $obj.user_key }
+        elseif ($obj.error) { Write-Host "  create: $($obj.error.message)" -ForegroundColor DarkGray }
+    } catch {
+        $errMsg = $_.Exception.Message
+        try { if ($_.ErrorDetails.Message) { $errMsg = $_.ErrorDetails.Message } } catch {}
+        Write-Host "  create: $errMsg" -ForegroundColor DarkGray
     }
 }
 
 if (-not $issued) {
-    # Already exists (or we were asked to rotate): regenerate. The old key is
-    # invalidated immediately, which is why the result is written to .env before
-    # anything else uses it.
-    $raw2 = & docker exec $Container sh -c "curl -s -X POST http://127.0.0.1:1933/api/v1/admin/accounts/$AccountId/users/$UserId/key -H 'Content-Type: application/json' -H 'X-API-Key: $rootKey'" 2>$null
-    if ($raw2) {
-        try {
-            $obj2 = $raw2 | ConvertFrom-Json
-            if ($obj2.result.user_key) { $issued = $obj2.result.user_key }
-            elseif ($obj2.error) { Write-Host "  rotate: $($obj2.error.message)" -ForegroundColor DarkGray }
-        } catch { Write-Host "  rotate returned non-JSON: $raw2" -ForegroundColor DarkGray }
+    try {
+        $obj2 = Invoke-RestMethod -Uri "http://localhost:1933/api/v1/admin/accounts/$AccountId/users/$UserId/key" -Method Post `
+            -ContentType 'application/json' -Headers @{ 'X-API-Key' = $rootKey } -TimeoutSec 30 -ErrorAction Stop
+        if ($obj2.result.user_key) { $issued = $obj2.result.user_key }
+        elseif ($obj2.user_key) { $issued = $obj2.user_key }
+        elseif ($obj2.error) { Write-Host "  rotate: $($obj2.error.message)" -ForegroundColor DarkGray }
+    } catch {
+        $errMsg2 = $_.Exception.Message
+        try { if ($_.ErrorDetails.Message) { $errMsg2 = $_.ErrorDetails.Message } } catch {}
+        Write-Host "  rotate: $errMsg2" -ForegroundColor DarkGray
     }
 }
 
