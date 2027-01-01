@@ -89,6 +89,24 @@ function Get-PortalUrl {
     return $value
 }
 
+# Compute SHA-256 via .NET streaming rather than Get-FileHash: on Windows
+# PowerShell 5.1 machines that also have PowerShell 7 installed, PSModulePath can
+# point Get-FileHash's module autoload at PS 7's Microsoft.PowerShell.Utility,
+# throwing "Get-FileHash is not recognized" mid-install (observed live on this
+# machine during install.ps1 -Update at line 1537). Streaming also avoids loading
+# multi-MB files into memory.
+function Get-PacgateFileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = New-Object System.IO.FileStream((Resolve-Path -LiteralPath $Path).Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToUpperInvariant()
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Get-QmSandboxImage {
     param(
         [Parameter(Mandatory = $true)][string]$ComposePath
@@ -137,7 +155,7 @@ function Ensure-QmDockerCli {
     Write-Host "`nFetching the static docker CLI ($dockerVer) for the core container..." -ForegroundColor Cyan
     $tgzPath = Join-Path $env:TEMP $tgzName
     Invoke-WebRequest -Uri $url -OutFile $tgzPath -TimeoutSec 300
-    $actualSha = (Get-FileHash $tgzPath -Algorithm SHA256).Hash.ToLower()
+    $actualSha = (Get-PacgateFileSha256 -Path $tgzPath).ToLower()
     if ($actualSha -ne $expectSha) {
         Write-Host "ERROR: docker CLI checksum mismatch: want $expectSha got $actualSha" -ForegroundColor Red
         Write-Host "       Do NOT install an unverified binary. Check the version and update the hash." -ForegroundColor Red

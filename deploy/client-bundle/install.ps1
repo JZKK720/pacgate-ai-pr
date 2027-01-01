@@ -119,6 +119,24 @@ function Get-EffectiveModelProfile {
     return 'Compact'
 }
 
+# Compute SHA-256 via .NET streaming rather than Get-FileHash: on Windows
+# PowerShell 5.1 machines that also have PowerShell 7 installed, PSModulePath can
+# point Get-FileHash's module autoload at PS 7's Microsoft.PowerShell.Utility,
+# throwing "Get-FileHash is not recognized" mid-install (observed live on this
+# machine during install.ps1 -Update at line 1537). Streaming also avoids loading
+# multi-MB files into memory.
+function Get-PacgateFileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = New-Object System.IO.FileStream((Resolve-Path -LiteralPath $Path).Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToUpperInvariant()
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Get-ModelProfileEnvValues {
     param(
         [ValidateSet('Compact', 'Aipc32')]
@@ -755,7 +773,7 @@ try {
     $selfFile = $PSCommandPath
     if (-not $selfFile) { $selfFile = $MyInvocation.MyCommand.Path }
     if ($selfFile -and (Test-Path $selfFile)) {
-        $script:PacgateInstallScriptHash = (Get-FileHash -Path $selfFile -Algorithm SHA256).Hash
+        $script:PacgateInstallScriptHash = (Get-PacgateFileSha256 -Path $selfFile)
         $env:PACGATE_INSTALL_SCRIPT_HASH = $script:PacgateInstallScriptHash
     }
 } catch { }
@@ -1534,7 +1552,7 @@ if ($Update -and -not $SkipRepoPull) {
     $selfPath = $PSCommandPath
     if (-not $selfPath) { $selfPath = $MyInvocation.MyCommand.Path }
     if ($selfPath -and (Test-Path $selfPath)) {
-        $selfHash = (Get-FileHash -Path $selfPath -Algorithm SHA256).Hash
+        $selfHash = (Get-PacgateFileSha256 -Path $selfPath)
         $ranHash = $env:PACGATE_INSTALL_SCRIPT_HASH
         if ($ranHash -and $ranHash -ne $selfHash) {
             Write-Host ""
@@ -3397,8 +3415,8 @@ if ($Update) {
                 # Compare CONTENT, not timestamps: a git checkout rewrites mtimes
                 # on files whose bytes are identical, which would report every
                 # file as changed on every update and bury the real change.
-                $srcHash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
-                $dstHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+                $srcHash = (Get-PacgateFileSha256 -Path $f.FullName)
+                $dstHash = (Get-PacgateFileSha256 -Path $dest)
                 if ($srcHash -ne $dstHash) {
                     Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
                     $changed += $rel

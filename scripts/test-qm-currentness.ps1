@@ -67,6 +67,18 @@ $script:qmNotes = @()
 # container bounce that cannot possibly help.
 $script:configFailures = 0
 
+function Get-PacgateFileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = New-Object System.IO.FileStream((Resolve-Path -LiteralPath $Path).Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Write-Pass([string]$m) { Write-Host "  [PASS] $m" -ForegroundColor Green }
 function Write-Fail([string]$m) { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:failures++ }
 function Write-ConfigFail([string]$m) { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:failures++; $script:configFailures++ }
@@ -291,8 +303,8 @@ if ($StaticOnly) {
         $dst = Join-Path $staged $rel
         if (-not (Test-Path -LiteralPath $dst)) { $missing += $rel; continue }
         $compared++
-        $ha = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
-        $hb = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+        $ha = (Get-PacgateFileSha256 -Path $f.FullName).ToUpper()
+        $hb = (Get-PacgateFileSha256 -Path $dst).ToUpper()
         if ($ha -cne $hb) { $changed += $rel }
     }
     if ($missing.Count -eq 0 -and $changed.Count -eq 0) {
@@ -429,7 +441,7 @@ if ($StaticOnly) {
         @(Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue |
             ForEach-Object { [pscustomobject]@{
                 p = $_.FullName.Substring($root.Length + 1).Replace('\', '/')
-                h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() } } |
+                h = (Get-PacgateFileSha256 -Path $_.FullName).ToLowerInvariant() } } |
             Sort-Object { $_.p } -CaseSensitive |
             ForEach-Object { "$($_.h) $($_.p)" })
     }
@@ -475,7 +487,7 @@ if ($StaticOnly) {
                     }
                 }
             } else {
-                $hostHash = (Get-FileHash -LiteralPath $mine -Algorithm SHA256).Hash.ToLowerInvariant()
+                $hostHash = (Get-PacgateFileSha256 -Path $mine).ToLowerInvariant()
                 $liveHash = ((docker exec $cname sh -c "sha256sum '$dst' 2>/dev/null | cut -d' ' -f1" 2>$null) -join '').Trim()
                 if (-not $liveHash) {
                     Write-Fail "$cname cannot read $dst, so what it serves cannot be compared to this tree"

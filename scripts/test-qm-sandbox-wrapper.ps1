@@ -14,6 +14,18 @@ $firecrawlSource = Join-Path $repo 'deploy\qm-pacgate\sandbox\tools\firecrawl-qm
 $script:failed = 0
 $script:passed = 0
 
+function Get-PacgateFileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = New-Object System.IO.FileStream((Resolve-Path -LiteralPath $Path).Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Check([string]$Name, [bool]$Condition, [string]$Detail = '') {
     if ($Condition) {
         $script:passed++
@@ -75,14 +87,14 @@ if ($Image) {
 
     $imagePacgateHashRun = Invoke-ImageCommand 'sha256sum /usr/local/bin/pacgate_qm.py'
     $imagePacgateHash = ($imagePacgateHashRun.Stdout.Trim() -split '\s+')[0]
-    $sourcePacgateHash = (Get-FileHash -LiteralPath $pacgateSource -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sourcePacgateHash = (Get-PacgateFileSha256 -Path $pacgateSource).ToLowerInvariant()
     Check 'image pacgate_qm.py matches tracked source' `
         ($imagePacgateHashRun.ExitCode -eq 0 -and $imagePacgateHash -eq $sourcePacgateHash) `
         "image=$imagePacgateHash source=$sourcePacgateHash"
 
     $imageFirecrawlHashRun = Invoke-ImageCommand 'sha256sum /usr/local/bin/firecrawl_qm.py'
     $imageFirecrawlHash = ($imageFirecrawlHashRun.Stdout.Trim() -split '\s+')[0]
-    $sourceFirecrawlHash = (Get-FileHash -LiteralPath $firecrawlSource -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sourceFirecrawlHash = (Get-PacgateFileSha256 -Path $firecrawlSource).ToLowerInvariant()
     Check 'image firecrawl_qm.py matches tracked source' `
         ($imageFirecrawlHashRun.ExitCode -eq 0 -and $imageFirecrawlHash -eq $sourceFirecrawlHash) `
         "image=$imageFirecrawlHash source=$sourceFirecrawlHash"

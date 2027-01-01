@@ -297,6 +297,10 @@ Check 'installer reads the AIPC pre-pull list for Aipc32' `
 Check 'installer pins AIPC OpenViking VLM to Nemotron (matching ov.conf.template)' `
     ($install -match 'OPENVIKING_VLM_MODEL.*nemotron-3\.5-bolt:e4b-q8_0' -and
      $install -match 'LegacyValues @\(''qwen4:35b-a3b''\)')
+Check 'installer hashes via .NET helper (immune to PS7/PS5.1 PSModulePath Get-FileHash collision)' `
+    ($install -match 'function Get-PacgateFileSha256' -and $install -notmatch '(?m)^\s*\$[^=]+\s*=\s*\(Get-FileHash') `
+    'Get-FileHash fails mid-update when PSModulePath is inherited across PS 7 and PS 5.1 (crashed install.ps1 self-update on line 1537)'
+
 Check 'installer does not write a generic process environment variable' `
     (-not ($install -match '\[Environment\]::SetEnvironmentVariable'))
 Check 'installer does not retarget pacgate-api Mid to Qwen4' `
