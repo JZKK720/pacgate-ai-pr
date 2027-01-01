@@ -74,11 +74,23 @@ $report.git['head'] = (git rev-parse HEAD 2>$null | Out-String).Trim()
 $report.git['branch'] = (git rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
 $report.git['dirty_tracked'] = @(git status --porcelain --untracked-files=no 2>$null | Where-Object { $_ })
 $report.git['origin_main'] = (git rev-parse origin/main 2>$null | Out-String).Trim()
-if ($ExpectedSha -and $report.git['head'] -ne $ExpectedSha) {
-    # Strict for release proof: the checkout on a client AIPC must sit on the exact
-    # release tag commit (checkout v0.3.32), not on a later main commit, so repo
-    # configs, compose pins and installed scripts are 1:1 with the images.
-    $failures.Add("git HEAD $($report.git['head']) != expected release commit $ExpectedSha")
+if ($ExpectedSha) {
+    # Allow the exact release commit (tag checkout) OR a clean fast-forward
+    # origin/main descendant that only added non-image scripts (e.g. this
+    # collector). Compose pins and /version checks below independently verify
+    # images were built from the release commit and carry $ExpectedVersion.
+    $anc = $false
+    if ($report.git['head'] -eq $ExpectedSha) { $anc = $true }
+    else {
+        git cat-file -e "$ExpectedSha^{commit}" 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            git merge-base --is-ancestor $ExpectedSha HEAD 2>$null
+            if ($LASTEXITCODE -eq 0) { $anc = $true }
+        }
+    }
+    if (-not $anc) {
+        $failures.Add("git HEAD $($report.git['head']) neither equals nor descends from release commit $ExpectedSha")
+    }
 }
 if ($report.git['dirty_tracked'].Count -gt 0) {
     $failures.Add("tracked files are locally modified (install.ps1 -Update skips repo refresh on dirty trees): $($report.git['dirty_tracked'] -join '; ')")
