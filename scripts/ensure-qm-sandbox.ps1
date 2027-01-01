@@ -52,6 +52,38 @@ function CannotCheck($m) {
 function Ok($m) { Write-Host "  [PASS] $m" -ForegroundColor Green }
 function Bad($m) { Write-Host "  [FAIL] $m" -ForegroundColor Red }
 
+# Windows PowerShell 5.1 turns native stderr (e.g. `docker image inspect` on an
+# image that has not been pulled yet printing "No such image") into a TERMINATING
+# NativeCommandError whenever $ErrorActionPreference = 'Stop' - even with `2>$null`.
+# install.ps1 calls `& $keeper` IN-PROCESS under $ErrorActionPreference='Stop', so
+# that error killed the entire `install.ps1 -Update` before QM reconcile, sandbox
+# pull and health checks (reproduced live on Windows PowerShell 5.1.26100 during
+# the 0.3.32 upgrade). All docker probes below run under ErrorActionPreference
+# Continue and return structured results by $LASTEXITCODE.
+function Invoke-DockerCapture {
+    param([string[]]$DockerArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & docker @DockerArgs 2>&1 | ForEach-Object { "$_" }
+        return @{ Code = $LASTEXITCODE; Text = ($out -join "`n").Trim() }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Invoke-DockerSilent {
+    param([string[]]$DockerArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $null = & docker @DockerArgs 2>&1
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 Write-Host '=== qm sandbox image is held so a prune cannot collect it ==='
 
 $compose = Join-Path $StagedDir 'compose.qm.yaml'
@@ -59,8 +91,6 @@ if (-not (Test-Path -LiteralPath $compose)) {
     CannotCheck "no compose.qm.yaml at $compose (qm is not staged on this machine)"
 }
 
-# Read the tag the deployment actually pins. A literal here would rot the moment the
-# version moves - the stale-literal defect this repo keeps re-learning.
 $text = Get-Content -LiteralPath $compose -Raw
 $m = [regex]::Match($text, 'LOCAL_SANDBOX_IMAGE:\s*\$\{LOCAL_SANDBOX_IMAGE:-([^}]+)\}')
 if (-not $m.Success) {
@@ -70,13 +100,12 @@ $image = $m.Groups[1].Value.Trim()
 Write-Host "  image: $image" -ForegroundColor DarkGray
 
 function Get-Holder {
-    $id = (& docker ps -a --filter "name=^/$KeeperName$" --format '{{.ID}}' 2>$null | Out-String).Trim()
-    if ($id) { return $id }
+    $r = Invoke-DockerCapture @('ps', '-a', '--filter', "name=^/$KeeperName$", '--format', '{{.ID}}')
+    if ($r.Code -eq 0 -and $r.Text) { return ($r.Text -split "`n" | Select-Object -First 1).Trim() }
     return $null
 }
 function Test-Image {
-    & docker image inspect $image 2>$null | Out-Null
-    return ($LASTEXITCODE -eq 0)
+    return ((Invoke-DockerSilent @('image', 'inspect', $image)) -eq 0)
 }
 
 $holder = Get-Holder
@@ -90,8 +119,8 @@ if ($Verify) {
     }
     Ok 'the sandbox image is present'
     if ($holder) {
-        $img = (& docker inspect $holder --format '{{.Image}}' 2>$null | Out-String).Trim()
-        $want = (& docker image inspect $image --format '{{.Id}}' 2>$null | Out-String).Trim()
+        $img = (Invoke-DockerCapture @('inspect', $holder, '--format', '{{.Image}}')).Text
+        $want = (Invoke-DockerCapture @('image', 'inspect', $image, '--format', '{{.Id}}')).Text
         if ($img -eq $want) {
             Ok "holder '$KeeperName' references exactly this image, so a prune cannot remove it"
             exit 0
@@ -104,7 +133,7 @@ if ($Verify) {
     exit 1
 }
 
-# ── establish the holder ────────────────────────────────────────────────────
+# Establish the holder: pull first if absent.
 if (-not $hasImage) {
     Write-Host "  image absent - pulling (5.0 GB, this can take a while)" -ForegroundColor Yellow
     & docker pull $image
@@ -115,20 +144,14 @@ if (-not $hasImage) {
     Ok 'image pulled'
 }
 
-# Replace any stale holder. Removing first keeps this idempotent - a re-run must not
-# accumulate duplicate holders pointing at old image IDs.
 if ($holder) {
-    & docker rm -f $holder 2>$null | Out-Null
+    Invoke-DockerSilent @('rm', '-f', $holder) | Out-Null
 }
 
-# `true` exits immediately; the container is created and never started, so there is
-# no process to restart and no health to check. Its only job is to be a reference.
-& docker create --name $KeeperName --entrypoint /bin/true $image 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    # Some images have no /bin/true. Falling back to the image's own entrypoint with
-    # a stopped state is still a valid reference holder.
-    & docker create --name $KeeperName $image 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+$rc = Invoke-DockerSilent @('create', '--name', $KeeperName, '--entrypoint', '/bin/true', $image)
+if ($rc -ne 0) {
+    $rc = Invoke-DockerSilent @('create', '--name', $KeeperName, $image)
+    if ($rc -ne 0) {
         Bad "could not create the holder container for $image"
         exit 1
     }
@@ -140,8 +163,8 @@ if (-not $holder) {
     exit 1
 }
 
-$img = (& docker inspect $holder --format '{{.Image}}' 2>$null | Out-String).Trim()
-$want = (& docker image inspect $image --format '{{.Id}}' 2>$null | Out-String).Trim()
+$img = (Invoke-DockerCapture @('inspect', $holder, '--format', '{{.Image}}')).Text
+$want = (Invoke-DockerCapture @('image', 'inspect', $image, '--format', '{{.Id}}')).Text
 if ($img -ne $want) {
     Bad "the holder references $img but the image is $want"
     exit 1
