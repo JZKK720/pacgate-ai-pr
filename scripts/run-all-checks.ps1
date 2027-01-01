@@ -267,6 +267,7 @@ $gates = @(    'scripts/test-install-render.ps1'
     'scripts/test-qm-restage.ps1'
     'scripts/test-staleness-probe.ps1'
     'scripts/audit-qm-bootstrap.ps1'
+    'scripts/test-qm-sandbox-wrapper.ps1'
     'scripts/test-qm-sandbox-fingerprint.ps1'
     # Proves the SQL audit's hand-written mirror of the rule layer has not drifted.
     # That mirror is a second source of truth by necessity (the audit runs as SQL,

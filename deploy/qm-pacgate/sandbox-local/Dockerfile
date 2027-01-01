@@ -9,8 +9,9 @@
 # is an idle sleep loop and nothing listens on 8080, so every exec fails with
 # "exec daemon never became reachable" while the container stays Up.
 #
-# This wrapper only adds the daemon + the CMD; all tooling (pacgate-qm,
-# firecrawl, markitdown, pandoc, fonts) is inherited from the base.
+# The base carries the document tooling (markitdown, pandoc, fonts); the tracked
+# Pacgate tool launchers below are copied on every release build. The fixed base
+# is intentionally not the source of truth for pacgate-qm or firecrawl-qm.
 #
 # Build: docker buildx build --platform linux/amd64 --provenance=false \
 #          --load -t qm-pacgate-sandbox-local:latest .
@@ -20,7 +21,20 @@
 
 FROM ghcr.io/jzkk720/pacgate-sandboxes@sha256:52e867fcb195f07c5ff32fc78e8ac3f35d000ebd5f34d6c8d792c602f6eae65b
 
-COPY microvm-agent.mjs /opt/microvm-agent/agent.mjs
+COPY sandbox/tools/pacgate-qm/pacgate-qm /usr/local/bin/pacgate-qm
+COPY sandbox/tools/pacgate-qm/pacgate_qm.py /usr/local/bin/pacgate_qm.py
+COPY sandbox/tools/firecrawl-qm/firecrawl-qm /usr/local/bin/firecrawl-qm
+COPY sandbox/tools/firecrawl-qm/firecrawl_qm.py /usr/local/bin/firecrawl_qm.py
+COPY sandbox-local/microvm-agent.mjs /opt/microvm-agent/agent.mjs
+
+RUN sed -i 's/\r$//' \
+        /usr/local/bin/pacgate-qm \
+        /usr/local/bin/firecrawl-qm && \
+    chmod a+rx \
+        /usr/local/bin/pacgate-qm \
+        /usr/local/bin/firecrawl-qm \
+        /usr/local/bin/pacgate_qm.py \
+        /usr/local/bin/firecrawl_qm.py
 
 ENV HOME=/root
 WORKDIR /root

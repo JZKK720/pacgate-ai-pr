@@ -859,16 +859,9 @@ def pacgate_list_connectors() -> str:
 # missing key or a dead endpoint returns one JSON object with available=false,
 # nothing else changes, and the agent can read the reason.
 #
-# WHY v1 AND NOT v2
-#
-# `pacgate-search/src/lib.rs` (FirecrawlConnector) and the QM sandbox tool
-# `firecrawl_qm.py` both speak v1. v2 answers with a DIFFERENT shape for search
-# (`data.web[]` rather than `data[]`), so mixing versions across three clients
-# is how one of them silently starts parsing the wrong key and returns nothing.
-# Verified 2026-11-05: v1 and v2 both still serve /search and /scrape, v1 carries
-# no announced sunset, and scrape is byte-identical (`data.markdown`). A move to
-# v2 is therefore a coordinated three-file change, not a per-call choice.
-FIRECRAWL_API_BASE = "https://api.firecrawl.dev/v1"
+# Firecrawl v2 is the supported API. Search results are grouped under
+# `data.web`; scrape still returns content at `data.markdown`.
+FIRECRAWL_API_BASE = "https://api.firecrawl.dev/v2"
 # Search descriptions can carry the whole page in markdown (measured: 12,156
 # characters for one result). Unclipped, ten results would flood the model
 # context with page bodies the agent did not ask for.
@@ -938,6 +931,14 @@ def _firecrawl_unavailable(tool: str, exc: Exception) -> str:
     )
 
 
+def _firecrawl_search_items(body: dict[str, Any]) -> list[dict[str, Any]]:
+    data = body.get("data")
+    items = data.get("web") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    return [item for item in items or [] if isinstance(item, dict)]
+
+
 @mcp.tool()
 def pacgate_web_search(query: str, limit: int = 5) -> str:
     """Search the open web (Firecrawl) for current events, company news, or
@@ -964,9 +965,7 @@ def pacgate_web_search(query: str, limit: int = 5) -> str:
         return _firecrawl_unavailable(tool, _FirecrawlUnavailable("Firecrawl reported success=false"))
 
     results = []
-    for item in body.get("data") or []:
-        if not isinstance(item, dict):
-            continue
+    for item in _firecrawl_search_items(body):
         snippet = (item.get("description") or "").strip()
         if len(snippet) > FIRECRAWL_SNIPPET_CHARS:
             snippet = snippet[:FIRECRAWL_SNIPPET_CHARS].rstrip() + "…"
@@ -1012,6 +1011,9 @@ def pacgate_web_scrape(url: str, max_chars: int = FIRECRAWL_SCRAPE_DEFAULT_CHARS
     except _FirecrawlUnavailable as exc:
         return _firecrawl_unavailable(tool, exc)
 
+    if body.get("success") is False:
+        return _firecrawl_unavailable(tool, _FirecrawlUnavailable("Firecrawl reported success=false"))
+
     # The content sits at data.markdown, NOT at the top level. Reading `markdown`
     # directly is the exact defect that made the QM sandbox tool print an empty
     # page with exit code 0 - see deploy/qm-pacgate/sandbox/tools/firecrawl-qm/.
@@ -1019,6 +1021,11 @@ def pacgate_web_scrape(url: str, max_chars: int = FIRECRAWL_SCRAPE_DEFAULT_CHARS
     if not isinstance(data, dict):
         data = {}
     markdown = data.get("markdown") or ""
+    if not isinstance(markdown, str) or not markdown.strip():
+        return _firecrawl_unavailable(
+            tool,
+            _FirecrawlUnavailable(f"Firecrawl returned no markdown for {url}"),
+        )
     meta = data.get("metadata") or {}
     truncated = len(markdown) > max_chars
     return json.dumps(

@@ -90,7 +90,7 @@ cd backend && uv run --no-sync uvicorn app.gateway.app:app --host 0.0.0.0 --port
 
 | 模型 | 说明 | 用途 |
 |---|---|---|
-| `qwen4:35b-a3b` | AIPC 本地主模型，36 GB，视觉/工具/思考 | 研究主模型、记忆抽取辅助车道 |
+| `qwen4:35b-a3b` | AIPC 本地主模型，36 GB，视觉/工具/思考 | DeerFlow 研究主模型与 Aipc32 摘要/标题车道 |
 | `inkling-2-mini:26b-a5b` | AIPC 本地副模型，19 GB，视觉/工具/思考 | 显式选择的本地复杂任务 |
 | `nemotron-3.5-bolt:e4b-q8_0` | 紧凑快速回退，9.8 GB | Compact 配置与 pacgate Mid/Low |
 | `inkling-2-small:cloud` | 云端主模型 | 长程研究与生成 |
@@ -156,7 +156,7 @@ OpenViking 通过 JSON 配置注入（`OPENVIKING_CONF_CONTENT`）：
   },
   "vlm": {
     "provider": "ollama",
-    "model": "qwen4:35b-a3b",
+    "model": "nemotron-3.5-bolt:e4b-q8_0",
     "api_base": "http://host.docker.internal:11434",
     "temperature": 0.1
   }
@@ -167,7 +167,7 @@ OpenViking 通过 JSON 配置注入（`OPENVIKING_CONF_CONTENT`）：
 
 - **端口**：`1933`（HTTP，对外暴露）
 - **embedding**：使用 Ollama 的 `nomic-embed-text`（768 维）
-- **VLM/语义抽取**：Aipc32 使用 Qwen4；Compact 使用 Nemotron。分块仍由确定性解析器完成，不需要第三个生成模型。
+- **VLM/语义抽取**：Compact 与 Aipc32 统一使用 Nemotron E4B（`nemotron-3.5-bolt:e4b-q8_0`，9.8 GB），两台 AIPC 配置一致；旧的 `qwen4:35b-a3b` VLM 覆盖在安装器更新时自动迁移。分块仍由确定性解析器完成，不需要第三个生成模型。
 - **参数边界**：`temperature`/`top_p` 是生成参数；不能替代 RAG 检索 `top_k`，也不能代替分块回归。
 - **root_api_key**：⚠️ 服务端自身配置使用 `OPENVIKING_ROOT_API_KEY`。**但 deer-flow 的 MCP 客户端（`X-API-Key`）应使用 `OPENVIKING_SERVICE_KEY`**。ROOT 密钥对租户数据 API 返回 403；用应用密钥会导致 OpenViking MCP 加载失败（症状：所有 MCP 工具都不出现）。已于 2026-12-03 实测：service 密钥下 `tools/list` 返回 27 个工具。
 

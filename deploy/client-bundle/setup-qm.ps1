@@ -281,14 +281,47 @@ try {
     # bridge is a supported operation and the boundary can be kept.
     Write-Host "`n=== Configuration ===" -ForegroundColor Cyan
 
-    $adminEmail = if ($AdminEmail) { $AdminEmail } else { Read-Host "Enter the administrator's work email (lowercased)" }
+    $existingEnvValues = @{}
+    if (Test-Path -LiteralPath '.env') {
+        foreach ($line in Get-Content -LiteralPath '.env') {
+            if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
+                $existingEnvValues[$Matches[1]] = $Matches[2].Trim()
+            }
+        }
+    }
+    $existingAdmin = ''
+    if ($existingEnvValues.ContainsKey('AUTH_ALLOWED_EMAILS') -and $existingEnvValues['AUTH_ALLOWED_EMAILS']) {
+        $existingAdmin = ($existingEnvValues['AUTH_ALLOWED_EMAILS'] -split ',')[0].Trim()
+    } elseif ($existingEnvValues.ContainsKey('ADMIN_GRANTS') -and $existingEnvValues['ADMIN_GRANTS']) {
+        $existingAdmin = (($existingEnvValues['ADMIN_GRANTS'] -split ',')[0] -split ':')[0].Trim()
+    }
+    $existingBridgeEmail = if ($existingEnvValues.ContainsKey('PACGATE_API_EMAIL')) {
+        $existingEnvValues['PACGATE_API_EMAIL']
+    } else { '' }
+    $existingBridgePassword = if ($existingEnvValues.ContainsKey('PACGATE_API_PASSWORD')) {
+        $existingEnvValues['PACGATE_API_PASSWORD']
+    } else { '' }
+
+    $adminEmail = if ($AdminEmail) {
+        $AdminEmail
+    } elseif ($existingAdmin) {
+        $existingAdmin
+    } else {
+        Read-Host "Enter the administrator's work email (lowercased)"
+    }
     if (-not $adminEmail) {
         Write-Host "ERROR: Admin email is required" -ForegroundColor Red
         exit 1
     }
     $adminEmail = $adminEmail.ToLowerInvariant()
 
-    $bridgeEmail = if ($BridgeEmail) { $BridgeEmail } else { Read-Host "Enter the Pacgate bridge service-account email (e.g. qm-bridge@pacgate.local)" }
+    $bridgeEmail = if ($BridgeEmail) {
+        $BridgeEmail
+    } elseif ($existingBridgeEmail) {
+        $existingBridgeEmail
+    } else {
+        Read-Host "Enter the Pacgate bridge service-account email (e.g. qm-bridge@pacgate.local)"
+    }
     if (-not $bridgeEmail) {
         Write-Host "ERROR: Bridge email is required" -ForegroundColor Red
         exit 1
@@ -298,6 +331,8 @@ try {
         # Non-interactive: the value arrived as plain text, so it is already a
         # string. Never echoed, never written to a log.
         $plainPassword = $BridgePassword
+    } elseif ($existingBridgePassword) {
+        $plainPassword = $existingBridgePassword
     }
     else {
         $bridgePassword = Read-Host "Enter the Pacgate bridge service-account password" -AsSecureString
@@ -532,6 +567,7 @@ try {
             Write-Host "     sign-in redirected users to their own machine." -ForegroundColor Gray
             Write-Host "     Only core needs recreating - it IS the front door in 0.1.18+." -ForegroundColor Gray
             Write-Host "       docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core" -ForegroundColor Gray
+            $qmEnvRaw = [System.IO.File]::ReadAllText($qmEnvPath)
         }
 
         # Additive repair of FIRECRAWL_API_KEY (fix 2026-11-05).
@@ -555,8 +591,28 @@ try {
                 if ($line -match '^\s*FIRECRAWL_API_KEY\s*=\s*(.*)$') { $fcRepairKey = $Matches[1].Trim() }
             }
         }
-        if ($qmEnvRaw -match '(?m)^\s*FIRECRAWL_API_KEY\s*=') {
-            Write-Host "[OK] FIRECRAWL_API_KEY already present in the qm .env" -ForegroundColor Green
+        $qmFirecrawl = [regex]::Match($qmEnvRaw, '(?m)^\s*FIRECRAWL_API_KEY\s*=\s*(.*)$')
+        if ($qmFirecrawl.Success) {
+            $qmFirecrawlKey = $qmFirecrawl.Groups[1].Value.Trim()
+            if ($qmFirecrawlKey -ne $fcRepairKey) {
+                $qmEnvRaw = [regex]::Replace(
+                    $qmEnvRaw,
+                    '(?m)^\s*FIRECRAWL_API_KEY\s*=.*$',
+                    "FIRECRAWL_API_KEY=$fcRepairKey"
+                )
+                [System.IO.File]::WriteAllText(
+                    $qmEnvPath,
+                    $qmEnvRaw,
+                    [System.Text.UTF8Encoding]::new($false)
+                )
+                Write-Host "[OK] Reconciled FIRECRAWL_API_KEY from the main bundle .env." -ForegroundColor Green
+                Write-Host "     Recreate the core so the sandbox picks it up:" -ForegroundColor Gray
+                Write-Host "       docker compose -f compose.qm.yaml up -d --force-recreate --no-deps core" -ForegroundColor Gray
+            } elseif ($qmFirecrawlKey) {
+                Write-Host "[OK] FIRECRAWL_API_KEY already matches the qm .env" -ForegroundColor Green
+            } else {
+                Write-Host "[WARN] FIRECRAWL_API_KEY is blank in the qm .env" -ForegroundColor Yellow
+            }
         }
         elseif (-not $fcRepairKey) {
             Write-Host "[WARN] FIRECRAWL_API_KEY is not set in $fcMainEnv" -ForegroundColor Yellow
@@ -867,9 +923,9 @@ QM_PUBLIC_URL=$qmPublicUrl
         Write-Host "[OK] Wrapper image pulled from GHCR" -ForegroundColor Green
     }
     elseif (Test-Path 'sandbox-local\Dockerfile') {
-        Write-Host "[WARN] Pull failed - building the wrapper locally from sandbox-local\." -ForegroundColor Yellow
+        Write-Host "[WARN] Pull failed - building the wrapper locally from the tracked qm deployment." -ForegroundColor Yellow
         docker buildx build --platform linux/amd64 --provenance=false --load `
-            -t $sandboxImage sandbox-local
+            -f sandbox-local/Dockerfile -t $sandboxImage .
         if ($LASTEXITCODE -ne 0) {
             Write-Host "ERROR: sandbox-local wrapper build failed - the SANDBOX_BACKEND=local lane will not boot." -ForegroundColor Red
             exit 1

@@ -71,8 +71,14 @@ if ($profileValuesFunction.Success) {
         -Profile 'Aipc32' `
         -Requested $true `
         -ExistingVlmModel 'custom-vlm:latest'
-    Check 'explicit Aipc32 selection adopts Qwen4 VLM' `
-        ($explicit['OPENVIKING_VLM_MODEL'] -eq 'qwen4:35b-a3b')
+    Check 'explicit Aipc32 selection adopts Nemotron OpenViking VLM (parity across AIPCs)' `
+        ($explicit['OPENVIKING_VLM_MODEL'] -eq 'nemotron-3.5-bolt:e4b-q8_0')
+    $legacyAipc = Get-ModelProfileEnvValues `
+        -Profile 'Aipc32' `
+        -Requested $false `
+        -ExistingVlmModel 'qwen4:35b-a3b'
+    Check 'ordinary Aipc32 update migrates legacy Qwen4 OpenViking VLM to Nemotron' `
+        ($legacyAipc['OPENVIKING_VLM_MODEL'] -eq 'nemotron-3.5-bolt:e4b-q8_0')
     Check 'Aipc32 renders the generated DeerFlow config path' `
         ($explicit['DEER_FLOW_CONFIG_FILE'] -eq './deer-flow-config.aipc-32g.yaml')
 }
@@ -288,9 +294,9 @@ if (Test-Path $extraModelsPath) {
 
 Check 'installer reads the AIPC pre-pull list for Aipc32' `
     ($install -match 'ollama-models\.aipc-32g\.txt')
-Check 'installer pins AIPC OpenViking VLM to Qwen4' `
-    ($install -match 'OPENVIKING_VLM_MODEL.*qwen4:35b-a3b' -and
-     $install -match 'qwen4:35b-a3b')
+Check 'installer pins AIPC OpenViking VLM to Nemotron (matching ov.conf.template)' `
+    ($install -match 'OPENVIKING_VLM_MODEL.*nemotron-3\.5-bolt:e4b-q8_0' -and
+     $install -match 'LegacyValues @\(''qwen4:35b-a3b''\)')
 Check 'installer does not write a generic process environment variable' `
     (-not ($install -match '\[Environment\]::SetEnvironmentVariable'))
 Check 'installer does not retarget pacgate-api Mid to Qwen4' `

@@ -267,6 +267,60 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Resolved image tag: $tag"
 
+      - name: Refuse a mismatched or already-published release
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          source_tag=$(sed -n 's/^version = "\([0-9]\+\.[0-9]\+\.[0-9]\+\)"/\1/p' pacgate-ai/Cargo.toml | head -1)
+          if [ "$RELEASE_TAG" != "$source_tag" ]; then
+            echo "::error::Resolved image tag $RELEASE_TAG does not match Cargo.toml $source_tag."
+            exit 1
+          fi
+
+          python - "$RELEASE_TAG" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          files = [
+              pathlib.Path("deploy/client-bundle/compose.prod.yaml"),
+              pathlib.Path("deploy/client-bundle/compose.bundle.yaml"),
+              pathlib.Path("deploy/qm-pacgate/compose.qm.yaml"),
+          ]
+          found = {}
+          for path in files:
+              text = path.read_text(encoding="utf-8")
+              pins = set(re.findall(
+                  r"(?:image:\s+ghcr\.io/[^\s:]+/[^\s:@]+:|qm-pacgate-sandbox-local:)"
+                  r"(\d+\.\d+\.\d+)",
+                  text,
+              ))
+              found[str(path)] = pins
+              if pins != {tag}:
+                  raise SystemExit(
+                      f"{path} release pins are {sorted(pins)}, expected only {tag}"
+                  )
+          print("release pins:", found)
+          PY
+
+          # Safe retry of a partial publish from THIS exact commit is allowed;
+          # overwriting a tag built from a DIFFERENT commit is refused. A tag push
+          # builds the tagged commit; workflow_dispatch on main can therefore only
+          # complete missing pieces of a release built from the same commit.
+          python scripts/check-ghcr-anon.py \
+            --expect-missing \
+            --allow-same-revision "${{ github.sha }}" \
+            --tag "$RELEASE_TAG" \
+            pacgate-api \
+            pacgate-mcp \
+            ocr-service \
+            deer-flow-pacgate \
+            deer-flow-frontend-pacgate \
+            laya-serve \
+            openviking-postgres \
+            qm-pacgate-sandbox-local
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -301,6 +355,78 @@ jobs:
           echo "Account attempted: ${{ steps.ns.outputs.actor || github.actor }}"
           echo "If the namespace differs from this repository's owner, GITHUB_TOKEN cannot be used - add a PAT with write:packages for the target owner as the repository secret GHCR_RELEASE_PAT."
           exit 1
+
+      # The stale-wrapper defect must fail before the first image is pushed.
+      # This candidate is loaded locally, checked byte-for-byte against tracked
+      # tools, and only then may any release image advance GHCR.
+      - name: Build qm-pacgate-sandbox-local candidate
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/qm-pacgate
+          file: deploy/qm-pacgate/sandbox-local/Dockerfile
+          load: true
+          push: false
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:${{ steps.tag.outputs.tag }}
+            ${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+
+      - name: Verify qm-pacgate-sandbox-local source parity
+        shell: pwsh
+        run: |
+          ./scripts/test-qm-sandbox-wrapper.ps1 `
+            -Image "${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:${{ steps.tag.outputs.tag }}"
+
+      # ── laya-serve: stage weights and BUILD before any image push ──────────
+      # LAYA IS A REQUIRED RELEASE IMAGE (2026-12-10 decision).
+      #
+      # Built BEFORE any `push: true` step and loaded locally so a ModelScope
+      # failure cannot strand half-published GHCR tags. With laya staging kept
+      # continue-on-error AFTER pushes, a slow/broken mirror used to push
+      # pacgate-api and others first and only fail at the final manifest check -
+      # leaving partial 0.3.x tags behind and turning a retry into an overwrite.
+      #
+      # The weights come from ModelScope (SHA-pinned commit + HTTP Range resume
+      # in scripts/stage-laya-models.ps1), verified by Dockerfile SHA-256 pins.
+      - name: Stage laya weights for baking
+        shell: pwsh
+        timeout-minutes: 120
+        run: |
+          ./scripts/stage-laya-models.ps1 -OutDir deploy/laya-serve/laya-weights
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::laya staging failed on attempt 1; retrying once (resumes partial .part files)"
+            Start-Sleep -Seconds 30
+            ./scripts/stage-laya-models.ps1 -OutDir deploy/laya-serve/laya-weights
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::laya staging failed after 2 attempts; failing BEFORE any release image is pushed so the tag stays clean and retryable."
+            exit 1
+          }
+
+      - name: Build laya-serve candidate (pre-push, load locally)
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/laya-serve
+          file: deploy/laya-serve/Dockerfile
+          load: true
+          push: false
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.ns.outputs.prefix }}/laya-serve:${{ steps.tag.outputs.tag }}
+            ${{ steps.ns.outputs.prefix }}/laya-serve:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+
+      - name: Push laya-serve (verified local build)
+        run: |
+          docker push "${{ steps.ns.outputs.prefix }}/laya-serve:${{ steps.tag.outputs.tag }}"
+          docker push "${{ steps.ns.outputs.prefix }}/laya-serve:latest"
 
       # ── pacgate-api (Rust) ────────────────────────────────────────────────
       - name: Build & push pacgate-api
@@ -344,126 +470,6 @@ jobs:
           tags: |
             ${{ steps.ns.outputs.prefix }}/pacgate-mcp:${{ steps.tag.outputs.tag }}
             ${{ steps.ns.outputs.prefix }}/pacgate-mcp:latest
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
-
-      # ── laya-serve (REQUIRED local decision engine) ──────────────────────
-      # Not a default service: it sits behind the `laya` compose profile and
-      # costs a 1.2 GB checkpoint on the client. It is built and published on
-      # every release anyway, because the only way a client can enable it is to
-      # `docker compose pull` an image that already exists. An unpublished
-      # required service is a service nobody can get - so it is published every release.
-      #
-      # The weights ARE in the image from 0.2.13 (see deploy/laya-serve/Dockerfile):
-      # the checkpoint is Apache-2.0, and baking removes a client-side staging step
-      # plus two silent failure modes (empty cache crash-loops; partial cache reports
-      # healthy while one language 500s).
-      #
-      # CI stages them first, because a clean checkout has none and the image's COPY
-      # would fail. Two deliberate choices here:
-      #
-      #   continue-on-error. This step pulls ~1.45 GB from ModelScope. A slow or
-      #   unreachable mirror must not block the other five images in the release -
-      #   continue-on-error. This step pulls ~1.45 GB from ModelScope. A slow or
-      #   unreachable mirror must not block the other six images in the release.
-      #
-      #   LAYA IS NOT OPTIONAL (corrected 2026-12-10). It is the local
-      #   clause/decision engine the legal journey depends on, shipped exactly as
-      #   OCR, officecli and OpenViking are. continue-on-error stays because one
-      #   mirror having a bad day must not block every other image - but a missing
-      #   laya-serve is a BROKEN RELEASE, not an acceptable omission. The verify
-      #   step below fails the run when it is absent, which is what makes this
-      #   visible instead of silently shipping a bundle without its decision engine.
-      #
-      #   Explicit failure message. Without it, a staging failure surfaces as an
-      #   opaque "COPY failed: no source files were specified" minutes later, and
-      #   reads like a Dockerfile bug.
-      - name: Stage laya weights for baking
-        shell: pwsh
-        continue-on-error: true
-        # A CEILING ON THIS STEP, because a stall here blocks every later image.
-        #
-        # Every image is a sequential step in this one job, so anything that stalls
-        # here stalls every build BELOW it - and this step is only here to bake
-        # weights for laya-serve, the legal journey clause judgement engine. Measured
-        # twice on 2026-11-09: the download is ~1.4 GB from ModelScope at ~0.59 MB/s,
-        # it ran past 50 minutes, and while it ran, ocr-service, deer-flow-pacgate
-        # and deer-flow-frontend-pacgate had not started at all.
-        #
-        # continue-on-error makes a FAILURE harmless; it does nothing about a step
-        # that is merely slow, because no later step runs until it returns. A timeout
-        # turns the slow case into the failure case the warning below already handles.
-        #
-        # 120 MINUTES, NOT 25 OR 45. The first value was measured against the download alone
-        # and ignored what follows it: the laya Dockerfile re-hashes both checkpoints
-        # against pinned SHA-256s before it will bake them. At 25 minutes the staging
-        # was CUT OFF mid-transfer, so the bake then failed on
-        # "baked weights model.safetensors has sha256 ..., expected ..." - the hash
-        # gate doing exactly its job on a truncated file. The release survived (that
-        # is what continue-on-error is for) but laya-serve silently did not ship.
-        #
-        # 45 minutes was also disproved on 2026-12-18 (v0.3.26): four short-response
-        # retries on multilingual/model.safetensors consumed the whole 45-minute
-        # window, the runner killed the step before its second whole-pass retry, and
-        # the Docker build then copied a complete-length wrong English checkpoint.
-        # stage-laya-models now verifies SHA-256 after every attempt, but a bounded
-        # transfer must still have time to finish those retries. 120 minutes covers
-        # the measured slow path without making a hung mirror run forever.
-        timeout-minutes: 120
-        run: |
-          # LAYA IS REQUIRED, so staging gets more than one chance. A 1.4 GB fetch
-          # from ModelScope was observed returning a short body on 2026-12-10
-          # (v0.3.21): the script per-file retry exhausted, the Dockerfile checksum
-          # gate correctly refused the truncated weights, and laya-serve silently
-          # did not publish. Retry the staging pass once, but preserve the first
-          # pass: the stager now SHA-256-verifies cached files and downloads only
-          # missing/bad ones. Deleting the directory here would throw away a
-          # correctly downloaded 803.6 MB checkpoint and restart the entire 1.45 GB
-          # transfer.
-          ./scripts/stage-laya-models.ps1 -OutDir deploy/laya-serve/laya-weights
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::warning::laya staging failed on attempt 1; retrying once"
-            Start-Sleep -Seconds 30
-            ./scripts/stage-laya-models.ps1 -OutDir deploy/laya-serve/laya-weights
-          }
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::warning::laya staging failed after 2 attempts; laya-serve will not publish and the verify step fails the release"
-          }
-          $snap = "deploy/laya-serve/laya-weights/hub/models--convaiinnovations--laya/snapshots"
-          if (-not (Test-Path "$snap/*/model.safetensors")) {
-            Write-Host "::warning::staged weights are incomplete; the laya-serve build below will fail on COPY"
-          }
-      - name: Build & push laya-serve
-        uses: docker/build-push-action@v6
-        # LAYA IS A REQUIRED LEGAL-JOURNEY COMPONENT (corrected 2026-12-10).
-        #
-        # It is the local clause/decision engine the legal journey depends on, shipped
-        # exactly as OCR, officecli and OpenViking are. The `profiles: ["laya"]` gate in
-        # compose exists only so `up -d` cannot start a half-staged container - it is not
-        # a statement that the service is optional.
-        #
-        # continue-on-error is KEPT, for a mechanical reason rather than a policy one:
-        # a failed step skips every later step in the job. Measured 2026-11-09 on run
-        # 42589302623, an incomplete weight staging made this build fail on COPY and took
-        # ocr-service AND both deer-flow images down with it - one bad mirror blocked
-        # three required images. The blast radius is contained here instead.
-        #
-        # What catches the missing artifact is the MANIFEST VERIFY step, which now treats
-        # laya-serve as required and turns the run red. Do not restore the old "opt-in,
-        # warn only" behaviour: that silently shipped bundles without their decision
-        # engine (observed 2026-12-10, v0.3.21).
-        # ::warning:: in the staging step (and the step's own log) still records
-        # that laya was skipped, so the absence is visible rather than silent.
-        continue-on-error: true
-        with:
-          context: deploy/laya-serve
-          file: deploy/laya-serve/Dockerfile
-          push: true
-          tags: |
-            ${{ steps.ns.outputs.prefix }}/laya-serve:${{ steps.tag.outputs.tag }}
-            ${{ steps.ns.outputs.prefix }}/laya-serve:latest
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -606,20 +612,13 @@ jobs:
       # ── QM sandbox local exec-daemon wrapper ──────────────────────────
       # The upstream sandbox base is not itself a Pacgate release. This wrapper
       # is first-party and must be pullable on fresh AIPCs.
-      - name: Build & push qm-pacgate-sandbox-local
-        uses: docker/build-push-action@v6
-        with:
-          context: deploy/qm-pacgate/sandbox-local
-          file: deploy/qm-pacgate/sandbox-local/Dockerfile
-          push: true
-          platforms: linux/amd64
-          tags: |
-            ${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:${{ steps.tag.outputs.tag }}
-            ${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:latest
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+      - name: Push qm-pacgate-sandbox-local (exact verified candidate)
+        # docker push of the image already loaded and hash-verified above - NOT
+        # a second build-push-action rebuild, which could differ from what was
+        # verified and push an untested wrapper.
+        run: |
+          docker push "${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:${{ steps.tag.outputs.tag }}"
+          docker push "${{ steps.ns.outputs.prefix }}/qm-pacgate-sandbox-local:latest"
 
       - name: Verify image manifest (anonymous HEAD)
         run: |
@@ -639,9 +638,9 @@ jobs:
           for img in pacgate-api pacgate-mcp ocr-service laya-serve deer-flow-pacgate deer-flow-frontend-pacgate openviking-postgres qm-pacgate-sandbox-local; do
             # EVERY image in this list is REQUIRED for the legal journey, laya-serve
             # included: it is the local clause/decision engine, shipped exactly as OCR,
-            # officecli and OpenViking are. Its BUILD step keeps continue-on-error so a bad
-            # ModelScope mirror cannot block the other images, but its PRESENCE is checked
-            # here - a release that failed to bake the weights (truncated download,
+            # officecli and OpenViking are. It is built BEFORE any push and the build
+            # fails on bad weights, and its PRESENCE is still checked here - a release
+            # missing its manifest (truncated download,
             # observed 2026-12-10) turns this run RED instead of quietly shipping a bundle
             # without its decision engine.
             #

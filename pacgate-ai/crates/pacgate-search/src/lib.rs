@@ -1729,9 +1729,27 @@ impl DataSourceConnector for GleifConnector {
 ///
 /// `source_level` is `auxiliary_db`, not `authority_verified`: a web page is not
 /// statutory text, and the 4-level grading must not be inflated by a search hit.
+const FIRECRAWL_SEARCH_URL: &str = "https://api.firecrawl.dev/v2/search";
+
 pub struct FirecrawlConnector {
     api_key: Option<String>,
     client: reqwest::Client,
+}
+
+fn firecrawl_search_items(body: &serde_json::Value) -> &[serde_json::Value] {
+    body.pointer("/data/web")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn normalize_api_key(raw: Option<String>) -> Option<String> {
+    raw.map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+}
+
+fn read_api_key(name: &str) -> Option<String> {
+    normalize_api_key(std::env::var(name).ok())
 }
 
 impl FirecrawlConnector {
@@ -1755,10 +1773,10 @@ impl DataSourceConnector for FirecrawlConnector {
             None => return Vec::new(),
         };
 
-        // Contract measured against the live endpoint 2026-10-31:
-        //   POST https://api.firecrawl.dev/v1/search
+        // Firecrawl v2 contract:
+        //   POST https://api.firecrawl.dev/v2/search
         //   {"query": "...", "limit": N}
-        //   -> {"success": true, "data": [{"url","title","description"}], "id": "..."}
+        //   -> {"success": true, "data": {"web": [{"url","title","description"}]}}
         // `limit` is honored server-side and CJK queries round-trip correctly.
         let body = serde_json::json!({
             "query": query.keywords,
@@ -1766,7 +1784,7 @@ impl DataSourceConnector for FirecrawlConnector {
         });
 
         let resp = match self.client
-            .post("https://api.firecrawl.dev/v1/search")
+            .post(FIRECRAWL_SEARCH_URL)
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&body)
@@ -1805,33 +1823,29 @@ impl DataSourceConnector for FirecrawlConnector {
             return Vec::new();
         }
 
-        json.get("data")
-            .and_then(|d| d.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let title = item.get("title")?.as_str()?.to_string();
-                        let url = item.get("url").and_then(|v| v.as_str()).map(String::from);
-                        let summary = item
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        Some(SearchResult {
-                            title,
-                            citation: None,
-                            summary,
-                            url,
-                            source_name: self.name().to_string(),
-                            source_level: "auxiliary_db".to_string(),
-                            jurisdiction: query.jurisdiction.clone(),
-                            date: None,
-                            metadata: Some(item.clone()),
-                        })
-                    })
-                    .collect()
+        firecrawl_search_items(&json)
+            .iter()
+            .filter_map(|item| {
+                let title = item.get("title")?.as_str()?.to_string();
+                let url = item.get("url").and_then(|v| v.as_str()).map(String::from);
+                let summary = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Some(SearchResult {
+                    title,
+                    citation: None,
+                    summary,
+                    url,
+                    source_name: self.name().to_string(),
+                    source_level: "auxiliary_db".to_string(),
+                    jurisdiction: query.jurisdiction.clone(),
+                    date: None,
+                    metadata: Some(item.clone()),
+                })
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     async fn health_check(&self) -> Result<(), SearchError> {
@@ -1844,7 +1858,7 @@ impl DataSourceConnector for FirecrawlConnector {
         // request schema and the response schema, unlike a health endpoint that can
         // answer 200 while search is broken. Deliberately cheap (limit: 1).
         match self.client
-            .post("https://api.firecrawl.dev/v1/search")
+            .post(FIRECRAWL_SEARCH_URL)
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&serde_json::json!({ "query": "test", "limit": 1 }))
@@ -1872,41 +1886,34 @@ pub fn default_router() -> SearchRouter {
     SearchRouter::new()
         .with_connector(Arc::new(YuanDianConnector::new(
             "https://open.chineselaw.com",
-            std::env::var("YUANDIAN_API_KEY").ok(),
+            read_api_key("YUANDIAN_API_KEY"),
         )))
         .with_connector(Arc::new(PkuLawConnector::new(
             "https://apim-gateway.pkulaw.com/mcp-law-search-service",
-            std::env::var("PKULAW_API_KEY").ok(),
+            read_api_key("PKULAW_API_KEY"),
         )))
         .with_connector(Arc::new(QccConnector::new(
             "https://agent.qcc.com/mcp/company/stream",
-            std::env::var("QCC_API_KEY").ok(),
+            read_api_key("QCC_API_KEY"),
         )))
         .with_connector(Arc::new(FyOpenConnector::with_default_endpoint(
-            std::env::var("FYOPEN_API_KEY").ok(),
+            read_api_key("FYOPEN_API_KEY"),
         )))
         .with_connector(Arc::new(CourtListenerConnector::new(
-            std::env::var("COURTLISTENER_API_KEY").ok(),
+            read_api_key("COURTLISTENER_API_KEY"),
         )))
         .with_connector(Arc::new(SecEdgarConnector::new()))
         .with_connector(Arc::new(GleifConnector::new()))
         .with_connector(Arc::new(VaquillConnector::new(
-            std::env::var("VAQUILL_API_KEY").ok(),
+            read_api_key("VAQUILL_API_KEY"),
         )))
         .with_connector(Arc::new(EurLexConnector::new()))
         .with_connector(Arc::new(OpenCorporatesConnector::new(
-            std::env::var("OPENCORPORATES_API_KEY").ok(),
+            read_api_key("OPENCORPORATES_API_KEY"),
         )))
-        .with_connector(Arc::new(FirecrawlConnector::new(
-            // `.ok()` alone yields `Some("")` for a variable that is set but empty,
-            // which would make `is_available()` true and call the API with an empty
-            // bearer token. `.env.example` ships the line as `#FIRECRAWL_API_KEY=`,
-            // and an operator who uncomments it without pasting a key must get the
-            // "not configured" state, not a 401 on every search.
-            std::env::var("FIRECRAWL_API_KEY")
-                .ok()
-                .filter(|k| !k.trim().is_empty()),
-        )))
+        .with_connector(Arc::new(FirecrawlConnector::new(read_api_key(
+            "FIRECRAWL_API_KEY",
+        ))))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2365,12 +2372,30 @@ mod tests {
     #[test]
     fn firecrawl_treats_an_empty_key_as_absent() {
         let raw = Some(String::new());
-        let filtered = raw.filter(|k: &String| !k.trim().is_empty());
-        assert!(!FirecrawlConnector::new(filtered).is_available());
+        assert!(!FirecrawlConnector::new(normalize_api_key(raw)).is_available());
 
         let whitespace = Some("   ".to_string());
-        let filtered_ws = whitespace.filter(|k: &String| !k.trim().is_empty());
-        assert!(!FirecrawlConnector::new(filtered_ws).is_available());
+        assert!(!FirecrawlConnector::new(normalize_api_key(whitespace)).is_available());
+    }
+
+    #[test]
+    fn firecrawl_parses_v2_web_envelope() {
+        let body = serde_json::json!({
+            "success": true,
+            "data": {
+                "web": [
+                    {
+                        "title": "Firecrawl result",
+                        "url": "https://example.com",
+                        "description": "result body"
+                    }
+                ]
+            }
+        });
+
+        let items = firecrawl_search_items(&body);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["url"], "https://example.com");
     }
 
     /// End to end against the REAL Firecrawl API, using a deliberately invalid key.
@@ -2379,9 +2404,7 @@ mod tests {
     /// to an empty result set - not a panic, and not an error that fails the whole
     /// search across every other connector.
     ///
-    /// Measured 2026-10-31: `api.firecrawl.dev/v1/search` answers 200 with NO
-    /// Authorization header (unauthenticated/demo tier) but 401 with an INVALID one. So
-    /// a bad key is not a silent no-op upstream; this connector must absorb it.
+    /// A bad key is not a silent no-op upstream; this connector must absorb it.
     ///
     /// `#[ignore]` because it needs network egress, which an offline AIPC does not have.
     /// Run with: cargo test -p pacgate-search -- --ignored

@@ -16,6 +16,8 @@ import urllib.request
 import urllib.parse
 import urllib.error
 
+FIRECRAWL_API_BASE = "https://api.firecrawl.dev/v2"
+
 
 class FirecrawlToolError(RuntimeError):
     pass
@@ -30,7 +32,7 @@ def _api_key() -> str:
 
 def _request(method: str, path: str, payload: dict | None = None) -> dict:
     key = _api_key()
-    url = "https://api.firecrawl.dev" + path
+    url = FIRECRAWL_API_BASE + path
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
@@ -54,7 +56,7 @@ def _request(method: str, path: str, payload: dict | None = None) -> dict:
 
 
 def _payload_data(result: dict) -> dict:
-    """The `data` envelope every Firecrawl v1 endpoint returns.
+    """The `data` envelope returned by Firecrawl v2.
 
     Guarded because `data` is a LIST on /search and an OBJECT on /scrape. An
     earlier version assumed the object shape everywhere, so scrape read
@@ -69,11 +71,7 @@ def _payload_data(result: dict) -> dict:
 
 def cmd_search(args: argparse.Namespace) -> None:
     payload = {"query": args.query, "limit": args.limit}
-    if args.country:
-        payload["country"] = args.country
-    if args.lang:
-        payload["lang"] = args.lang
-    result = _request("POST", "/v1/search", payload)
+    result = _request("POST", "/search", payload)
     if result.get("success") is False:
         raise FirecrawlToolError(f"Firecrawl reported success=false for {args.query!r}")
     data = result.get("data")
@@ -100,7 +98,7 @@ def cmd_search(args: argparse.Namespace) -> None:
 
 def cmd_scrape(args: argparse.Namespace) -> None:
     payload = {"url": args.url, "formats": ["markdown"]}
-    result = _request("POST", "/v1/scrape", payload)
+    result = _request("POST", "/scrape", payload)
     if result.get("success") is False:
         raise FirecrawlToolError(f"Firecrawl reported success=false for {args.url}")
     # data.markdown, NOT result.markdown - see _payload_data's docstring.
@@ -127,7 +125,7 @@ def cmd_crawl(args: argparse.Namespace) -> None:
     site. Crawls are asynchronous; the id has to be polled.
     """
     payload = {"url": args.url, "limit": args.limit}
-    started = _request("POST", "/v1/crawl", payload)
+    started = _request("POST", "/crawl", payload)
     job_id = started.get("id")
     pages = None
     if not job_id:
@@ -142,7 +140,7 @@ def cmd_crawl(args: argparse.Namespace) -> None:
     else:
         deadline = time.time() + args.timeout
         while time.time() < deadline:
-            status = _request("GET", f"/v1/crawl/{job_id}")
+            status = _request("GET", f"/crawl/{job_id}")
             state = status.get("status")
             if state == "completed":
                 pages = status.get("data") or []
@@ -155,7 +153,7 @@ def cmd_crawl(args: argparse.Namespace) -> None:
         else:
             raise FirecrawlToolError(
                 f"crawl {job_id} did not finish within {args.timeout}s; "
-                f"poll https://api.firecrawl.dev/v1/crawl/{job_id} later"
+                f"poll {FIRECRAWL_API_BASE}/crawl/{job_id} later"
             )
 
     pages = pages or []
@@ -182,8 +180,6 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("query")
     s.add_argument("--limit", type=int, default=5)
     s.add_argument("--snippet-chars", type=int, default=400)
-    s.add_argument("--country")
-    s.add_argument("--lang")
     s.set_defaults(func=cmd_search)
 
     sc = sub.add_parser("scrape", help="Scrape a single page to markdown")

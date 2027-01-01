@@ -35,8 +35,10 @@
   `.\install.ps1 -Update -ModelProfile Aipc32`；后续升级会保留所选配置。Aipc32 使用
   Inkling Small 作为云端主模型、MiniMax 作为云端辅助、DeepSeek 1214 与 GLM 5.4 作为云端专家模型、
   Qwen4 作为本地主模型、Inkling Mini 作为本地副模型、Nemotron E4B 作为紧凑回退。
-  OpenViking 与 DeerFlow 共用 Qwen4 做抽取，并继续使用 Nomic 生成 768 维嵌入；
-  分块仍是算法处理，不需要再增加生成模型。
+  OpenViking 的记忆抽取 VLM 在所有配置下统一使用 Nemotron E4B
+  （`nemotron-3.5-bolt:e4b-q8_0`，9.8 GB，适配 16 GB 显卡），嵌入继续使用 Nomic 768 维；
+  分块仍是算法处理，不需要再增加生成模型。两台客户机（AIPC1 与 AIPC2）的 OpenViking
+  配置与 Aipc32 DeerFlow YAML 完全一致。
 - **交互卡片直接出现在对话流中，不再有单独的控制台页面。** deer-flow 聊天界面把模型回复中的 ```openui 围栏渲染为实时的 `@openuidev/react-ui` 卡片。内置的 `openui-cards` 技能教会模型何时输出。围栏由 streamdown 管线拆分并在原位渲染，matter 摘要、文档清单或对比表因此保持其结构化布局，而不是退化为一段密集文字。
   - **卡片按钮与所在会话绑定。** 带 `@ToAssistant` 的 `Button` 被点击后，会作为该会话中的一条真实用户消息发出，携带被点按钮的标签以及 `additional_kwargs.openui_action` 记录（`{ type, params?, form_name?, form_state? }`），模型无需律师重新输入即可据此继续。侧边栏（sidecar）聊天定位到侧边栏的线程；在尚未生成 thread id 之前点击，也会被路由到即将创建的线程，而不是被丢弃。
   - **`@OpenUrl` 只导航，不进入模型。** 仅允许 `http:`、`https:` 与站点根相对路径；`javascript:`、`data:`、`vbscript:` 及协议相对 URL 一律拒绝。
@@ -109,7 +111,7 @@
 AIPC 的 32 GB 内存 + 16 GB RX 7600 XT 配置采用系统内存与独显混合驻留来
 运行 Qwen4（36 GB）和 Inkling Mini（19 GB）；两者都不能被描述为完全驻留在
 独显中。Nemotron 保留为紧凑、快速回退。Pacgate RAG 与 OpenViking 共用同一
-Nomic 嵌入模型；OpenViking 分块是确定性算法，Qwen4 的 VLM 仅承担语义抽取
+Nomic 嵌入模型；OpenViking 分块是确定性算法，Nemotron E4B 的 VLM 仅承担语义抽取
 或图像理解，因此暂时不需要第三个生成模型。`kimi-k3.2-flash:cloud` 仅作为
 模型选择器中的显式可选项（选择 flash 模式时自动关闭隐藏思考通道，避免思考
 耗尽输出预算），不会替代本地嵌入模型、PaddleOCR、脱敏 NER 或 Laya 本地判决

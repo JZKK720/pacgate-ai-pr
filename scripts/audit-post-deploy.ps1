@@ -37,6 +37,9 @@
 param(
     # Base URL the operator's browser uses. Keep the /pacgate prefix.
     [string]$BaseUrl = 'http://localhost:8089/pacgate',
+    # Candidate sandbox wrapper for pre-release proof. The default tests the
+    # image named by the running QM core.
+    [string]$QmSandboxImage = '',
 
     # Skip the model-driven lanes (workflow execution, agent loop). They cost
     # minutes and depend on a local model being resident, so a first pass on a
@@ -219,7 +222,9 @@ Invoke-Gate 3 'the credentials the stack USES are valid (not merely present)' 's
 
 # ---------------------------------------------------------------------------
 # STAGE 4 - Every lane connects and every service is the image its pin names.
-Invoke-Gate 4 'every cross-component lane connects' 'scripts/test-lane-connectivity.ps1'
+$laneArgs = @('-RequireAllLanes')
+if ($QmSandboxImage) { $laneArgs += @('-QmSandboxImage', $QmSandboxImage) }
+Invoke-Gate 4 'every cross-component lane connects' 'scripts/test-lane-connectivity.ps1' $laneArgs
 Invoke-Gate 5 'every running service is the image its pin names' 'scripts/test-stack-version-coherence.ps1'
 Invoke-Gate 6 'the account-provisioning surface is closed' 'scripts/test-auth-provisioning-gate.ps1'
 
@@ -230,7 +235,11 @@ Invoke-Gate 6 'the account-provisioning surface is closed' 'scripts/test-auth-pr
 # MCP names with the server prefix, and a gate that matched bare names could never
 # pass on a real run.
 Invoke-Gate 7 'the MCP tool surface is intact from the consumer side' 'scripts/test-mcp-tool-surface.ps1'
-Invoke-Gate 8 'an agent run actually invokes an MCP tool' 'scripts/test-agent-mcp-e2e.ps1'
+if ($SkipGenerative) {
+    Stage-Note 8 'three consecutive agent runs invoke an MCP tool' 'SKIP' '-SkipGenerative was set'
+} else {
+    Invoke-Gate 8 'three consecutive agent runs invoke an MCP tool' 'scripts/test-agent-mcp-e2e-soak.ps1'
+}
 
 # ---------------------------------------------------------------------------
 # STAGE 9 - Content: the real library, real documents, real retrieval.
@@ -255,7 +264,9 @@ if ($SkipGenerative) {
     Stage-Note 15 'the legal journey completes end to end' 'SKIP' '-SkipGenerative was set'
 } else {
     Invoke-Gate 14 'a workflow executes and lands a real docx on disk' 'scripts/test-document-generation-e2e.ps1' @('-BaseUrl', $BaseUrl)
-    Invoke-Gate 15 'the legal journey completes end to end' 'scripts/test-legal-journey.ps1' @('-BaseUrl', $BaseUrl)
+    $journeyArgs = @('-BaseUrl', $BaseUrl, '-RequireAllLanes')
+    if ($QmSandboxImage) { $journeyArgs += @('-QmSandboxImage', $QmSandboxImage) }
+    Invoke-Gate 15 'the legal journey completes end to end' 'scripts/test-legal-journey.ps1' $journeyArgs
     # The recursion cap needs a run deep enough to reach the wall; on a quiet box
     # this is CANNOT CHECK by design and must not be read as a pass.
     Invoke-Gate 16 'no run died on a caller-supplied recursion budget' 'scripts/audit-recursion-regressions.ps1'

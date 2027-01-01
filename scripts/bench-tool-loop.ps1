@@ -32,9 +32,9 @@ param(
     [string]$OllamaUrl = 'http://localhost:11434',
 
     [string[]]$Models = @(
-        'gemma4:12b-it-qat',
-        'ornith-1.5:35b',
-        'nemotron-3.5-lightning:30b-a3b',
+        'nemotron-3.5-bolt:e4b-q8_0',
+        'inkling-2-small:cloud',
+        'minimax-m3.1-flash:cloud',
         'deepseek-v4.1-flash:1214-cloud',
         'glm-5.4:cloud',
         'kimi-k3.2-flash:cloud'

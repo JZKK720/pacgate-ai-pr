@@ -62,11 +62,11 @@ try {
         -TemplatePath $template `
         -RootApiKey 'new-root' `
         -PostgresPassword 'aipc-db' `
-        -VlmModel 'qwen4:35b-a3b'
+        -VlmModel 'nemotron-3.5-bolt:e4b-q8_0'
     $aipc = $aipcRaw | ConvertFrom-Json
-    Check 'Aipc32 fresh render uses Qwen4 VLM' `
-        ($aipc.vlm.model -eq 'qwen4:35b-a3b')
-    Check 'Aipc32 render disables Qwen4 thinking for extraction' `
+    Check 'Aipc32 fresh render uses Nemotron VLM (same as template and Compact)' `
+        ($aipc.vlm.model -eq 'nemotron-3.5-bolt:e4b-q8_0')
+    Check 'Aipc32 render disables thinking for extraction' `
         ($aipc.vlm.reasoning_effort -eq 'none')
     Check 'Aipc32 render requests raw JSON through Ollama' `
         ($aipc.vlm.extra_request_body.format -eq 'json')
@@ -78,8 +78,8 @@ try {
     $existing = ($compactRaw | ConvertFrom-Json)
     $existing.server.root_api_key = 'runtime-owned-root'
     $merged = Merge-OpenVikingConfig -Existing $existing -Desired $aipc
-    Check 'existing runtime config upgrades to Qwen4 VLM' `
-        ($merged.vlm.model -eq 'qwen4:35b-a3b')
+    Check 'existing runtime config upgrades to Nemotron VLM' `
+        ($merged.vlm.model -eq 'nemotron-3.5-bolt:e4b-q8_0')
     Check 'existing runtime config keeps Nomic embedding model' `
         ($merged.embedding.dense.model -eq 'nomic-embed-text')
     Check 'existing runtime config keeps 768-dimensional embeddings' `
@@ -91,8 +91,8 @@ try {
         -Profile 'Aipc32' `
         -Requested $true `
         -ExistingVlmModel 'custom-vlm:latest'
-    Check 'Aipc32 installer profile persists the Qwen4 VLM override' `
-        ($profileValues['OPENVIKING_VLM_MODEL'] -eq 'qwen4:35b-a3b')
+    Check 'Aipc32 installer profile persists the Nemotron VLM override' `
+        ($profileValues['OPENVIKING_VLM_MODEL'] -eq 'nemotron-3.5-bolt:e4b-q8_0')
 }
 catch {
     $script:failures++

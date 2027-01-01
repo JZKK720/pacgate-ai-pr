@@ -492,7 +492,7 @@ if (-not (Test-Path -LiteralPath $workflowPath)) {
 else {
     $workflow = [System.IO.File]::ReadAllText((Resolve-Path $workflowPath))
     $stageStart = $workflow.IndexOf('- name: Stage laya weights for baking')
-    $stageEnd = $workflow.IndexOf('- name: Build & push laya-serve', $stageStart)
+    $stageEnd = $workflow.IndexOf('- name: Build laya-serve', $stageStart)
     $stageBlock = if ($stageStart -ge 0 -and $stageEnd -gt $stageStart) {
         $workflow.Substring($stageStart, $stageEnd - $stageStart)
     }
@@ -502,6 +502,10 @@ else {
     Check 'the release stager has a 120-minute transfer ceiling' `
         ($stageBlock -match '(?m)^\s*timeout-minutes:\s*120\s*$') `
         'the 45-minute ceiling was measured cutting off the first transfer pass on 2026-12-18, so later build images could not prove a complete legal-journey release'
+    $firstPushIdx = $workflow.IndexOf('- name: Build & push pacgate-api')
+    Check 'the release builds and verifies laya BEFORE pushing any release image' `
+        ($stageStart -ge 0 -and $stageEnd -gt $stageStart -and $firstPushIdx -gt $stageEnd -and $stageBlock -notmatch 'continue-on-error') `
+        'a laya build after pacgate-api pushes strands partial GHCR tags when ModelScope staging fails'
     Check 'the release stager retry preserves hash-valid partial downloads' `
         ($stageBlock -and $stageBlock -notmatch 'Remove-Item\s+-Recurse\s+-Force\s+deploy/laya-serve/laya-weights') `
         'deleting laya-weights on retry throws away a correct 803.6 MB checkpoint and restarts the full 1.45 GB slow transfer'

@@ -37,6 +37,9 @@ param(
     [switch]$KeepArtifacts,
     # qm portal (publicUrl in qm.config.jsonc). Off unless qm is running.
     [string]$QmUrl = '',
+    # Candidate sandbox image used for pre-release proof. The default tests the
+    # published image named by the running QM core.
+    [string]$QmSandboxImage = '',
     [string]$OpenVikingUrl = 'http://localhost:1933',
     [int]$OcrTimeoutSec = 180,
     # OpenViking content/write with wait=true blocks on VLM semantic extraction.
@@ -601,6 +604,28 @@ try {
 }
 if ($qmUp) {
     Ok "qm portal reachable at $QmUrl$qmWhy"
+    $engine = if ($PSVersionTable.PSEdition -eq 'Core') {
+        Join-Path $PSHOME 'pwsh.exe'
+    } else {
+        Join-Path $PSHOME 'powershell.exe'
+    }
+    if (-not (Test-Path -LiteralPath $engine)) {
+        $engine = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
+    }
+    $qmSandboxArgs = @()
+    if ($QmSandboxImage) { $qmSandboxArgs = @('-SandboxImage', $QmSandboxImage) }
+    $qmSandboxOutput = & $engine -NoProfile -ExecutionPolicy Bypass `
+        -File (Join-Path $repo 'scripts\test-qm-sandbox-live.ps1') @qmSandboxArgs 2>&1
+    $qmSandboxExit = $LASTEXITCODE
+    if ($qmSandboxExit -eq 0) {
+        Ok 'qm sandbox ran pacgate-qm against pacgate-api and OpenViking'
+    } elseif ($qmSandboxExit -eq 1) {
+        Die "qm portal is healthy but its sandbox tool path failed: $(($qmSandboxOutput | Select-Object -Last 5) -join ' | ')"
+    } elseif ($RequireAllLanes) {
+        Die "qm portal is healthy but its sandbox tool path could not be checked: $(($qmSandboxOutput | Select-Object -Last 5) -join ' | ')" 2
+    } else {
+        Skip 'qm sandbox' "portal is up, but the live sandbox tool path could not be verified: $(($qmSandboxOutput | Select-Object -Last 3) -join ' | ')"
+    }
 } else {
     Skip 'qm co-work' "portal not reachable at $QmUrl (qm stack not running). Start it with deploy/client-bundle/setup-qm.ps1 (interactive: it asks for an admin email and a bridge service-account password, and does not run 'qm up' for you)."
 }

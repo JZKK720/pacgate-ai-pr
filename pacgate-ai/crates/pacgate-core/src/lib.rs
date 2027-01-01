@@ -293,16 +293,21 @@ impl ModelConfig {
     /// per-tenant overrides, not a statement about what a given AIPC has. It
     /// previously named tags (`nemotron3:33b`, `qwen3.5:35b`, `qwen3.6:25b`) that
     /// no machine serves, which made it read as a roster when it was a wish list.
-    /// Only tags confirmed present on a real box belong here; the authoritative
-    /// list for an install is `deploy/client-bundle/ollama-models.txt`.
+    /// Only tags confirmed present on a real box and pre-pulled by
+    /// `ollama-models.txt` belong here; that file is the authoritative list for
+    /// an install. Local tags must fit a 16 GB AIPC card (22-25 GB tags such as
+    /// ornith-1.5:35b and nemotron-3.5-lightning:30b-a3b were removed from the
+    /// compact pre-pull for paging on 16 GB cards; ornith-1.5:9b was retired
+    /// 2026-12-03). `:cloud` tags carry zero local weights and are pre-pulled as
+    /// manifest references by `install.ps1` (they route via ollama.com).
     pub fn local_model_roster() -> &'static [(&'static str, &'static str)] {
         &[
             (Self::DEFAULT_MAIN_TAG, "Deep-think · contract review · generative agents"),
+            ("deepseek-v4.1-flash:1214-cloud", "DeepSeek specialist fallback · tool & code heavy tasks"),
+            ("glm-5.4:cloud",       "Deep analysis · long-horizon reasoning specialist"),
             ("kimi-k3.2-flash:cloud", "Fast cloud flash (335B MoE) · 1M context · agentic drafting & vision"),
-            (Self::DEFAULT_MID_TAG,  "Agent automation · tabular review · core tasks"),
-            ("ornith-1.5:9b",       "Fast local fallback · short summaries"),
-            ("ornith-1.5:35b",      "Strong general · multilingual ZH/EN · cross-border matters"),
-            ("nemotron-3.5-lightning:30b-a3b", "Long-context reasoning (1M) · large document sets"),
+            ("minimax-m3.1-flash:cloud", "Fast cloud utility · detect / title / judge"),
+            (Self::DEFAULT_MID_TAG, "Agent automation · tabular review · OpenViking VLM · core tasks"),
         ]
     }
 }
@@ -1626,6 +1631,27 @@ mod model_config_tests {
         assert_eq!(configs[1].max_tokens, 8192);
         assert_eq!(configs[2].max_tokens, 4096);
         assert!(configs[2].temperature > configs[0].temperature);
+    }
+
+    #[test]
+    fn local_model_roster_offers_all_cloud_picker_models_and_fitting_local_defaults() {
+        let tags: Vec<&str> = ModelConfig::local_model_roster()
+            .iter()
+            .map(|(tag, _)| *tag)
+            .collect();
+        for expected in [
+            "inkling-2-small:cloud",
+            "deepseek-v4.1-flash:1214-cloud",
+            "glm-5.4:cloud",
+            "kimi-k3.2-flash:cloud",
+            "minimax-m3.1-flash:cloud",
+            "nemotron-3.5-bolt:e4b-q8_0",
+        ] {
+            assert!(tags.contains(&expected), "roster missing {expected}: {tags:?}");
+        }
+        for over_cap in ["ornith-1.5:35b", "nemotron-3.5-lightning:30b-a3b", "qwen4:35b-a3b"] {
+            assert!(!tags.contains(&over_cap), "over-cap tag {over_cap} must not be suggested on 16 GB AIPCs");
+        }
     }
 
     #[test]

@@ -51,6 +51,9 @@ DEFAULT_IMAGES = [
     "ocr-service",
     "deer-flow-pacgate",
     "deer-flow-frontend-pacgate",
+    "laya-serve",
+    "openviking-postgres",
+    "qm-pacgate-sandbox-local",
 ]
 
 
@@ -105,7 +108,39 @@ def _get_once(url: str, token: str | None = None, accept: str | None = None):
         return 0, None, f"transport error: {e}"
 
 
-def classify(repo: str, tag: str | None, digest: str | None) -> tuple[str, str]:
+def get_revision_label(repo: str, tag: str, token: str) -> str | None:
+    """Fetch org.opencontainers.image.revision from the OCI config blob."""
+    mstatus, mbody, _ = _get(f"https://ghcr.io/v2/{repo}/manifests/{tag}", token, ACCEPT)
+    if mstatus != 200 or not isinstance(mbody, dict):
+        return None
+    if "manifests" in mbody:
+        child = None
+        for m in mbody["manifests"]:
+            plat = m.get("platform") or {}
+            if plat.get("os") == "linux" and plat.get("architecture") == "amd64":
+                child = m["digest"]
+                break
+        if not child:
+            for m in mbody["manifests"]:
+                plat = m.get("platform") or {}
+                if plat.get("os") == "linux":
+                    child = m["digest"]
+                    break
+        if not child:
+            return None
+        mstatus, mbody, _ = _get(f"https://ghcr.io/v2/{repo}/manifests/{child}", token, ACCEPT)
+        if mstatus != 200 or not isinstance(mbody, dict):
+            return None
+    digest = ((mbody.get("config") or {}).get("digest"))
+    if not digest:
+        return None
+    bstatus, bbody, _ = _get(f"https://ghcr.io/v2/{repo}/blobs/{digest}", token)
+    if bstatus != 200 or not isinstance(bbody, dict):
+        return None
+    return ((bbody.get("config") or {}).get("Labels") or {}).get("org.opencontainers.image.revision")
+
+
+def classify(repo: str, tag: str | None, digest: str | None) -> tuple[str, str, str | None]:
     """Return (verdict, evidence). Never guesses from a bare status code."""
     # 1. Anonymous token. 403 DENIED here is the signature of a private package.
     status, body, raw = _get(f"https://ghcr.io/token?scope=repository:{repo}:pull&service=ghcr.io")
@@ -113,8 +148,8 @@ def classify(repo: str, tag: str | None, digest: str | None) -> tuple[str, str]:
     if not token:
         code = ((body or {}).get("errors") or [{}])[0].get("code", "?")
         if status == 403 or code == "DENIED":
-            return "PRIVATE", f"token DENIED (http {status}); cannot pull anonymously"
-        return "UNKNOWN", f"no token (http {status}) {raw[:120]}"
+            return "PRIVATE", f"token DENIED (http {status}); cannot pull anonymously", None
+        return "UNKNOWN", f"no token (http {status}) {raw[:120]}", None
 
     # 2. Tags list. A readable tags list is itself proof the package is public:
     #    you cannot enumerate tags on a private one.
@@ -124,17 +159,18 @@ def classify(repo: str, tag: str | None, digest: str | None) -> tuple[str, str]:
     # 3. The reference itself, by digest when given (that is what compose pins).
     ref = digest or tag
     if ref is None:
-        return "PUBLIC", f"token granted; tags list readable ({tag_count} tags)"
+        return "PUBLIC", f"token granted; tags list readable ({tag_count} tags)", None
     mstatus, mbody, mraw = _get(f"https://ghcr.io/v2/{repo}/manifests/{ref}", token, ACCEPT)
     if mstatus == 200:
-        return "PUBLIC", f"token granted; manifest {ref} fetched"
+        rev = get_revision_label(repo, ref, token) if tag and not digest else None
+        return "PUBLIC", f"token granted; manifest {ref} fetched", rev
     err = ((mbody or {}).get("errors") or [{}])[0].get("code", "?")
     if err == "MANIFEST_UNKNOWN":
         # Public repo, but this reference does not exist. NOT a permission problem.
-        return "PUBLIC(missing ref)", f"token granted, tags readable ({tag_count} tags), but {ref} is MANIFEST_UNKNOWN"
+        return "PUBLIC(missing ref)", f"token granted, tags readable ({tag_count} tags), but {ref} is MANIFEST_UNKNOWN", None
     if err == "DENIED" or mstatus in (401, 403):
-        return "PRIVATE", f"token granted but {ref} DENIED (http {mstatus})"
-    return "UNKNOWN", f"http {mstatus} {mraw[:120]}"
+        return "PRIVATE", f"token granted but {ref} DENIED (http {mstatus})", None
+    return "UNKNOWN", f"http {mstatus} {mraw[:120]}", None
 
 
 def main() -> int:
@@ -144,20 +180,41 @@ def main() -> int:
     ap.add_argument("--repo", help="explicit owner/name, for images not in jzkk720")
     ap.add_argument("--tag", help="tag to check")
     ap.add_argument("--digest", help="sha256:... reference (what compose pins)")
+    ap.add_argument(
+        "--expect-missing",
+        action="store_true",
+        help="succeed only when every requested image tag is public but absent",
+    )
+    ap.add_argument(
+        "--allow-same-revision",
+        metavar="SHA",
+        help="with --expect-missing: an already-published tag also passes when its "
+        "org.opencontainers.image.revision label equals SHA (safe retry of a partial "
+        "build from the exact same commit; refuses any different-commit overwrite)",
+    )
     args = ap.parse_args()
 
     tag = args.tag or args.tag_pos or "0.1.17"
+    images = list(args.images)
+    # Positional form: `check-ghcr-anon.py <tag> [image ...]`. If --tag was ALSO
+    # given explicitly, prefer --tag and treat a lone leading positional that
+    # equals it (or looks like a version) as the tag, not an image name.
+    if args.tag_pos is not None and args.tag is None and not args.images:
+        tag = args.tag_pos
+    elif args.tag is not None and args.tag_pos is not None:
+        if args.tag_pos != args.tag and args.tag_pos not in images:
+            images.insert(0, args.tag_pos)
     targets: list[tuple[str, str | None, str | None]] = []
     if args.repo:
         targets.append((args.repo, None if args.digest else tag, args.digest))
     else:
-        for img in (args.images or DEFAULT_IMAGES):
+        for img in (images or DEFAULT_IMAGES):
             targets.append((f"jzkk720/{img}", tag, None))
 
     failures = 0
     unknown = 0
     for repo, t, d in targets:
-        verdict, evidence = classify(repo, t, d)
+        verdict, evidence, rev_label = classify(repo, t, d)
         # PASS is EXACTLY "PUBLIC" - i.e. the requested reference resolved.
         #
         # This distinction is load-bearing for the caller. preflight-release-tag.ps1
@@ -168,7 +225,15 @@ def main() -> int:
         # conclude "already has images" for an unpublished release. The original
         # script got this right (404 -> "NOT public"); the rewrite broke it.
         # A reference that is absent is NOT a pass, whatever the repo's visibility.
-        ok = verdict == "PUBLIC"
+        if args.expect_missing and args.allow_same_revision and verdict == "PUBLIC":
+            if rev_label != args.allow_same_revision:
+                ok = False
+                evidence = f"already published from revision {rev_label}, expected {args.allow_same_revision} (refusing overwrite)"
+            else:
+                ok = True
+                evidence += f" (same revision {rev_label}; safe retry)"
+        else:
+            ok = verdict == ("PUBLIC(missing ref)" if args.expect_missing else "PUBLIC")
         if verdict == "UNKNOWN":
             unknown += 1
         mark = "OK  " if ok else "FAIL"
@@ -200,6 +265,8 @@ def main() -> int:
     # the caller treats it as UNVERIFIED.
     if unknown:
         print(f"{unknown} image(s) UNKNOWN - registry did not answer; publication state unverified")
+    elif args.expect_missing:
+        print("ALL TAGS ABSENT OR SAME REVISION" if (args.allow_same_revision and failures == 0) else ("ALL TAGS ABSENT" if failures == 0 else f"{failures} image tag(s) NOT absent or mismatched"))
     else:
         print("ALL PUBLIC" if failures == 0 else f"{failures} image(s) NOT public")
     return 1 if failures else 0

@@ -135,8 +135,17 @@ function Measure-GenerationFailureRate {
                         -H "Authorization: $($Headers['Authorization'])" -H 'Content-Type: application/json' `
                         --data-binary "@$bodyFile" --max-time $TimeoutSec 2>&1)
                 if ($code -eq '200') {
+                    # -Encoding UTF8 is REQUIRED on Windows PowerShell 5.1:
+                    # Get-Content without it decodes BOM-less UTF-8 from curl as
+                    # ANSI (GBK on CN Windows), mojibake-corrupting Chinese names
+                    # and eating the closing quote of `"workflow_name"`, which
+                    # makes ConvertFrom-Json throw inside the catch below and
+                    # score a REAL delivered document as generate_docx=False.
+                    # Measured 2027-01-01: 8/8 runs generated documents
+                    # (delivered=true, generate_docx in tools_used) yet PS 5.1
+                    # reported 0/8 delivered; pwsh 7 passed on the same files.
                     try {
-                        $flag = ((Get-Content "$env:TEMP\soak-$i.json" -Raw | ConvertFrom-Json).steps[0].max_rounds_reached)
+                        $flag = ((Get-Content "$env:TEMP\soak-$i.json" -Raw -Encoding UTF8 | ConvertFrom-Json).steps[0].max_rounds_reached)
                         if ($flag -eq $true) { $capped++ }
                     }
                     catch { }
@@ -159,7 +168,7 @@ function Measure-GenerationFailureRate {
                 $docCount = -1
                 if ($code -eq '200') {
                     try {
-                        $resp = Get-Content "$env:TEMP\soak-$i.json" -Raw | ConvertFrom-Json
+                        $resp = Get-Content "$env:TEMP\soak-$i.json" -Raw -Encoding UTF8 | ConvertFrom-Json
                         $used = @($resp.steps[0].tools_used)
                         $calledTool = ($used -contains 'generate_docx')
                     }

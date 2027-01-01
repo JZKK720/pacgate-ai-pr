@@ -40,10 +40,12 @@ Privacy-first legal AI platform for multi-tenant attorney offices. Headless Rust
   + 16 GB dGPU clients can run
   `.\install.ps1 -Update -ModelProfile Aipc32` once, then retain the selected profile on later
   updates. Aipc32 uses Inkling Small as the cloud master, MiniMax as the cloud utility,
-  DeepSeek as the specialist fallback, Qwen4 as the local master, Inkling Mini as the local
-  sub, and Nemotron E4B as the compact fallback. OpenViking reuses Qwen4 for extraction and
-  Nomic for 768-dimensional embeddings; chunking remains algorithmic and needs no additional
-  generative model.
+  DeepSeek 1214 and GLM 5.4 as cloud specialists, Kimi K3.2 Flash as a cloud picker option,
+  Qwen4 as the local master, Inkling Mini as the local sub, and Nemotron E4B as the compact
+  fallback. OpenViking uses Nemotron E4B (`nemotron-3.5-bolt:e4b-q8_0`, 9.8 GB, fits the 16 GB
+  card) for extraction VLM on every profile and Nomic for 768-dimensional embeddings; chunking
+  remains algorithmic and needs no additional generative model. Both AIPCs run identical
+  OpenViking and Aipc32 DeerFlow YAML configurations.
 - **Interactive cards in chat, with no extra console or page.** The deer-flow chat renders a
   fenced ```openui block in the model's reply as a live `@openuidev/react-ui` card. The bundled
   `openui-cards` skill teaches the model to emit one; the fence is split by the streamdown
@@ -162,7 +164,7 @@ The AIPC 32 GB RAM + 16 GB RX 7600 XT profile uses mixed system-RAM / dGPU
 residency for Qwen4 (36 GB) and Inkling Mini (19 GB); neither is presented as
 fully resident on the dGPU. Nemotron remains the compact, fast fallback. The
 same Nomic embedding model is used by Pacgate RAG and OpenViking, while
-OpenViking chunking is algorithmic and its Qwen4 VLM call handles semantic
+OpenViking chunking is algorithmic and its Nemotron E4B VLM call handles semantic
 extraction or images. `kimi-k3.2-flash:cloud` is a picker-only option (thinking
 is suppressed when flash mode is selected so output tokens are never consumed
 by hidden reasoning); it never replaces local embeddings, OCR, sanitizer NER,

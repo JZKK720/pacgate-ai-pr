@@ -336,10 +336,11 @@ rejected on measurement, not preference:
   A firecrawl entry with an empty key would not degrade web search, it would remove
   every MCP tool including `pacgate` and `officecli`.
 
-As a `DataSourceConnector` the failure mode is one empty result set. Verified
-contract: `POST https://api.firecrawl.dev/v1/search` with `{"query","limit"}` returns
-`{"success",data:[{"url","title","description"}]}`; `limit` is honored and CJK
-queries round-trip.
+As a `DataSourceConnector` the failure mode is one empty result set. The v1
+contract recorded in the original measurement is now historical: current clients
+use `POST https://api.firecrawl.dev/v2/search` and unwrap
+`{"success":true,"data":{"web":[{"url","title","description"}]}}`. A plan that only
+checks that all three clients agree must also assert that the version is still v2.
 
 `source_level` is `auxiliary_db`. A web page is not statutory text and must not be
 graded `authority_verified`.

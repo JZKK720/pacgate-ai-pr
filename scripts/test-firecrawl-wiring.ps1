@@ -29,7 +29,7 @@
 # it expected a site.
 #
 # WHAT IS ASSERTED
-#   F1 the three clients agree on the API version
+#   F1 the three clients agree on the supported v2 API
 #   F2 the QM scrape path reads data.markdown, and an empty body is an error
 #   F3 the QM crawl path polls to completion before printing
 #   F4 no Firecrawl MCP server is added to the deer-flow extension template
@@ -74,9 +74,9 @@ $tplSrc  = Get-Content $tpl    -Raw
 # Mixing v1 and v2 is not a style problem. v2 /search answers
 # `{"data": {"web": [...]}}` while v1 answers `{"data": [...]}`; a client built
 # for one silently parses zero results from the other.
-$qmVersion   = @([regex]::Matches($qmSrc,   '/v(\d)/') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
-$mcpVersion  = @([regex]::Matches($mcpSrc,  'firecrawl\.dev/v(\d)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
-$rustVersion = @([regex]::Matches($rustSrc, 'firecrawl\.dev/v(\d)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$qmVersion   = @([regex]::Matches($qmSrc,   'FIRECRAWL_API_BASE\s*=\s*"https://api\.firecrawl\.dev/v(\d)"') | ForEach-Object { $_.Groups[1].Value })
+$mcpVersion  = @([regex]::Matches($mcpSrc,  'FIRECRAWL_API_BASE\s*=\s*"https://api\.firecrawl\.dev/v(\d)"') | ForEach-Object { $_.Groups[1].Value })
+$rustVersion = @([regex]::Matches($rustSrc, 'FIRECRAWL_SEARCH_URL:\s*&str\s*=\s*"https://api\.firecrawl\.dev/v(\d)/search"') | ForEach-Object { $_.Groups[1].Value })
 Write-Host ("         versions: qm={0} mcp={1} rust={2}" -f ($qmVersion -join ','), ($mcpVersion -join ','), ($rustVersion -join ',')) -ForegroundColor DarkGray
 
 Check 'F1 the QM tool targets exactly one API version' ($qmVersion.Count -eq 1) `
@@ -88,6 +88,18 @@ if ($qmVersion.Count -eq 1 -and $mcpVersion.Count -eq 1 -and $rustVersion.Count 
           ($qmVersion[0] -eq $mcpVersion[0] -and $mcpVersion[0] -eq $rustVersion[0]) `
           ("qm=v{0}, mcp=v{1}, rust=v{2} - one client will parse the other's response shape as empty" -f $qmVersion[0], $mcpVersion[0], $rustVersion[0])
 }
+Check 'F1 every client targets Firecrawl v2' `
+      ($qmVersion -contains '2' -and $mcpVersion -contains '2' -and $rustVersion -contains '2') `
+      'Firecrawl v1 search and scrape are retired; internal consistency on v1 is not a pass'
+Check 'F1 the QM command sends no legacy v1-only location options' `
+      ($qmSrc -notmatch 'args\.(country|lang)') `
+      'v1 country/lang flags are not part of the supported v2 search request used by this bundle'
+Check 'F1 pacgate-search parses the v2 data.web envelope' `
+      ($rustSrc -match 'firecrawl_search_items' -and $rustSrc -match '/data/web') `
+      'the Rust connector must unwrap v2 data.web, not iterate the v1 data list'
+Check 'F1 pacgate-mcp parses the v2 data.web envelope' `
+      ($mcpSrc -match '_firecrawl_search_items' -and $mcpSrc -match 'data\.get\("web"\)') `
+      'the MCP web tool must unwrap v2 data.web, not iterate a dictionary'
 
 # -- F2: the scrape body is read from data.markdown ---------------------------
 Check 'F2 the QM tool unwraps the data envelope' `
@@ -102,6 +114,12 @@ Check 'F2 the QM scrape path reads data.markdown' `
 Check 'F2 an empty scrape body is reported as an error' `
       ($qmSrc -match 'Firecrawl returned no markdown') `
       'printing an empty string with exit 0 is indistinguishable from a real empty page'
+Check 'F2 pacgate-mcp rejects an empty scrape body' `
+      ($mcpSrc -match 'Firecrawl returned no markdown') `
+      'the MCP scrape tool must not report available=true with an empty markdown body'
+Check 'F2 pacgate-mcp rejects a success=false scrape reply' `
+      ([regex]::Matches($mcpSrc, 'body\.get\("success"\) is False').Count -ge 2) `
+      'both search and scrape must reject a v2 success=false envelope'
 
 # -- F3: crawl polls instead of printing the job ticket ----------------------
 Check 'F3 the QM crawl path polls for completion' `

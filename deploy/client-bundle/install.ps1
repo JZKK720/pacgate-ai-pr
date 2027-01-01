@@ -131,8 +131,18 @@ function Get-ModelProfileEnvValues {
     $values = [ordered]@{}
     if ($Profile -eq 'Aipc32') {
         $values['DEER_FLOW_CONFIG_FILE'] = './deer-flow-config.aipc-32g.yaml'
-        if ($Requested -or [string]::IsNullOrWhiteSpace($ExistingVlmModel)) {
-            $values['OPENVIKING_VLM_MODEL'] = 'qwen4:35b-a3b'
+        # OpenViking extraction VLM is Nemotron (9.8 GB) - the SAME tag as
+        # ov.conf.template and Compact, so every machine renders the SAME ov.conf.
+        # Qwen4 (36 GB) spilled across 16 GB AIPC dGPUs and stalled OpenViking
+        # session_commit for 400-1500 s (measured on AIPC1 2026-12-31). Owner
+        # decision 2027-01-01: both AIPCs get identical VLM/configs, not an
+        # AIPC1-only override. Legacy qwen4 pins migrate here; a custom operator
+        # VLM (e.g. a vision model other than qwen4:35b-a3b) is preserved on
+        # ordinary -Update and only reset by an explicit -ModelProfile request.
+        if ($Requested -or
+            [string]::IsNullOrWhiteSpace($ExistingVlmModel) -or
+            $ExistingVlmModel -eq 'qwen4:35b-a3b') {
+            $values['OPENVIKING_VLM_MODEL'] = 'nemotron-3.5-bolt:e4b-q8_0'
         }
     }
     elseif ($Requested) {
@@ -1627,6 +1637,15 @@ if (Test-Path $envPath) {
     }
 
     if ($Update) {
+        if (Update-KnownLegacyModelPin `
+            -Path $envPath `
+            -Name 'OPENVIKING_VLM_MODEL' `
+            -LegacyValues @('qwen4:35b-a3b') `
+            -TargetValue 'nemotron-3.5-bolt:e4b-q8_0') {
+            $envVars['OPENVIKING_VLM_MODEL'] = 'nemotron-3.5-bolt:e4b-q8_0'
+            Write-Host '[OK] Migrated legacy OpenViking VLM (qwen4:35b-a3b) to nemotron-3.5-bolt:e4b-q8_0' -ForegroundColor Green
+        }
+
         # 2026-12-27: the 1017 build is superseded by the 1214 build of the SAME
         # model - migrate a machine that pinned it to the replacement rather than
         # changing which model family it runs. The 2026-12-03 ':cloud' tag is

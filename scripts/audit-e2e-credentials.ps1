@@ -113,9 +113,12 @@ if (-not $email -or -not $password) {
     Fail 'PACGATE_API_EMAIL / PACGATE_API_PASSWORD are not both set - the e2e cannot authenticate'
 } else {
     $bodyJson = @{ email = $email; password = $password } | ConvertTo-Json -Compress
-    $resp = [string](& curl.exe -s -X POST "$BaseUrl/api/auth/login" -H 'content-type: application/json' -d $bodyJson 2>&1 | Out-String)
+    # Use Invoke-RestMethod, not `curl.exe -d $bodyJson`: Windows PowerShell 5.1
+    # strips unescaped double quotes when passing a native argument, turning JSON
+    # into `{email:...}` -> HTTP 422 "key must be a string" even for a correct
+    # password (reproduced on this box 2027-01-01).
     try {
-        $parsed = $resp | ConvertFrom-Json
+        $parsed = Invoke-RestMethod -Uri "$BaseUrl/api/auth/login" -Method Post -Body $bodyJson -ContentType 'application/json' -TimeoutSec 30
         $token = $parsed.token
     } catch { }
 
@@ -292,7 +295,10 @@ Section 'A8  connector keys (optional by design)'
 # this stack) and compose no longer forwards the var in either lane. Setting the
 # key cannot enable anything, so listing it here would imply otherwise.
 $connectorKeys = [ordered]@{
+    'YUANDIAN_API_KEY'       = 'yuandian'
     'PKULAW_API_KEY'         = 'pkulaw'
+    'QCC_API_KEY'            = 'qcc'
+    'FYOPEN_API_KEY'         = 'fyopen'
     'VAQUILL_API_KEY'        = 'vaquill'
     'OPENCORPORATES_API_KEY' = 'opencorporates'
     'FIRECRAWL_API_KEY'      = 'firecrawl'
@@ -330,14 +336,44 @@ foreach ($k in $connectorKeys.Keys) {
         Warn "$k ABSENT -> $suffix"
     } elseif ($up -eq $false) {
         Fail "$k is set (tag $(Get-Tag $envVars[$k])) but connector '$conn' reports available=false - the api container is not seeing the var; restart pacgate-api after editing .env"
-    } else {
+    } elseif ($up -eq $true) {
         # Presence only. Say so, so nobody reads this as proof the key is valid.
         Pass "$k set (tag $(Get-Tag $envVars[$k])) -> connector '$conn' reports available (PRESENCE only - a rejected key also reports available=true; a search is what proves it)"
+    } else {
+        Fail "$k is set (tag $(Get-Tag $envVars[$k])) but connector '$conn' is missing from the live connector inventory"
     }
 }
 
 $keyedUp = @($live.Keys | Where-Object { $live[$_] })
 Note "keyless connectors that work without any credential: $(($keyedUp | Where-Object { $_ -in @('courtlistener','sec_edgar','gleif','eur-lex') }) -join ', ')"
+
+if ($RequireAllConnectors -and $token) {
+    Section 'A8b configured connector queries (live proof, billable)'
+    $connectorProbes = [ordered]@{
+        qcc = '腾讯'
+        firecrawl = 'Microsoft'
+    }
+    foreach ($entry in $connectorProbes.GetEnumerator()) {
+        $keyName = ($connectorKeys.Keys | Where-Object { $connectorKeys[$_] -eq $entry.Key } | Select-Object -First 1)
+        if (-not $keyName -or -not $envVars[$keyName]) { continue }
+        $query = [Uri]::EscapeDataString($entry.Value)
+        try {
+            $results = Invoke-RestMethod `
+                -Uri "$BaseUrl/api/search?q=$query&limit=3&connector=$($entry.Key)" `
+                -Headers @{ Authorization = "Bearer $token" } `
+                -TimeoutSec 90
+            $count = @($results).Count
+            if ($count -gt 0) {
+                Pass "$($entry.Key) returned $count result(s) from a live configured query"
+            } else {
+                Fail "$($entry.Key) is configured and available but its live query returned zero results"
+            }
+        }
+        catch {
+            Fail "$($entry.Key) live query failed: $($_.Exception.Message)"
+        }
+    }
+}
 
 # ── summary ─────────────────────────────────────────────────────────────────
 Write-Host ''

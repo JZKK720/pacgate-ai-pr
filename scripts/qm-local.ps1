@@ -35,8 +35,15 @@ if (($env:PATH -split ';') -notcontains $dockerDir) {
 
 $utilText = Get-Content -Path $utilPath -Raw
 $patchedMarker = 'execFileSync("where", [bin], { stdio: "ignore" });'
+$isWindowsHost = if (Test-Path variable:IsWindows) { $IsWindows } else { $env:OS -eq 'Windows_NT' }
 
-if ($IsWindows -and -not $utilText.Contains($patchedMarker)) {
+function ConvertTo-Lf {
+    param([Parameter(Mandatory = $true)][string]$Text)
+
+    return $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+}
+
+if ($isWindowsHost -and -not $utilText.Contains($patchedMarker)) {
     $oldSnippet = @'
 export function which(bin) {
     try {
@@ -70,12 +77,20 @@ export function which(bin) {
 }
 '@
 
-    if (-not $utilText.Contains($oldSnippet)) {
+    $utilTextLf = ConvertTo-Lf $utilText
+    $oldSnippetLf = ConvertTo-Lf $oldSnippet
+    $newSnippetLf = ConvertTo-Lf $newSnippet
+
+    if (-not $utilTextLf.Contains($oldSnippetLf)) {
         throw "QM util.js does not match the expected upstream which() implementation."
     }
 
-    $patchedText = $utilText.Replace($oldSnippet, $newSnippet)
-    Set-Content -Path $utilPath -Value $patchedText -Encoding UTF8
+    $patchedText = $utilTextLf.Replace($oldSnippetLf, $newSnippetLf)
+    [System.IO.File]::WriteAllText(
+        $utilPath,
+        $patchedText,
+        [System.Text.UTF8Encoding]::new($false)
+    )
 }
 
 Push-Location $deploymentDir

@@ -199,7 +199,10 @@ OpenViking has two independent model roles:
 
 - `nomic-embed-text` is the required 768-dimensional embedding encoder. It is not
   a chat or chunking model.
-- Qwen4 is the Aipc32 VLM/extraction model. Chunk boundaries are still produced
+- Nemotron E4B (`nemotron-3.5-bolt:e4b-q8_0`) is the VLM/extraction model on all
+  profiles (Compact and Aipc32 alike), identical on AIPC1 and AIPC2. Legacy
+  `OPENVIKING_VLM_MODEL=qwen4:35b-a3b` pins migrate automatically on `-Update`.
+  Chunk boundaries are still produced
   by parsers/splitters, not by a third generative model.
 
 Temperature and `top_p` are per-lane generation settings. True fine-tuning is not

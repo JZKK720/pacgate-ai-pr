@@ -48,7 +48,7 @@ $src = Get-Content $lib -Raw
 
 # ── K1: the key names the code reads must be documented ──────────────────────
 $codeKeys = @()
-foreach ($m in [regex]::Matches($src, 'std::env::var\("([A-Z0-9_]*_API_KEY)"\)')) {
+foreach ($m in [regex]::Matches($src, '(?:std::env::var|read_api_key)\("([A-Z0-9_]*_API_KEY)"\)')) {
     $codeKeys += $m.Groups[1].Value
 }
 $codeKeys = @($codeKeys | Sort-Object -Unique)
@@ -151,11 +151,15 @@ if ($firecrawlImpl.Success) {
     }
 }
 
-# An empty-but-set env var must not count as a key, or an operator who uncomments
-# `#FIRECRAWL_API_KEY=` without pasting a value gets a 401 on every search.
-Check 'K4 the router filters an empty key value' `
-      ($src -match 'filter\(\|k\| !k\.trim\(\)\.is_empty\(\)\)') `
-      'std::env::var returns Ok("") for a set-but-empty variable; .ok() alone is not enough'
+# An empty-but-set env var must not count as a key for any connector.
+Check 'K4 the router normalizes blank key values as absent' `
+      ($src -match 'fn normalize_api_key' -and $src -match '\.filter\(\|key\| !key\.is_empty\(\)\)') `
+      'std::env::var returns Ok("") for a set-but-empty variable; a blank key must not enable a connector'
+foreach ($key in $codeKeys) {
+    Check "K4 $key reaches the router through read_api_key" `
+          ($routerBody -match ("read_api_key\(\s*" + [regex]::Escape("`"$key`"") + "\s*,?\s*\)")) `
+          'an optional connector key must be normalized before availability is derived'
+}
 
 # ── K5: source_level discipline ──────────────────────────────────────────────
 $levels = @()

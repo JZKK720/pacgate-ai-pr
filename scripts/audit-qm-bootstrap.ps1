@@ -148,6 +148,22 @@ Assert-True $resolvesSource 'resolves the tracked source (deploy/qm-pacgate)'
 Assert-True $doesCopy 'contains a Copy-Item that stages it'
 Assert-True $excludesEnv 'excludes .env, so a re-run cannot destroy generated secrets'
 Assert-True $refusesMissing 'fails loudly when the source is absent'
+$existingEnvRead = $setupText.IndexOf('$existingEnvValues = @{}')
+$firstAdminPrompt = $setupText.IndexOf('Read-Host "Enter the administrator')
+Assert-True ($existingEnvRead -ge 0 -and $firstAdminPrompt -gt $existingEnvRead) `
+    'setup-qm.ps1 reads a preserved .env before first-install prompts' `
+    'A re-run with valid .env must be headless; prompting first makes the documented restage path unusable.'
+Assert-True (
+    $setupText -match '\$existingAdmin' -and
+    $setupText -match '\$existingBridgeEmail' -and
+    $setupText -match '\$existingBridgePassword'
+) 'setup-qm.ps1 reuses existing admin and bridge values on re-run' `
+    'Re-staging must preserve the identity and password already bound to the running data.'
+Assert-True (
+    $setupText -match '\$qmFirecrawlKey' -and
+    $setupText -match '\$qmFirecrawlKey -ne \$fcRepairKey'
+) 'setup-qm.ps1 reconciles a stale QM Firecrawl key with the main bundle' `
+    'A key rotation that only changes the main .env leaves the QM sandbox on the rejected old credential.'
 Assert-True (
     $setupText -match 'PathType Leaf' -and
     $setupText -match 'dockerCliReady' -and

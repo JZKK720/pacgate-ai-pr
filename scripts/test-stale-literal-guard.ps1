@@ -68,6 +68,7 @@ else {
 # ── A2: released image tag literals ───────────────────────────────────────────
 $tagAllow = @(
     'test-upload-symlink-guard.ps1',      # needs a fixed OLD tag to prove a migration
+    'test-qm-mutations.ps1',             # mutation fixture: injects a hardcoded old tag to prove the guard rejects it
     'test-stack-version-coherence.ps1',   # needs two tags; that is the assertion
     'test-release-provenance.ps1',        # compares pinned vs baked; both explicit
     'lib\Release-ImageState.ps1'

@@ -1,0 +1,6 @@
+*
+!sandbox/
+!sandbox/tools/
+!sandbox/tools/**
+!sandbox-local/
+!sandbox-local/**

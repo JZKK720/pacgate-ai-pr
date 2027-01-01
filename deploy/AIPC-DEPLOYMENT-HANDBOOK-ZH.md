@@ -342,7 +342,11 @@ Qwen4（36 GB）与 Inkling Mini（19 GB）无法完全装入 16 GB 独显。Aip
 Inkling 只作为显式本地副模型，不用于标题、记忆或摘要车道。
 
 OpenViking 保持两个独立角色：`nomic-embed-text` 负责 768 维嵌入，
-Qwen4 负责 VLM/语义抽取或图像理解。分块与解析仍是确定性算法，不需要第三个
+Nemotron E4B（`nemotron-3.5-bolt:e4b-q8_0`，9.8 GB）统一负责 VLM/语义抽取
+或图像理解（Compact、Aipc32 与默认模板一致；安装器会在 `-Update` 时将旧的
+`OPENVIKING_VLM_MODEL=qwen4:35b-a3b` 迁移到 Nemotron，消除 36 GB 模型在 16 GB
+独显上导致的 400-1500 秒 `session_commit` 卡顿）。AIPC1 与 AIPC2 的 OpenViking
+配置与 Aipc32 DeerFlow YAML 完全一致。分块与解析仍是确定性算法，不需要第三个
 生成模型。`temperature`/`top_p` 是生成参数，不可与检索 `top_k` 混淆；分块
 大小、检索 `top_k` 与采样参数必须各自通过固定回归集验证。
 
@@ -917,7 +921,7 @@ Invoke-RestMethod -Uri "http://localhost:8089/pacgate/api/documents/<文档-id>/
 ```
 
 QM 的主生成模型为 Inkling Small；MiniMax 负责 detect/title/judge。
-DeepSeek 1017 仍作为注册的专家回退模型保留。
+DeepSeek 1214（`deepseek-v4.1-flash:1214-cloud`）与 GLM 5.4、Kimi K3.2 Flash 一起作为注册的云端专家模型保留。
 
 ### 注册新用户
 

@@ -30,7 +30,7 @@
 #
 # WHAT IT CHECKS - one assertion per edge, each independent
 #   E1  pacgate-api      reachable + a token can be issued
-#   E2  pacgate-mcp      reachable + MCP responds
+#   E2  pacgate-mcp      real initialize + tools/list from deer-flow
 #   E3  openviking       reachable + /mcp accepts the CLIENT key (not just /health)
 #   E4  deer-flow        reachable
 #   E5  qm core          reachable
@@ -39,6 +39,7 @@
 #   E8  workflow library  templates are listed through pacgate-api
 #   E9  data plane        pacgate-db answers + the tenant row exists
 #   E10 container provenance  which compose file each container came from
+#   E11 qm sandbox       provisions, forwards credentials, calls API + OpenViking
 #
 # E6 and E7 are the important ones and the ones nobody had: they test the edge
 # from the CALLER's side, inside its own network namespace, with its own resident
@@ -63,7 +64,9 @@ param(
     [string]$OpenViking = 'http://localhost:1933',
     [string]$DeerFlow   = 'http://localhost:3000',
     [string]$QmCore     = '',
-    [switch]$VerboseEdges
+    [string]$QmSandboxImage = '',
+    [switch]$VerboseEdges,
+    [switch]$RequireAllLanes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -138,6 +141,27 @@ function Invoke-NodeInContainer {
     }
 }
 
+function Invoke-ChildGate {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string[]]$ScriptArgs = @()
+    )
+
+    $engine = if ($PSVersionTable.PSEdition -eq 'Core') {
+        Join-Path $PSHOME 'pwsh.exe'
+    } else {
+        Join-Path $PSHOME 'powershell.exe'
+    }
+    if (-not (Test-Path -LiteralPath $engine)) {
+        $command = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
+        $engine = (Get-Command $command -ErrorAction Stop).Source
+    }
+    $output = Invoke-NativeCapture {
+        & $engine -NoProfile -ExecutionPolicy Bypass -File $Path @ScriptArgs
+    }
+    return @{ ExitCode = $LASTEXITCODE; Output = $output }
+}
+
 function Get-Http([string]$url, [hashtable]$headers = @{}, [int]$timeout = 12) {
     try {
         $r = Invoke-WebRequest -Uri $url -Headers $headers -TimeoutSec $timeout -UseBasicParsing
@@ -206,15 +230,14 @@ if (-not $apiUp) {
 # ---------------------------------------------------------------------------
 Write-Host ''
 Write-Host 'E2  pacgate-mcp' -ForegroundColor Cyan
-$mcpUp = $false
-foreach ($port in @(8090, 8091, 8088)) {
-    foreach ($path in @('/', '/health')) {
-        $r = Get-Http ("http://localhost:$port$path")
-        if ($r.Ok) { Write-Pass "reachable on port $port$path (HTTP $($r.Status))"; $mcpUp = $true; break }
-    }
-    if ($mcpUp) { break }
+$mcpGate = Invoke-ChildGate -Path (Join-Path $PSScriptRoot 'test-mcp-tool-surface.ps1')
+if ($mcpGate.ExitCode -eq 0) {
+    Write-Pass 'MCP initialize + tools/list succeeded from deer-flow'
+} elseif ($mcpGate.ExitCode -eq 2) {
+    Write-Skip "MCP cannot be checked: $($mcpGate.Output)"
+} else {
+    Write-Fail "MCP handshake/tools/list failed: $($mcpGate.Output)"
 }
-if (-not $mcpUp) { Write-Skip 'no pacgate-mcp port answered (/health not published, or not running)' }
 
 # ---------------------------------------------------------------------------
 # E3. openviking - the CLIENT key must work on /mcp, not just /health.
@@ -390,6 +413,24 @@ if ($provenanceUnavailable -gt 0) {
     # 5.1 run indistinguishable from "provenance is fine".
     Write-Info "$provenanceUnavailable container(s): provenance label unreadable (not a failure)"
 }
+
+# ---------------------------------------------------------------------------
+# E11. QM sandbox - the edge the portal and mounted-file checks cannot prove.
+# ---------------------------------------------------------------------------
+Write-Host ''
+Write-Host 'E11 qm sandbox executes its Pacgate and OpenViking tools' -ForegroundColor Cyan
+$qmSandboxArgs = @()
+if ($QmSandboxImage) { $qmSandboxArgs = @('-SandboxImage', $QmSandboxImage) }
+$qmSandboxGate = Invoke-ChildGate `
+    -Path (Join-Path $PSScriptRoot 'test-qm-sandbox-live.ps1') `
+    -ScriptArgs $qmSandboxArgs
+if ($qmSandboxGate.ExitCode -eq 0) {
+    Write-Pass 'QM sandbox authenticated to pacgate-api and OpenViking'
+} elseif ($qmSandboxGate.ExitCode -eq 2) {
+    Write-Skip "QM sandbox cannot be checked: $($qmSandboxGate.Output)"
+} else {
+    Write-Fail "QM sandbox tool path failed: $($qmSandboxGate.Output)"
+}
 if ($mix.Keys.Count -gt 1) {
     Write-Host '        NOTE: more than one compose file is in play. Both compose.bundle.yaml and' -ForegroundColor DarkGray
     Write-Host '        compose.prod.yaml declare `name: pacgate-ai-bundle`, i.e. the SAME project,' -ForegroundColor DarkGray
@@ -405,6 +446,10 @@ if ($script:failures -gt 0) {
     Write-Host '  defects survive a green dashboard. Fix the caller''s resident credential, then' -ForegroundColor DarkGray
     Write-Host '  RECREATE (not restart) the container so it picks the change up.' -ForegroundColor DarkGray
     exit 1
+}
+if ($RequireAllLanes -and $script:unreachable -gt 0) {
+    Write-Host "CANNOT CHECK: $($script:unreachable) required lane(s) were not reachable." -ForegroundColor Red
+    exit 2
 }
 if ($script:passed -eq 0) {
     Write-Host "CANNOT CHECK: no lane was reachable ($($script:unreachable) skipped)." -ForegroundColor Yellow

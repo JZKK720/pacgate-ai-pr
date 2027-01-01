@@ -3,7 +3,7 @@ name: firecrawl-web
 description: Search the web, scrape a page to markdown, or crawl a site using the Firecrawl API. Use when QM collaboration needs current web information, external sources, or page content extraction that the legal databases do not cover.
 ---
 
-Use `firecrawl-qm search "<query>" [--limit N] [--country <cc>] [--lang <lang>]` to search the web and get ranked results with titles, URLs, and descriptions.
+Use `firecrawl-qm search "<query>" [--limit N]` to search the web and get ranked results with titles, URLs, and descriptions.
 
 Use `firecrawl-qm scrape "<url>" [--max-chars N]` to fetch a single page and return its content as markdown.
 

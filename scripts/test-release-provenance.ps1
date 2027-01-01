@@ -191,15 +191,15 @@ Info "derived $($pins.Count) published image(s) from compose.prod.yaml"
 $revisions = @{}
 $missing = @()
 # Images whose absence is a legitimate, designed outcome rather than a partial
-# release. laya-serve sits behind compose profile "laya" and its build step is
-# continue-on-error, so the release is COMPLETE without it - preflight-install
-# does not require the tag either.
+# release. NONE: laya-serve is behind compose profile "laya" for client startup
+# choice, but it is a REQUIRED release artifact (2026-12-10 decision and the
+# build-ghcr.yml manifest check) and is built before any image is pushed.
 #
 # Verified 2026-11-09: run 42599365629 published all five required images and
 # succeeded, and this gate then declined to answer (exit 2) because the opt-in
 # image was absent. A gate that cannot bless a complete release is as misleading as
 # one that passes an incomplete one.
-$optionalImages = @('laya-serve')
+$optionalImages = @()
 # ABSENT and UNREADABLE are different answers, and conflating them silently
 # downgrades a real failure to a skip.
 #

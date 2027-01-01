@@ -475,9 +475,13 @@ The installer renders these settings:
 
 | Setting | Purpose |
 |---|---|
-| Compact template | `nemotron-3.5-bolt:e4b-q8_0`, 9.8 GB. The full-dGPU fallback. |
-| `Aipc32` override | `qwen4:35b-a3b` for the VLM/extraction role, using the same mixed-residency local master as DeerFlow. |
+| All profiles (`ov.conf.template`, Compact, and `Aipc32`) | `nemotron-3.5-bolt:e4b-q8_0`, 9.8 GB. Fits a 16 GB AIPC card and shares residency with pacgate Mid/Low. |
+| Legacy `OPENVIKING_VLM_MODEL=qwen4:35b-a3b` in `.env` | Migrated automatically to `nemotron-3.5-bolt:e4b-q8_0` by `install.ps1 -Update` (AIPC1 measured 400-1500 s `session_commit` stalls on the 36 GB Qwen4 VLM). |
 | `nomic-embed-text` | Dedicated 0.27 GB embedding encoder, unchanged at 768 dimensions. |
+
+OpenViking VLM and `deer-flow-config.aipc-32g.yaml` are identical on both AIPC1
+and AIPC2. DeerFlow chat master (`qwen4:35b-a3b` under Aipc32) is a separate role
+and does not change OpenViking's extraction VLM.
 
 `OPENVIKING_VLM_MODEL` lives in `.env` because `.env` survives `git pull`; editing
 `openviking/ov.conf.template` on a client machine would be silently reverted by the
@@ -1033,7 +1037,7 @@ client and expect an update to preserve it.
 ```
 
 QM primary generation is Inkling Small, while MiniMax handles detect/title/judge
-calls. DeepSeek 1017 remains registered as a specialist fallback.
+calls. DeepSeek 1214 (`deepseek-v4.1-flash:1214-cloud`) remains registered alongside GLM 5.4 and Kimi K3.2 Flash as cloud specialists.
 
 ### Register new users
 
