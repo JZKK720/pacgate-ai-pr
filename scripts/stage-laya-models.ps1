@@ -341,6 +341,9 @@ Write-Host "  files needed: $($wanted.Count)"
 Write-Host ''
 
 # -- 3. download into the HF cache layout ------------------------------------
+# Canonicalize $OutDir to an absolute path so $snapDir is always absolute too.
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 $repoDir = Join-Path (Join-Path $OutDir 'hub') 'models--convaiinnovations--laya'
 $snapRoot = Join-Path $repoDir 'snapshots'
 $snapDir = Join-Path $snapRoot $sha
@@ -472,10 +475,18 @@ if ($failCount -gt 0 -or $missing.Count -gt 0 -or $checksumMismatch.Count -gt 0)
 # revisions and leftover .part files so the Docker bake gate (which requires
 # exactly ONE directory under snapshots/) and offline snapshot_download both
 # see a clean single-snapshot cache.
+#
+# Compare RESOLVED FULL PATHS (and $dir.Name -ne $sha as belt-and-braces), never
+# $dir.FullName against a possibly-relative $snapDir: CI passes
+# `-OutDir deploy/laya-serve/laya-weights` (relative), where string comparison
+# `$dir.FullName -ne $snapDir` deleted the snapshot we just verified (run
+# 53108902453). Also resolve $OutDir to a full path up front for all paths.
 if (Test-Path -LiteralPath $snapRoot) {
+    $resolvedSnapFull = [System.IO.Path]::GetFullPath($snapDir)
     foreach ($dir in @(Get-ChildItem -LiteralPath $snapRoot -Directory)) {
-        if ($dir.FullName -ne $snapDir) {
-            Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+        $candidateFull = [System.IO.Path]::GetFullPath($dir.FullName)
+        if ($dir.Name -ne $sha -and $candidateFull -ne $resolvedSnapFull) {
+            Remove-Item -LiteralPath $candidateFull -Recurse -Force
             Write-Host ("  pruned old snapshot {0}" -f $dir.Name) -ForegroundColor DarkGray
         }
     }

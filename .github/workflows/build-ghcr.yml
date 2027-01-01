@@ -406,6 +406,19 @@ jobs:
             Write-Host "::error::laya staging failed after 2 attempts; failing BEFORE any release image is pushed so the tag stays clean and retryable."
             exit 1
           }
+          $root = (Resolve-Path 'deploy/laya-serve/laya-weights').Path
+          $snaps = @(Get-ChildItem (Join-Path $root 'hub\models--convaiinnovations--laya\snapshots') -Directory -ErrorAction SilentlyContinue)
+          if ($snaps.Count -ne 1) {
+            Write-Host "::error::Expected exactly 1 snapshot directory after staging, found $($snaps.Count)."
+            exit 1
+          }
+          foreach ($rel in @('model.safetensors', 'multilingual/model.safetensors')) {
+            $f = Join-Path $snaps[0].FullName ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
+              Write-Host "::error::Staged weight missing at $f"
+              exit 1
+            }
+          }
 
       - name: Build laya-serve candidate (pre-push, load locally)
         uses: docker/build-push-action@v6

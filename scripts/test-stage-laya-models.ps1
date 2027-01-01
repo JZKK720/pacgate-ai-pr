@@ -200,7 +200,8 @@ function Invoke-StagerCase {
         [string]$Name,
         [string]$Mode,
         [bool]$SeedPartial = $false,
-        [bool]$SeedStaleSnapshot = $false
+        [bool]$SeedStaleSnapshot = $false,
+        [bool]$UseRelativeOutDir = $false
     )
     Write-Host ''
     Write-Host "=== $Name (mode=$Mode) ===" -ForegroundColor Cyan
@@ -259,8 +260,20 @@ function Invoke-StagerCase {
         }
 
         $baseUrl = "http://127.0.0.1:$port"
-        $cmd = "& '$stagerPath' -OutDir '$outDir' -ModelScopeBaseUrl '$baseUrl' -ExpectedPins @{ 'model.safetensors' = '$engHash'; 'multilingual/model.safetensors' = '$mlHash' }"
-        $out = & $launcher -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | Out-String
+        $effectiveOutDir = $outDir
+        Push-Location $caseDir
+        if ($UseRelativeOutDir) {
+            $effectiveOutDir = Join-Path $caseDir 'rel-cache'
+            $outDir = $effectiveOutDir
+            $snapDir = Join-Path $outDir "hub\models--convaiinnovations--laya\snapshots\$script:commitSha"
+            $relPath = 'rel-cache'
+        } else {
+            $relPath = $outDir
+        }
+        try {
+            $cmd = "& '$stagerPath' -OutDir '$relPath' -ModelScopeBaseUrl '$baseUrl' -ExpectedPins @{ 'model.safetensors' = '$engHash'; 'multilingual/model.safetensors' = '$mlHash' }"
+            $out = & $launcher -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | Out-String
+        } finally { Pop-Location }
         $code = $LASTEXITCODE
 
         $lines = @(Get-Content $logFile -Encoding UTF8 | Where-Object { $_ -and $_ -notmatch '^\s*$' })
@@ -317,7 +330,8 @@ try {
     Invoke-StagerCase -Name 'fresh' -Mode 'normal' -SeedPartial $false -SeedStaleSnapshot $true
     Invoke-StagerCase -Name 'resume' -Mode 'normal' -SeedPartial $true
     Invoke-StagerCase -Name 'wrongbody' -Mode 'corrupt'
-    Invoke-StagerCase -Name 'norange' -Mode 'no-range' -SeedPartial $true
+    Invoke-StagerCase -Name 'norange' -Mode 'no-range' -SeedPartial $true
+    Invoke-StagerCase -Name 'relative-outdir' -Mode 'normal' -SeedPartial $false -SeedStaleSnapshot $true -UseRelativeOutDir $true
 }
 finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
