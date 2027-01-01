@@ -3946,6 +3946,15 @@ $qmCoreRunning = @(Invoke-WithNativeStderr {
 
 if ($qmCoreRunning -and (Test-Path -LiteralPath $qmProviderScript)) {
     Write-Host "`nReconciling qm's live Ollama model provider..." -ForegroundColor Cyan
+    # If QM core was just recreated above (key or sandbox-image convergence), its
+    # container is running well before its HTTP server answers /auth/admin-login.
+    # Wait for the login front door (401/200/405/303 all prove HTTP is listening)
+    # for up to 120 s instead of failing immediately on connection-refused.
+    for ($w = 0; $w -lt 24; $w++) {
+        $probeQ = & curl.exe -s -o NUL -w '%{http_code}' "http://localhost:8182/auth/admin-login" 2>$null
+        if ("$probeQ".Trim() -in @('200', '303', '302', '401', '405')) { break }
+        Start-Sleep -Seconds 5
+    }
     & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $qmProviderScript `
         -Model 'inkling-2-small:cloud'
     $qmProviderExit = $LASTEXITCODE
