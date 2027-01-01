@@ -24,7 +24,7 @@ $ciCode = & curl.exe -s -o NUL -w '%{http_code}' -H "Authorization: Bearer $toke
 Write-Output "CI as written (no Accept header) => HTTP $ciCode"
 
 # 2) Corrected: with the OCI/Docker manifest Accept header.
-$accept = 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+$accept = 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
 $fixCode = & curl.exe -s -o NUL -w '%{http_code}' -H "Authorization: Bearer $token" -H $accept $url
 Write-Output "Corrected (with Accept header)   => HTTP $fixCode"
 

@@ -55,7 +55,7 @@ function Test-GhcrManifestPresent {
         [Parameter(Mandatory)][string]$Tag
     )
     $repo = "$Namespace/$Repository"
-    $accept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+    $accept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
     try {
         $tok = Invoke-RestMethod -Uri "https://ghcr.io/token?scope=repository:$repo`:pull&service=ghcr.io" -Method Get -TimeoutSec 20
         # -UseBasicParsing is REQUIRED: without it Windows PowerShell 5.1

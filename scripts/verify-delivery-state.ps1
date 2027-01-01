@@ -159,7 +159,7 @@ Write-Output ''
 # must never excuse a real local defect, and must never turn "no egress" into a
 # pass - they only apply when the local half is entirely green.
 $localOk = $ok
-$accept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+$accept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
 # Five images from 0.1.16 onward; ocr-service was missing from this list.
 #
 # These are the only assertions here that can be red for a reason that is not a

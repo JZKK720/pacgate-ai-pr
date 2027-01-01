@@ -53,7 +53,7 @@ if (-not $Version) {
 # (build-ghcr.yml publish-verify loop) and the compose pins in
 # deploy/client-bundle/compose.prod.yaml. ocr-service was previously missing.
 $images = @('pacgate-api', 'pacgate-mcp', 'ocr-service', 'deer-flow-pacgate', 'deer-flow-frontend-pacgate')
-$accept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+$accept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
 
 function Get-Digest {
     param([string]$Repo, [string]$Tag)

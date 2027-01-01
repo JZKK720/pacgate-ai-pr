@@ -225,7 +225,7 @@ foreach ($h in $hub) {
         $tk = (& curl.exe -s --max-time 15 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$($h.Repo):pull" | ConvertFrom-Json).token
         if ($tk) {
             $code = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 20 -H "Authorization: Bearer $tk" `
-                        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' `
+                        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' `
                         "https://registry-1.docker.io/v2/$($h.Repo)/manifests/$($h.Tag)")
             if ("$code".Trim() -eq '200') { $ok = $true }
         }

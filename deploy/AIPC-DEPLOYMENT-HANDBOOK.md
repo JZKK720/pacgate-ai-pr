@@ -168,7 +168,7 @@ without registry credentials. Verify before rollout:
 # This reads the four pins straight out of compose.prod.yaml, so it can never go
 # stale: previously this snippet hard-coded an old tag that had been removed, and
 # reported a healthy system as broken.
-$acc = "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
+$acc = "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
 $compose = "deploy/client-bundle/compose.prod.yaml"
 $pins = Select-String -Path $compose -Pattern "image:\s*(ghcr\.io/[^\s]+)" -AllMatches |
         ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } |

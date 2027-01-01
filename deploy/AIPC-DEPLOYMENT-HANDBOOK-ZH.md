@@ -160,7 +160,7 @@ AIPC #2 必须拉取**更新后**的代码（见 Stage 1），以获得这些修
 #
 # 本片段直接从 compose.prod.yaml 读取四个镜像固定值，因此永远不会过期：
 # 此前该片段硬编码了一个已被移除的旧标签，把健康系统误报为故障。
-$acc = "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
+$acc = "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
 $compose = "deploy/client-bundle/compose.prod.yaml"
 $pins = Select-String -Path $compose -Pattern "image:\s*(ghcr\.io/[^\s]+)" -AllMatches |
         ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } |

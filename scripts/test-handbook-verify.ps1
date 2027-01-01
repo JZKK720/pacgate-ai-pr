@@ -1,6 +1,6 @@
 # Verbatim copy of the verify snippet now in deploy/AIPC-DEPLOYMENT-HANDBOOK.md
 # Run this to prove the handbook instruction actually works.
-$acc = "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
+$acc = "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
 $compose = "deploy/client-bundle/compose.prod.yaml"
 $pins = Select-String -Path $compose -Pattern "image:\s*(ghcr\.io/[^\s]+)" -AllMatches |
         ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } |

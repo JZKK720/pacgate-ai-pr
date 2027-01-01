@@ -83,7 +83,7 @@ $namespaces = @($pins | ForEach-Object { $_.Groups['ns'].Value } | Sort-Object -
 Check 'every pin is in ONE namespace (clients pin that owner)' `
     ($namespaces.Count -eq 1) ("namespaces: {0}" -f ($namespaces -join ', '))
 
-$accept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+$accept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
 foreach ($p in $pins) {
     $ns = $p.Groups['ns'].Value; $img = $p.Groups['img'].Value; $tag = $p.Groups['tag'].Value
     $code = 'ERR'

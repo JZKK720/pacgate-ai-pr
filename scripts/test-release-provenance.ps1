@@ -104,7 +104,7 @@ function Get-ImageRevisionLabel {
         [Parameter(Mandatory)][string]$Tag
     )
     $repo = "$Namespace/$Repository"
-    $idxAccept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
+    $idxAccept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
     $manAccept = 'application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
     $host_ = 'https://ghcr.io'
 

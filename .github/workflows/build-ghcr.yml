@@ -645,7 +645,7 @@ jobs:
           #    across its registry nodes, so retry with backoff instead of racing.
           PREFIX="${{ steps.ns.outputs.prefix }}"
           TAG="${{ steps.tag.outputs.tag }}"
-          ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+          ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
 
           echo "Verifying ghcr.io/${PREFIX#ghcr.io/}/*:$TAG"
           for img in pacgate-api pacgate-mcp ocr-service laya-serve deer-flow-pacgate deer-flow-frontend-pacgate openviking-postgres qm-pacgate-sandbox-local; do
