@@ -127,6 +127,9 @@ if (Test-Path $ovConfPath) {
     try { $ovVlmFile = (Get-Content $ovConfPath -Raw -Encoding UTF8 | ConvertFrom-Json).vlm.model } catch { }
 }
 $report.model_config['ov_conf_file_vlm'] = $ovVlmFile
+$ovVlmLive = (docker exec openviking python -c "import json; print(json.load(open('/app/.openviking/ov.conf'))['vlm']['model'])" 2>$null | Out-String).Trim()
+if (-not $ovVlmLive) { $ovVlmLive = $null }
+$report.model_config['ov_conf_container_vlm'] = $ovVlmLive
 $ovVlmEnv = $null
 $envText = Get-Content (Join-Path $bundleDir '.env') -Encoding UTF8 -ErrorAction SilentlyContinue
 foreach ($line in @($envText)) {
@@ -141,6 +144,9 @@ if ($ExpectedOpenVikingVlm) {
     }
     if ($ovVlmFile -ne $ExpectedOpenVikingVlm) {
         $failures.Add("openviking/ov.conf vlm.model is '$ovVlmFile', expected '$ExpectedOpenVikingVlm'")
+    }
+    if ($ovVlmLive -ne $ExpectedOpenVikingVlm) {
+        $failures.Add("container /app/.openviking/ov.conf vlm.model is '$ovVlmLive', expected '$ExpectedOpenVikingVlm' (openviking not restarted or mount stale)")
     }
 }
 
