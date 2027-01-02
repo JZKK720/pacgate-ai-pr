@@ -3531,8 +3531,7 @@ if ($Update) {
             $wantSandboxImg = if ($mStageImg.Success) { $mStageImg.Groups[1].Value.Trim() } else { '' }
             $runSandboxImg = ''
             if ($wantSandboxImg) {
-                $prevEapQ = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-                try { $runSandboxImg = (& docker exec qm-pacgate-core printenv LOCAL_SANDBOX_IMAGE 2>$null | Out-String).Trim() } finally { $ErrorActionPreference = $prevEapQ }
+                try { $runSandboxImg = (Invoke-WithNativeStderr { docker exec qm-pacgate-core printenv LOCAL_SANDBOX_IMAGE 2>$null } | Out-String).Trim() } catch { $runSandboxImg = '' }
             }
             if ($wantSandboxImg -and $runSandboxImg -ne $wantSandboxImg) {
                 Write-Host "  Recreating qm core so running LOCAL_SANDBOX_IMAGE ('$runSandboxImg') matches staged ('$wantSandboxImg')..." -ForegroundColor Yellow
@@ -3951,8 +3950,9 @@ if ($qmCoreRunning -and (Test-Path -LiteralPath $qmProviderScript)) {
     # Wait for the login front door (401/200/405/303 all prove HTTP is listening)
     # for up to 120 s instead of failing immediately on connection-refused.
     for ($w = 0; $w -lt 24; $w++) {
-        $probeQ = & curl.exe -s -o NUL -w '%{http_code}' "http://localhost:8182/auth/admin-login" 2>$null
-        if ("$probeQ".Trim() -in @('200', '303', '302', '401', '405')) { break }
+        $probeQ = ''
+        try { $probeQ = (Invoke-WithNativeStderr { & curl.exe -s -o NUL -w '%{http_code}' "http://localhost:8182/auth/admin-login" 2>$null } | Out-String).Trim() } catch { $probeQ = '' }
+        if ($probeQ -in @('200', '303', '302', '401', '405')) { break }
         Start-Sleep -Seconds 5
     }
     & $QmPowerShell -NoProfile -ExecutionPolicy Bypass -File $qmProviderScript `

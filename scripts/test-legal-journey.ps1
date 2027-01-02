@@ -42,12 +42,10 @@ param(
     [string]$QmSandboxImage = '',
     [string]$OpenVikingUrl = 'http://localhost:1933',
     [int]$OcrTimeoutSec = 180,
-    # OpenViking content/write with wait=true blocks on VLM semantic extraction.
-    # gemma4:12b-it-q8_0 (13 GB, 64K ctx) measured 200 s on a cold/busy model
-    # (2026-09-29), so 90 s produced a false SKIP with an empty HTTP status.
-    # 420 s covers a cold start plus a busy Main model (nemotron 25.9 GB VRAM
-    # can starve gemma4 during concurrent chat); 300 s was measured marginal
-    # during the v0.1.25 audit (2026-10-09). The search call stays fast.
+    # OpenViking recall extraction is asynchronous and runs on the OpenViking
+    # VLM (shared policy: nemotron-3.5-bolt:e4b-q8_0). A controlled live probe
+    # on 0.3.32 recalled in ~26 s warm (find() itself 0.1-5.3 s); 420 s covers a
+    # cold VLM load plus concurrent Main-model GPU pressure. find() is polled.
     [int]$OpenVikingTimeoutSec = 420,
     # Fail the run if a lane is unreachable instead of SKIPping it. Use on a
     # machine where qm + OpenViking are expected, so a silent absence is caught.
@@ -630,6 +628,53 @@ if ($qmUp) {
     Skip 'qm co-work' "portal not reachable at $QmUrl (qm stack not running). Start it with deploy/client-bundle/setup-qm.ps1 (interactive: it asks for an admin email and a bridge service-account password, and does not run 'qm up' for you)."
 }
 
+# Builds a recall probe that survives VLM entity dedup and top-10 crowding.
+# The 4-hex suffix is fused INTO the first word of the matter name (e.g.
+# Kestrelbrook3D02 Falconridge Matter) so it is part of the entity title itself
+# rather than a trailing reference token the summarizer drops, while the novel
+# stem/place and non-grid partner keep it out of the old 120-pair / 10-partner
+# memory pools that saturate find()'s top 10. See test-legal-journey-recall-probe.ps1.
+function New-OvRecallProbe {
+    $stems = @(
+        'Kestrelbrook', 'Marlowe', 'Valenwood', 'Corvessa', 'Halcyon', 'Thistledown',
+        'Brackenridge', 'Dunmore', 'Sableford', 'Rookhaven', 'Veridian', 'Peregrine'
+    )
+    $places = @(
+        'Falconridge', 'Amberleigh', 'Coldwater', 'Duskvale', 'Emberfall', 'Foxglove',
+        'Greywatch', 'Larkspur', 'Mossgrove', 'Thornfield'
+    )
+    $partnerPool = @(
+        'Soren Lindqvist', 'Ingrid Halvorsen', 'Matteo Bellini', 'Chloe Vandermeer',
+        'Tomasz Nowak', 'Astrid Bergstrom', 'Lucien Moreau', 'Hannah Lindholm',
+        'Viktor Kovacs', 'Freja Nilsen', 'Gideon Vance', 'Beatrice Kwan'
+    )
+    $hex = [guid]::NewGuid().ToString('N').ToUpperInvariant()
+    $stem = $stems[(Get-Random -Maximum $stems.Count)] + $hex.Substring(0, 4)
+    $place = $places[(Get-Random -Maximum $places.Count)]
+    $matterName = "$stem $place Matter"
+    $partnerName = $partnerPool[(Get-Random -Maximum $partnerPool.Count)]
+    $reference = "OVREF-" + $hex.Substring(4, 8)
+    [pscustomobject]@{
+        matterName  = $matterName
+        partnerName = $partnerName
+        reference   = $reference
+        probeText   = "The $matterName engagement letter names $partnerName as the sole authorized signatory, and the $matterName escrow release requires that signature. Reference $reference."
+        recallQuery = "$matterName $partnerName sole authorized signatory escrow release"
+    }
+}
+
+function Test-OvRecallMatch {
+    param(
+        [string]$Found,
+        [string]$MatterName,
+        [string]$PartnerName
+    )
+    if ([string]::IsNullOrWhiteSpace($Found) -or -not $MatterName -or -not $PartnerName) { return $false }
+    return (($Found -match [regex]::Escape($MatterName)) -and
+            ($Found -match [regex]::Escape($PartnerName)) -and
+            ($Found -match 'signator|escrow release'))
+}
+
 # ── 10. OpenViking recall ───────────────────────────────────────────────────
 # VARIABLE NAMING, learned the hard way in this very script: PowerShell variables
 # are CASE-INSENSITIVE. An earlier version probed health into `$h`, which
@@ -657,49 +702,23 @@ if ($ovUp) {
     # MCP requires an Accept header naming text/event-stream or the server
     # answers 406; responses come back SSE-framed ("data: {...}").
     $ovHdr = @{ 'X-API-Key' = $ovKey; 'Accept' = 'application/json, text/event-stream' }
-    # The marker must be DISTINCTIVE, not just unique. The extractor DEDUPES:
-    # a near-identical generic probe is merged into the previous run's memory.
-    # Measured: "Recall-lane acceptance probe" was summarized away while the
-    # meaningful legal condition survived. Search a newly named matter plus that
-    # semantic condition, not wording the extractor is free to discard.
-    $probe = "OVRECALL-" + ([guid]::NewGuid().ToString('N').Substring(0, 12).ToUpper())
-    $matterPrefixes = @(
-        'Alder', 'Birch', 'Cedar', 'Elm', 'Fir', 'Juniper', 'Maple', 'Oak',
-        'Pine', 'Rowan', 'Spruce', 'Willow'
-    )
-    $matterPlaces = @(
-        'Bridge', 'Canyon', 'Harbor', 'Horizon', 'Meridian', 'Northgate',
-        'Summit', 'Valley', 'Westhaven', 'Riverstone'
-    )
-    $partnerNames = @(
-        'Mira Chen', 'Lena Wu', 'Amira Noor', 'Daniel Rao', 'Elena Park',
-        'Ilya Petrov', 'Nora Haddad', 'Priya Shah', 'Rafael Costa', 'Tao Lin'
-    )
-    $matterName = '{0} {1} Matter' -f (
-        $matterPrefixes[(Get-Random -Maximum $matterPrefixes.Count)],
-        $matterPlaces[(Get-Random -Maximum $matterPlaces.Count)]
-    )
-    $partnerName = $partnerNames[(Get-Random -Maximum $partnerNames.Count)]
-    $recallQuery = "$matterName $partnerName sole authorized signatory escrow release"
-    # THE MATTER NAME MUST BE A DURABLE FACT, NOT A PROBE LABEL (2026-12-07).
+    # MATTER NAME MUST BE UNIQUE PER RUN AND DURABLE, NOT A FIXED POOL (2027-01-02).
     #
-    # The previous wording was "<Matter> acceptance probe <TOKEN>. Partner X is
-    # the sole authorized signatory ...". The extractor keeps the partner and the
-    # semantic condition but summarizes the matter name away, because a name that
-    # appears only as the label of a test probe is not a fact about the user's
-    # world - and the extraction prompt says so explicitly ("Key Facts & Decisions
-    # records durable facts about the USER'S WORLD - not about the note-taking
-    # process itself").
-    #
-    # Measured on 0.3.16 / OpenViking 0.5.7: the probe wording produced
-    # matter=False partner=True semantic=True on every poll for 420s, so the lane
-    # reported SKIP on a perfectly healthy stack. Restating the same matter as a
-    # fact ("The <Matter> engagement letter names X as the sole authorized
-    # signatory, and the <Matter> escrow release requires that signature")
-    # surfaced all three within 40s. The lane was asserting wording the memory
-    # layer is allowed to summarize away - the same defect class as the opaque
-    # token this gate already stopped asserting.
-    $probeText = "The $matterName engagement letter names $partnerName as the sole authorized signatory, and the $matterName escrow release requires that signature. Reference $probe."
+    # Two earlier failure classes, both measured on this store:
+    #   1. Asserting the trailing OVRECALL-<hex> token failed because the
+    #      summarizer drops reference labels ("not a fact about the user's world").
+    #   2. Drawing matter names from 12x10 fixed pairs (e.g. Willow Valley Matter)
+    #      failed on a long-lived store: VLM entity dedup merged the write into an
+    #      existing willow_valley_matter.md that kept its 2026-12-29 partner, and
+    #      find()'s top 10 was crowded by 20+ lookalike entities scoring 84-87%.
+    # Controlled live proof: putting 4 hex chars inside the entity stem
+    # (Kestrelbrook3D02 Falconridge Matter) with a non-grid partner produced a
+    # dedicated entity file, ranked #1 at 90% in find(), and recalled in ~26 s.
+    $ovProbe = New-OvRecallProbe
+    $matterName = $ovProbe.matterName
+    $partnerName = $ovProbe.partnerName
+    $probeText = $ovProbe.probeText
+    $recallQuery = $ovProbe.recallQuery
     $recallOk = $false
     $recallWhy = ''
 
@@ -727,59 +746,27 @@ if ($ovUp) {
         $wroteText = [string]$w.result.content[0].text
         $wrote = ($wroteText -match 'Stored|committed|Submitted \d+ message') -and ($wroteText -notmatch 'validation error|Error executing tool')
 
-        # RECALL: extraction is ASYNCHRONOUS - the embedding pass runs after the
-        # write returns (measured ~45-60s warm on this box). A synchronous read
-        # is the wrong test design, so poll find() until the marker surfaces or
-        # the budget expires. A timeout is a real failure, not a SKIP: the write
-        # was accepted, so silence means the extraction lane is not completing.
-        # Budget is 420s, not 180s: the Qwen4 extraction lane measured 200s on
-        # a cold/busy model, so a shorter budget produced a false failure with
-        # the service perfectly healthy. 420s covers cold start, model loading,
-        # extraction, and embedding.
-        #
-        # WHAT IS SEARCHED FOR, AND WHY IT CHANGED (2026-10-14).
-        #
-        # This used to poll for the RANDOM TOKEN (`OVRECALL-<hex>`) that was written
-        # into the probe text. That made the gate fail on a clean machine against a
-        # perfectly healthy stack, and the reason is the interesting part: the memory
-        # extractor SUMMARIZES. Measured on a fresh install, what landed on disk for
-        # "Recall-lane acceptance probe OVRECALL-9F2C..." was:
-        #
-        #   Generic recall-lane acceptance wording disappeared from the summary.
-        #
-        # The opaque token was dropped as noise - which is CORRECT behaviour for a
-        # semantic memory system, and arguably the feature. `find` worked for the
-        # retained content; the gate was asserting wording the memory layer is
-        # allowed to summarize away.
-        #
-        # A control proved the lane end to end: a MEANINGFUL sentence ("The settlement
-        # authority for the Northgate construction dispute was confirmed by partner
-        # Chen Wei on 14 October") was recalled as
-        # `events/2026/10/14/northgate_settlement_confirmed.md` in 40 SECONDS, with the
-        # partner's name intact.
-        #
-        # So the assertion is now semantic: search for the concept, and require a
-        # memory to come back that carries the distinctive CONTENT. The unique token is
-        # still appended to the write (it makes each run's source distinguishable), but
-        # it is deliberately no longer what recall is required to preserve.
-        $deadline = (Get-Date).AddSeconds(420)
+        # RECALL: extraction is ASYNCHRONOUS - the VLM pass runs after the write
+        # returns (measured ~26s warm for a fused-hex matter stem on 0.3.32).
+        # Poll find() until this run's matter name, partner, and authority
+        # condition surface together or -OpenVikingTimeoutSec expires.
+        $deadline = (Get-Date).AddSeconds($OpenVikingTimeoutSec)
         while ((Get-Date) -lt $deadline) {
             $f = Invoke-OvMcp @{ jsonrpc = '2.0'; id = 2; method = 'tools/call'; params = @{
                 name = 'find'; arguments = @{ query = $recallQuery } } }
             $found = [string]$f.result.content[0].text
-            # The unique matter name proves this run's write was indexed. The fact
-            # pattern proves the semantic condition survived extraction. Neither
-            # depends on the expendable "acceptance probe" label or opaque token.
-            if (($found -match [regex]::Escape($matterName)) -and
-                ($found -match [regex]::Escape($partnerName)) -and
-                ($found -match 'signator|escrow release')) {
+            # The fused-hex matter name is part of the entity title (not an
+            # expendable label), unique to this run, and paired with the
+            # non-grid partner and signatory/escrow condition. Old lookalike
+            # entities cannot satisfy all three.
+            if (Test-OvRecallMatch -Found $found -MatterName $matterName -PartnerName $partnerName) {
                 $recallOk = $true
                 break
             }
             Start-Sleep -Seconds 10
         }
         if (-not $recallOk) {
-            $recallWhy = if ($wrote) { "write accepted but $matterName with its semantic condition did not surface within 420s - the extraction lane is not completing (cold Qwen4 measured 200s; 420s covers cold start plus a busy Main model)" }
+            $recallWhy = if ($wrote) { "write accepted but $matterName with partner $partnerName and its semantic condition did not surface within ${OpenVikingTimeoutSec}s - the extraction lane is not completing (warm Nemotron VLM measured ~26s; ${OpenVikingTimeoutSec}s covers cold start plus concurrent Main-model GPU pressure)" }
                          else { 'the remember write was not accepted' }
         }
     } catch {

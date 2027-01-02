@@ -1428,6 +1428,9 @@ $gates += 'scripts/test-bundled-skill-scan.ps1'
 # live: an English clause actually comes back graded
 $gates += 'scripts/test-laya-tools.ps1'
 $gates += 'scripts/test-stage-laya-models.ps1'
+# Offline unit test for the live test-legal-journey.ps1 OpenViking recall probe
+# (collision-proof fused-hex matter name + match predicate + timeout wiring).
+$gates += 'scripts/test-legal-journey-recall-probe.ps1'
 
 $failed = @()
 $registeredPasses = 0
