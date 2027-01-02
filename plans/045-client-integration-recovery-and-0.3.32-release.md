@@ -394,6 +394,27 @@ stale QM sandbox wrapper defects documented in this plan; do not roll back to
   with fused-hex matter stems (hex inside the entity title word, non-grid stem
   and partner) plus offline regression test
   `scripts/test-legal-journey-recall-probe.ps1` (16 checks, PS 5.1 + PS 7).
+- Dev-machine full attestation (2027-01-02, clean committed `HEAD` `9babc065`,
+  `pass=true`, exit 0, `dirty_tracked=0`, `/version` = `0.3.32` / revision
+  `21bdf027a79052523d11c02050ddff93954b499f`, DeerFlow YAML LF SHA256 =
+  `a2c96913949b8f39e792edc977ef8883bb1fb5114ba63d7f7f3acef46ff6787e`): all 9 gates
+  exit 0 (`qm_currentness`, `qm_local_windows`, `qm_sandbox_live` 4/4,
+  `lane_connectivity` 12/12, `connector_registry` 33/33, `credential_audit`,
+  `agent_mcp_soak` 3/3, `legal_journey` 30/30 `-RequireAllLanes` with live OpenViking
+  recall, `docgen_e2e_soak8` 20/20 + 8/8 delivered). File sha256 of saved report
+  `dev-attestation-clean.json`: `709ca5c14c311523f6df0754a71aa72c094700d1a65f7800124126f205d3966c`.
+- AIPC2 Ollama pre-check (read-only `GET http://100.125.239.97:11434/api/tags`,
+  Ollama `0.40.26`): all 5 cloud tags (`kimi-k3.2-flash:cloud`,
+  `deepseek-v4.1-flash:1214-cloud`, `glm-5.4:cloud`, `minimax-m3.1-flash:cloud`,
+  `inkling-2-small:cloud`) plus `qwen4:35b-a3b`, `inkling-2-mini:26b-a5b`,
+  `nemotron-3.5-bolt:e4b-q8_0`, and `nomic-embed-text:latest` are ALREADY pulled,
+  so `install.ps1` model preflight on AIPC2 should reconcile in seconds without
+  re-downloading ~42 GB of weights.
+- Client upload channel verified locally: Tailscale HTTP receiver on
+  `100.124.82.112:18765` (token-authenticated, rejects wrong token with 403,
+  verified 225 KB round-trip and exact CJK Unicode codepoints over Tailscale IP;
+  logs to file rather than closed detached stdout, which previously caused an
+  empty-reply response bug).
 - Model policy (owner decision 2026-08-30): cloud chat tags (`deepseek-v4.1-flash:1214-cloud`,
   `kimi-k3.2-flash:cloud`, etc.) intentionally route inference through
   ollama.com with firm-accepted prompt egress (`ollama signin` precondition).
