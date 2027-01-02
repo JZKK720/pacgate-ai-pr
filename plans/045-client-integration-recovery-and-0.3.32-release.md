@@ -307,8 +307,10 @@ available, and this dev machine's API/OpenViking credentials are not valid on
 AIPC1. Upgrade and verification must be executed on AIPC1 by its local agent
 using the prepared non-destructive prompt (`git bundle` + local backup branch +
 `.env` backup -> clean `origin/main` containing `21bdf027` -> `install.ps1 -Update
--SkipRepoPull` -> QM core force-recreate -> `collect-client-attestation.ps1` +
-Step 8 proofs -> POST to `http://100.124.82.112:18765/aipc1`).
+-SkipRepoPull -ModelProfile Aipc32` so Aipc32 YAML and Nemotron VLM pin are forced
+explicitly, with explicit pre-pull of `nemotron-3.5-bolt:e4b-q8_0`, `qwen4:35b-a3b`,
+`inkling-2-mini:26b-a5b` -> QM core force-recreate -> `collect-client-attestation.ps1`
++ Step 8 proofs -> POST to `http://100.124.82.112:18765/aipc1`).
 
 ### Task 11: validate AIPC2
 
